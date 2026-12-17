@@ -649,6 +649,9 @@ class RoboDiveV2Runtime:
 
     def _consume_pending_live_receipt(self) -> Optional[DuplexPreemptReceipt]:
         """Pop any fresh post-goto `PreemptReceipt` for immediate Pre-Close/Pre-Open JIT chase or gate."""
+        # Clear any stale pre-commit receipt if arm is already holding an object (never chase on release!)
+        if not self.live_sys1_hook.has_active_track():
+            self._pending_pre_commit_receipt = None
         item = self._pending_pre_commit_receipt
         self._pending_pre_commit_receipt = None
         if item is None:

@@ -1185,13 +1185,18 @@ class DuplexEpisodeRunner:
 
             # Use pre-validated K=2 standby candidate if available (0 ms cloud wait!)
             if pending_standby is not None:
-                reply = pending_standby.reply
+                cand_used = pending_standby
+                reply = cand_used.reply
                 pending_standby = None
                 ep.turns += 1
                 self.tracker.record_turn(1)
                 for k in ep.tokens:
                     ep.tokens[k] += reply.usage.get(k, 0)
                 calls = [ep._normalise(c, i) for i, c in enumerate(reply.calls)]
+                inflight_ctx["code"] = cand_used.code
+                inflight_ctx["stream_done"] = True
+                inflight_ctx["deferred_k2"] = None
+                inflight_ctx["call_id"] = calls[0]["id"] if calls else f"call_k2_t{ep.turns}"
                 ep.conv.assistant(reply.text, calls, reply.raw_message.get("_blocks"))
                 ep._count(reply)
                 ep.rec.event(
@@ -1429,13 +1434,13 @@ class DuplexEpisodeRunner:
                                 "Confirm the robot executed its grasp and lift motion cleanly "
                                 "without collision, tip-over, or unexpected scene disturbance."
                             )
-                            v_mode = "subgoal_verify"
+                            v_mode = "grasp_verify"
                         else:
                             sg_desc = (
                                 "Confirm the robot arm smoothly moved to its commanded intermediate waypoint "
                                 "without collision or unexpected displacement of scene objects."
                             )
-                            v_mode = "subgoal_verify"
+                            v_mode = "motion_verify"
                         holding_now = None
                         try:
                             cur_fk_now = get_current_fk()
@@ -1476,6 +1481,16 @@ class DuplexEpisodeRunner:
                     instruction_changed=turn_note_changed,
                     has_disturbance=disturbance_seen_in_turn[0],
                     has_settle_barrier=effective_barrier,
+                )
+                ep.rec.event(
+                    {
+                        "kind": "k2_swap",
+                        "turn": ep.turns,
+                        "accepted": bool(swap.accepted),
+                        "reason": swap.reason,
+                        "tail_wait_s": round(float(swap.tail_wait_s), 4),
+                        "overlap_saved_s": round(float(swap.overlap_saved_s), 4),
+                    }
                 )
                 if swap.accepted and swap.candidate is not None:
                     pending_standby = swap.candidate
