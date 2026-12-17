@@ -157,3 +157,14 @@ franka_description, by Franka Robotics (Apache License 2.0)
 
 SAM3 (Meta) runs as a separate local service (services/sam3_server.py); its code and weights are
 not part of this repository.
+
+===========================================================================
+RoboDive v2 Modifications (Apache-2.0 Derivative Notice)
+===========================================================================
+This repository is derived from HexaFuture/HexaShell (upstream commit 075be3a,
+licensed under the Apache License, Version 2.0). All original copyright,
+patent, trademark, and attribution notices in LICENSE and NOTICE are preserved.
+
+Modifications added under robodive_v2/ and related evaluation adapters implement
+the RoboDive v2 full-duplex streaming embodied harness while keeping the native
+synchronous HexaShell baseline path selectable via configuration.
