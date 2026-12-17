@@ -894,7 +894,10 @@ def test_wave4_check_scene_changed_outside_robot_d02_vs_base_and_d09():
     assert ch_rd is False and why_rd == "robodojo_static_env"
 
     # 5. Wave-5 Doppio-aligned zero-blocking async pre-action target_detail aim advisor + generation fence
+    seen_aim_states = []
+
     def _diverge_aim_transport(url, headers, payload, timeout_s):
+        seen_aim_states.append(str(payload.get("state", "")))
         return 200, {}, json.dumps(
             {
                 "answers": {
@@ -914,12 +917,18 @@ def test_wave4_check_scene_changed_outside_robot_d02_vs_base_and_d09():
     hook_aim.on_after_dispatch("measure", ("obj",), {}, SimpleNamespace(id=1, label="obj", found=True, center_xyz=obj_pt, top=0.05), host=host, sim_step=1)
     assert abs((hook_aim.get_nearest_cached_top_z((obj_pt[0] + 0.02, obj_pt[1])) or 0.0) - 0.05) < 1e-6
     assert hook_aim.get_nearest_cached_top_z((obj_pt[0] + 0.50, obj_pt[1])) is None
-    hook_aim.on_before_dispatch("goto", ((obj_pt[0], obj_pt[1], 0.08),), {}, host=host)
+    # Pre-grasp hover z = obj_pt[2] + 0.14 must project XY onto target Z plane (not mid-air above object!)
+    hover_xyz = (obj_pt[0], obj_pt[1], obj_pt[2] + 0.14)
+    exp_uv = cam.pixel(obj_pt)
+    air_uv = cam.pixel(hover_xyz)
+    assert float(np.hypot(exp_uv[0] - air_uv[0], exp_uv[1] - air_uv[1])) > 5.0
+    hook_aim.on_before_dispatch("goto", (hover_xyz,), {}, host=host)
     assert hook_aim.telemetry_snapshot()["jev_aim_checks"] == 1
     # Wait briefly for fast mock transport, then verify non-blocking advisory note on Move.notes (ZERO hard veto!)
     time.sleep(0.05)
+    assert seen_aim_states and f"[{exp_uv[0]:.1f}, {exp_uv[1]:.1f}]" in seen_aim_states[0]
     mv = SimpleNamespace(notes=[])
-    hook_aim.on_after_dispatch("goto", ((obj_pt[0], obj_pt[1], 0.08),), {}, mv, host=host, sim_step=2)
+    hook_aim.on_after_dispatch("goto", (hover_xyz,), {}, mv, host=host, sim_step=2)
     assert hook_aim.telemetry_snapshot()["jev_aim_diverged"] == 1
     assert any("sys1_aim_advisory" in n for n in mv.notes)
 

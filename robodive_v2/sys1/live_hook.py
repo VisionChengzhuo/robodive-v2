@@ -369,7 +369,10 @@ class LiveSimSys1Hook:
                 and getattr(v.config, "enable_pre_action_corroboration", False)
                 and v.config.normalized_backend() != "disabled"
             ):
-                gpx = camera.pixel(goal_xyz) if hasattr(camera, "pixel") else None
+                # Project planned XY onto the target object's measured Z plane so pre-grasp hovers
+                # (z = top + 8..12cm) project onto the object itself rather than empty air above it.
+                aim_plane_xyz = (float(goal_xyz[0]), float(goal_xyz[1]), float(target_xyz[2]))
+                gpx = camera.pixel(aim_plane_xyz) if hasattr(camera, "pixel") else None
                 uv_pt = (float(gpx[0]), float(gpx[1])) if gpx is not None else (float(px[0]), float(px[1]))
                 with self._lock:
                     self._frame_seq += 1
