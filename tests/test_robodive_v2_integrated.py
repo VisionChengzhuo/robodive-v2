@@ -636,3 +636,89 @@ def test_robodojo_xpl_policy_host_env_routing(monkeypatch, tmp_path: Path) -> No
     assert s_obj.depth is False and s_obj.skills is False
 
 
+def test_robodive_v2_gateway_error_handling_and_events_parity(monkeypatch, tmp_path: Path) -> None:
+    """Fix #63-1: GatewayError in robodive_v2 writes end='gateway_error' (never 'unknown') + events parity."""
+    from hexashell.runtime.episode import Settings
+    from hexashell.runtime.llm import GatewayError
+    from hexashell.runtime.session import Session
+    from robodive_v2.duplex import streaming_gateway as sg_mod
+
+    class _FailGatewaySession(Session):
+        bench = "liberopro2"
+        proxy = "hexashell.benches.liberopro2.proxy"
+
+        def __init__(self) -> None:
+            super().__init__({"task_name": "libero_goal_t9_S15", "eval_seed": 152})
+            self._over = False
+
+        def open(self, settings, rec, attach) -> None:
+            pass
+
+        def conclude(self, timeout_s: float) -> dict:
+            return {"success": False, "progress": 0.0, "step": 0, "step_limit": 200}
+
+        @property
+        def over(self) -> bool:
+            return self._over
+
+        @property
+        def verdict(self) -> dict:
+            return {"success": False, "progress": 0.0, "step": 0, "step_limit": 200}
+
+        def dispatch(self, name: str, args: tuple, kwargs: dict) -> Any:
+            return {}
+
+        def card(self, settings) -> tuple[str, dict]:
+            return "# Task card\nTest gateway error.\n", {"task": "libero_goal_t9_S15"}
+
+        def start_pictures(self) -> list[tuple[str, np.ndarray]]:
+            return [("agentview", np.zeros((32, 32, 3), dtype=np.uint8))]
+
+        @property
+        def step(self) -> int:
+            return 0
+
+        @property
+        def step_limit(self) -> int:
+            return 200
+
+        @property
+        def instruction(self) -> str:
+            return "test"
+
+        def over_text(self) -> str:
+            return "over"
+
+    def _boom_stream(self, *args, **kwargs):
+        raise GatewayError("the gateway refused the request: 400 max_tokens too large", "refused", 400)
+
+    monkeypatch.setattr(sg_mod.StreamingGatewayAdapter, "ask_streaming", _boom_stream)
+
+    script_file = tmp_path / "dummy.py"
+    script_file.write_text("pass\n", encoding="utf-8")
+
+    icfg = IntegratedConfig(
+        benchmark="liberopro2",
+        mode="robodive_v2",
+        reasoning_effort="high",
+        dev_proxy_only=True,
+        eval_tier_tag="L1_LOCAL_27B_PROXY",
+    )
+    rt = RoboDiveV2Runtime(icfg)
+    settings = Settings(
+        model="qwen3.8-27b-l1-proxy",
+        reasoning_effort="high",
+        script=str(script_file),
+        stream=False,
+        depth=False,
+        skills=False,
+    )
+    bd = rt.run_episode(_FailGatewaySession(), settings, tmp_path / "gw_err_out")
+    assert rt.runner.last_record_dir is not None
+    res = json.loads((rt.runner.last_record_dir / "result.json").read_text(encoding="utf-8"))
+    assert res["end"] == "gateway_error"
+    assert any("400 max_tokens too large" in e for e in res["errors"])
+    assert bd.mode == "robodive_v2"
+
+
+

@@ -25,6 +25,7 @@ from pathlib import Path
 import queue
 import threading
 import time
+import traceback
 from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence, Tuple
 
 from .contracts import (
@@ -787,6 +788,12 @@ class DuplexEpisodeRunner:
 
                 ep.gateway.ask = _timed_ask
                 ep._loop()
+            except ComplianceError:
+                raise
+            except Exception as exc:  # noqa: BLE001 - matches upstream Episode.run()
+                ep.end = "error"
+                ep.errors.append(f"{type(exc).__name__}: {exc}")
+                ep.rec.event({"kind": "error", "traceback": traceback.format_exc()})
             finally:
                 ep._wrap_up()
                 session.dispatch = orig_dispatch
@@ -896,6 +903,12 @@ class DuplexEpisodeRunner:
                 dispatch_lock,
                 inflight_ctx,
             )
+        except ComplianceError:
+            raise
+        except Exception as exc:  # noqa: BLE001 - matches upstream Episode.run()
+            ep.end = "error"
+            ep.errors.append(f"{type(exc).__name__}: {exc}")
+            ep.rec.event({"kind": "error", "traceback": traceback.format_exc()})
         finally:
             self.double_buffer.close()
             ep._wrap_up()
@@ -937,6 +950,8 @@ class DuplexEpisodeRunner:
         inflight_ctx: Dict[str, str],
     ) -> None:
         """Full-duplex streaming loop preserving HexaShell's exact Conversation & Verdict semantics."""
+        from hexashell.runtime.llm import GatewayError
+
         s = ep.s
         nudges = s.nudges
         pending_standby: Optional[StandbyCandidate] = None
@@ -983,6 +998,20 @@ class DuplexEpisodeRunner:
                 calls = [ep._normalise(c, i) for i, c in enumerate(reply.calls)]
                 ep.conv.assistant(reply.text, calls, reply.raw_message.get("_blocks"))
                 ep._count(reply)
+                ep.rec.event(
+                    {
+                        "kind": "reply",
+                        "turn": ep.turns,
+                        "text": reply.text,
+                        "reasoning": reply.reasoning,
+                        "calls": [c["function"]["name"] for c in calls],
+                        "finish_reason": reply.finish_reason,
+                        "usage": reply.usage,
+                        "seconds": round(reply.seconds, 2),
+                        "attempts": reply.attempts,
+                        "k2_standby_hit": True,
+                    }
+                )
                 for call in calls:
                     ep.conv.tool(call["id"], ep._answer(call))
             else:
@@ -1040,6 +1069,20 @@ class DuplexEpisodeRunner:
                             on_tool_arg_delta=_on_delta if self.cfg.enable_stream_ast_dispatch else None,
                         )
                     self.tracker.record_first_turn_ttft(reply.ttft_s)
+                except GatewayError as exc:
+                    # Cleanly shut down any partially spawned statement executors on gateway error
+                    for ex in exec_by_idx.values():
+                        ex.notify_preempted(f"gateway_error:{exc.kind}")
+                        ex.finish_stream(mono_now(self._clock))
+                    if exc.kind == "context" and ep._can_compact():
+                        if ep._compact("context_refused"):
+                            continue
+                        return
+                    ep.end = {"time": "time_limit", "stopped": "episode_over"}.get(exc.kind, "gateway_error")
+                    if exc.kind in ("refused", "context", "failing"):
+                        ep.errors.append(str(exc))
+                    ep.rec.event({"kind": "gateway_error", "error_kind": exc.kind, "error": str(exc)})
+                    return
                 finally:
                     if ticker is not None:
                         ticker.stop()
@@ -1057,6 +1100,20 @@ class DuplexEpisodeRunner:
                     reply.reasoning if s.history_reasoning and s.api == "openai" else None,
                 )
                 ep._count(reply)
+                ep.rec.event(
+                    {
+                        "kind": "reply",
+                        "turn": ep.turns,
+                        "text": reply.text,
+                        "reasoning": reply.reasoning,
+                        "calls": [c["function"]["name"] for c in calls],
+                        "finish_reason": reply.finish_reason,
+                        "usage": reply.usage,
+                        "seconds": round(reply.seconds, 2),
+                        "attempts": reply.attempts,
+                        "first_s": round(reply.ttft_s, 2) if reply.ttft_s is not None else None,
+                    }
+                )
 
                 if not calls:
                     if nudges <= 0:
@@ -1064,11 +1121,13 @@ class DuplexEpisodeRunner:
                         return
                     nudges -= 1
                     ep.conv.user(ep.session.nudge_text())
+                    ep.rec.event({"kind": "nudge", "left": nudges})
                     continue
 
                 for idx, call in enumerate(calls):
                     if idx in exec_by_idx:
                         ex = exec_by_idx[idx]
+                        before_step = ep.session.step
                         outcome, ledger = ex.finish_stream(stream_done_mono)
                         for c in outcome.calls:
                             ep.robot_calls[c["name"]] = ep.robot_calls.get(c["name"], 0) + 1
@@ -1089,9 +1148,26 @@ class DuplexEpisodeRunner:
                         if note:
                             turn_note_changed = True
                             text += "\n" + note
+                            ep.rec.event({"kind": "cell_note", "cell": ex.cell_id, "text": note})
                             self.double_buffer.invalidate_standby("dynamic_instruction_changed")
                         if outcome.stopped or ep.session.over:
                             text += "\n" + ep._over_text()
+                        ep.rec.cell(
+                            ex.cell_id,
+                            ex.json_extractor.full_code,
+                            {
+                                "output": outcome.output,
+                                "error": outcome.error,
+                                "stopped": outcome.stopped,
+                                "restarted": outcome.restarted,
+                                "seconds": round(outcome.elapsed_s, 2),
+                                "calls": outcome.calls,
+                                "step_before": before_step,
+                                "step_after": after,
+                                "turn": ep.turns,
+                                "streamed_ast": True,
+                            },
+                        )
                         ep.conv.tool(call["id"], text)
                     else:
                         ep.conv.tool(call["id"], ep._answer(call))

@@ -339,33 +339,44 @@ class StreamingGatewayAdapter:
         payload = json.dumps(body, ensure_ascii=False).encode("utf-8", "replace")
         timeout_s = max(1.0, min(float(getattr(self.gateway, "request_timeout_s", 900.0)), deadline - mono_now(self._clock)))
 
-        ctx = self.gateway._http.stream("POST", self.gateway.url, content=payload, timeout=timeout_s)
-        response = ctx.__enter__()
+        def _fallback_to_gateway_ask() -> StreamingReply:
+            reply = self.gateway.ask(messages, tools, deadline=deadline, stop=stop, tool_choice=tool_choice)
+            now = mono_now(self._clock)
+            if on_tool_arg_delta is not None:
+                for idx, call in enumerate(reply.calls):
+                    fn = call.get("function") or {}
+                    args_str = fn.get("arguments") or ""
+                    if isinstance(args_str, str) and args_str:
+                        on_tool_arg_delta(idx, str(fn.get("name") or ""), args_str, now)
+            return StreamingReply(
+                text=reply.text,
+                calls=list(reply.calls),
+                finish_reason=reply.finish_reason,
+                usage=dict(reply.usage),
+                reasoning=reply.reasoning,
+                attempts=reply.attempts,
+                seconds=reply.seconds,
+                raw_message=dict(reply.raw_message),
+                ttft_s=reply.seconds,
+                first_tool_delta_s=reply.seconds if reply.calls else None,
+            )
+
+        try:
+            ctx = self.gateway._http.stream("POST", self.gateway.url, content=payload, timeout=timeout_s)
+            response = ctx.__enter__()
+        except Exception:
+            # Connection/transport failure before any streamed delta -> delegate to Gateway.ask retries
+            return _fallback_to_gateway_ask()
+
         bg_draining = False
+        ctx_exited = False
         try:
             if response.status_code != 200 or "event-stream" not in response.headers.get("content-type", ""):
                 response.read()
                 ctx.__exit__(None, None, None)
+                ctx_exited = True
                 # Delegate non-stream / error retry handling verbatim to HexaShell's battle-tested Gateway.ask
-                reply = self.gateway.ask(messages, tools, deadline=deadline, stop=stop, tool_choice=tool_choice)
-                now = mono_now(self._clock)
-                if on_tool_arg_delta is not None:
-                    for idx, call in enumerate(reply.calls):
-                        fn = call.get("function") or {}
-                        args_str = fn.get("arguments") or ""
-                        if isinstance(args_str, str) and args_str:
-                            on_tool_arg_delta(idx, str(fn.get("name") or ""), args_str, now)
-                return StreamingReply(
-                    text=reply.text,
-                    calls=list(reply.calls),
-                    finish_reason=reply.finish_reason,
-                    usage=dict(reply.usage),
-                    reasoning=reply.reasoning,
-                    attempts=reply.attempts,
-                    seconds=reply.seconds,
-                    raw_message=dict(reply.raw_message),
-                    ttft_s=reply.seconds,
-                )
+                return _fallback_to_gateway_ask()
 
             sse_iter = _iter_sse_data_lines(response.iter_bytes())
             for data in sse_iter:
@@ -376,6 +387,7 @@ class StreamingGatewayAdapter:
                         self._spawn_background_drain(ctx, sse_iter)
                     else:
                         ctx.__exit__(None, None, None)
+                        ctx_exited = True
                     cancel_ms = max(0.0, (mono_now(self._clock) - t_c0) * 1000.0)
                     return assembler.build_reply(cancelled=True, cancel_latency_ms=cancel_ms)
                 done = assembler.add_sse_payload(data)
@@ -383,12 +395,31 @@ class StreamingGatewayAdapter:
                     break
                 if mono_now(self._clock) >= deadline:
                     break
+        except Exception as exc:
+            if assembler.first_tool_delta_s is None:
+                if not ctx_exited and not bg_draining:
+                    try:
+                        ctx.__exit__(None, None, None)
+                        ctx_exited = True
+                    except Exception:
+                        pass
+                return _fallback_to_gateway_ask()
+            from hexashell.runtime.llm import GatewayError
+
+            raise GatewayError(f"stream interrupted: {type(exc).__name__}: {exc}", "failing") from exc
         finally:
-            if not bg_draining:
+            if not bg_draining and not ctx_exited:
                 try:
                     ctx.__exit__(None, None, None)
                 except Exception:
                     pass
+
+        if assembler.error and assembler.first_tool_delta_s is None:
+            return _fallback_to_gateway_ask()
+        if assembler.error:
+            from hexashell.runtime.llm import GatewayError
+
+            raise GatewayError(assembler.error, "failing")
 
         return assembler.build_reply(cancelled=False)
 
