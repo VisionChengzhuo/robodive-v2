@@ -20,6 +20,7 @@ import threading
 import time
 from typing import Any, Callable, Dict, Mapping, Optional, Sequence, Tuple
 
+import cv2
 import numpy as np
 
 from .motion_monitor import FrameValidityReport, PureRGBMotionMonitor, _ray_plane_world
@@ -165,6 +166,7 @@ class LiveSimSys1Hook:
         self._frame_seq: int = 0
         self._pending_preempt: Optional[PreemptSignal] = None
         self._cell_before_frame: Optional[FrameEnvelope] = None
+        self._cell_exclude_uv: Optional[Tuple[float, float]] = None
         self._is_holding: bool = False
         self._telemetry: Dict[str, int] = {
             "thing_cache_recorded": 0,
@@ -177,6 +179,7 @@ class LiveSimSys1Hook:
             "preempt_emitted": 0,
             "sam3_confirm_accepted": 0,
             "sam3_confirm_rejected": 0,
+            "scene_change_k2_blocks": 0,
             "jev_k2_checks": 0,
             "jev_k2_swaps_approved": 0,
             "jev_k2_fallbacks": 0,
@@ -191,6 +194,7 @@ class LiveSimSys1Hook:
             self._frame_seq = 0
             self._pending_preempt = None
             self._cell_before_frame = None
+            self._cell_exclude_uv = None
             self._is_holding = False
             for k in self._telemetry:
                 self._telemetry[k] = 0
@@ -251,7 +255,7 @@ class LiveSimSys1Hook:
             cam, rgb, camera, robot_mask, tcp_xyz = _extract_host_pure_rgb(host, self._preferred_cams)
             if cam is None or rgb is None or camera is None:
                 return
-            # Preserve pre-action non-heartbeat frame for Wave-2b/3 JEV K=2 verification
+            # Preserve pre-action non-heartbeat frame (+ robot_mask) for Wave-3/4 K=2 stability & JEV checks
             with self._lock:
                 if self._cell_before_frame is None:
                     self._frame_seq += 1
@@ -260,8 +264,13 @@ class LiveSimSys1Hook:
                         mono_ts=time.monotonic(),
                         rgb_by_cam={cam: rgb.copy()},
                         fk_state={"tcp_xyz": tcp_xyz} if tcp_xyz is not None else {},
+                        robot_masks_by_cam={cam: robot_mask.copy()} if robot_mask is not None else {},
                         is_heartbeat=False,
                     )
+                    if goal_xyz is not None and hasattr(camera, "pixel"):
+                        gpx = camera.pixel(goal_xyz)
+                        if gpx is not None:
+                            self._cell_exclude_uv = (float(gpx[0]), float(gpx[1]))
             # Never arm target tracking while carrying an object in the gripper:
             # the held object is not in RobotPixels and will overlap the placement
             # receptacle during carry/place, causing false target_moved before release!
@@ -561,10 +570,11 @@ class LiveSimSys1Hook:
         turn_id: int = 0,
         generation: int = 0,
     ) -> Optional[FrameEnvelope]:
-        """Capture a clean non-heartbeat pre-action pure-RGB frame at the start of a cell."""
-        cam, rgb, _camera, _rm, tcp_xyz = _extract_host_pure_rgb(host, self._preferred_cams)
+        """Capture a clean non-heartbeat pre-action pure-RGB frame (+ robot_mask) at cell start."""
+        cam, rgb, _camera, rm, tcp_xyz = _extract_host_pure_rgb(host, self._preferred_cams)
         if cam is None or rgb is None:
             return None
+        self.motion_monitor.validity_gate.check(cam, rgb, robot_mask=rm, tcp_xyz=tcp_xyz, is_heartbeat=False)
         with self._lock:
             self._frame_seq = max(self._frame_seq + 1, int(sim_step))
             env = FrameEnvelope(
@@ -575,10 +585,105 @@ class LiveSimSys1Hook:
                 generation=int(generation),
                 rgb_by_cam={cam: rgb.copy()},
                 fk_state={"tcp_xyz": tcp_xyz} if tcp_xyz is not None else {},
+                robot_masks_by_cam={cam: rm.copy()} if rm is not None else {},
                 is_heartbeat=False,
             )
             self._cell_before_frame = env
+            self._cell_exclude_uv = None
             return env
+
+    def check_scene_changed_outside_robot(
+        self,
+        host: Any,
+        *,
+        diff_thresh: float = 32.0,
+        min_changed_frac: float = 0.02,
+        max_changed_frac: float = 0.25,
+        min_blob_px: int = 200,
+        exclude_radius_px: int = 36,
+        consume_before: bool = True,
+    ) -> Tuple[bool, str]:
+        """Wave-4 (<1ms CPU) pure-RGB non-robot tabletop abrupt-change guard for `k2_proprio_gate`.
+
+        Detects D02/D03/D05 receptacle teleports or sudden non-robot intrusions outside
+        dilated `RobotPixels` + grasp/TCP zone, while excluding D09 global illumination jumps
+        via `FrameValidityGate`. Returns `(scene_changed_outside_robot, reason)`.
+        """
+        cam, rgb, camera, robot_mask, tcp_xyz = _extract_host_pure_rgb(host, self._preferred_cams)
+        if cam is None or rgb is None:
+            return False, "no_rgb_frame"
+
+        with self._lock:
+            before_env = self._cell_before_frame
+            excl_uv = self._cell_exclude_uv
+            if consume_before:
+                self._cell_before_frame = None
+                self._cell_exclude_uv = None
+
+        if before_env is None or cam not in before_env.rgb_by_cam:
+            return False, "no_before_frame"
+
+        before_rgb = np.asarray(before_env.rgb_by_cam[cam], dtype=np.uint8)[:, :, :3]
+        if before_rgb.shape != rgb.shape:
+            return False, "shape_mismatch"
+
+        # Exclude global exposure jumps (D09) via FrameValidityGate; flag true D07/D08/D10 sensor faults
+        val_rep = self.motion_monitor.validity_gate.check(
+            cam, rgb, robot_mask=robot_mask, tcp_xyz=tcp_xyz, is_heartbeat=False
+        )
+        if not val_rep.valid:
+            if val_rep.exposure_jump:
+                return False, "d09_exposure_ignored"
+            with self._lock:
+                self._telemetry["scene_change_k2_blocks"] += 1
+            return True, f"frame_invalid:{val_rep.reason}"
+
+        h, w = rgb.shape[:2]
+        valid_bg = np.ones((h, w), dtype=bool)
+        k_dil = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (15, 15))
+        for rm in (before_env.robot_masks_by_cam.get(cam), robot_mask):
+            if rm is not None and np.asarray(rm).shape == (h, w):
+                valid_bg &= ~(cv2.dilate(np.asarray(rm, dtype=np.uint8), k_dil) > 0)
+
+        # Exclude small circular zones around the manipulated object / TCP start & end projections
+        excl_pts: list[Tuple[float, float]] = []
+        if excl_uv is not None:
+            excl_pts.append(excl_uv)
+        if self.motion_monitor._target is not None:
+            excl_pts.append(self.motion_monitor._target.ref_uv)
+        if camera is not None and hasattr(camera, "pixel"):
+            for xyz in (before_env.fk_state.get("tcp_xyz"), tcp_xyz):
+                if xyz is not None and len(xyz) >= 3:
+                    try:
+                        px = camera.pixel(xyz)
+                        if px is not None:
+                            excl_pts.append((float(px[0]), float(px[1])))
+                    except Exception:
+                        pass
+        if excl_pts and exclude_radius_px > 0:
+            excl_mask = np.zeros((h, w), dtype=np.uint8)
+            for ux, vy in excl_pts:
+                cv2.circle(excl_mask, (int(round(ux)), int(round(vy))), int(exclude_radius_px), 1, -1)
+            valid_bg &= excl_mask == 0
+
+        bg_count = int(np.count_nonzero(valid_bg))
+        if bg_count < 256:
+            return False, "insufficient_bg_area"
+
+        diff = np.abs(rgb.astype(np.float32) - before_rgb.astype(np.float32)).mean(axis=2)
+        changed = (diff >= float(diff_thresh)) & valid_bg
+        changed_px = int(np.count_nonzero(changed))
+        changed_frac = float(changed_px) / float(bg_count)
+
+        if float(min_changed_frac) <= changed_frac <= float(max_changed_frac):
+            n_cc, _labels, stats, _centroids = cv2.connectedComponentsWithStats(changed.astype(np.uint8), connectivity=8)
+            max_blob = max((int(stats[i, cv2.CC_STAT_AREA]) for i in range(1, n_cc)), default=0)
+            if max_blob >= int(min_blob_px):
+                with self._lock:
+                    self._telemetry["scene_change_k2_blocks"] += 1
+                return True, f"scene_changed_outside_robot(frac={changed_frac:.3f},max_blob={max_blob}px)"
+
+        return False, "ok"
 
     def verify_k2_standby_with_jev(
         self,
