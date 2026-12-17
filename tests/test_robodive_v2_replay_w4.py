@@ -1390,6 +1390,21 @@ def test_wave8c_codex_p0_store_laptop_numpy_413_and_tracker_config() -> None:
     )
     assert ns_d.prompt_profile == "w8d_concise" and ns_d.effort_routing_mode == "adaptive_med_escalate"
 
+    # Wave-8g: `w8d_rd_concise` prompt profile (#572/#573) — strictly general, zero task/object/benchmark names,
+    # opt-in default OFF and ignored in sync_baseline.
+    from robodive_v2.duplex.engine import ROBODIVE_V2_PROMPT_W8D_RD_CONCISE
+    from robodive_v2.eval.xpl_policy import build_robodojo_integrated_config
+
+    add_rd = build_robodive_v2_harness_addendum(prompt_profile="w8d_rd_concise", enable_compound_cell_prompt=True, two_hands=True)
+    assert ROBODIVE_V2_PROMPT_W8D_RD_CONCISE in add_rd and "robot.both(" in add_rd
+    for forbidden in ("book", "caddy", "bowl", "drawer", "libero", "robodojo", "screw", "xylophone", "charger", "laptop", "target.ok"):
+        assert forbidden not in ROBODIVE_V2_PROMPT_W8D_RD_CONCISE.lower()
+    rd_g = build_robodojo_integrated_config({"robodive_prompt_profile": "w8d_rd_concise"})
+    assert rd_g.prompt_profile == "w8d_rd_concise"
+    rd_g_sync = build_robodojo_integrated_config({"robodive_mode": "sync_baseline", "robodive_prompt_profile": "w8d_rd_concise"})
+    assert rd_g_sync.to_duplex_config().prompt_profile == "off"
+
+
 
 
 

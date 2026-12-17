@@ -50,6 +50,7 @@ PromptProfile = Literal[
     "w6b_gold",
     "w8_fast",
     "w8d_concise",
+    "w8d_rd_concise",
 ]
 SimClockMode = Literal["official_stepped", "realtime_hold_still_20hz"]
 StreamCancelMode = Literal["logical_drain", "hard_close"]
