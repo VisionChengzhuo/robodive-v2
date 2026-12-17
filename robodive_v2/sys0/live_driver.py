@@ -1562,11 +1562,35 @@ class Sys0LiveMotionHook:
                 xy_map = self._last_pre_close_xy_by_arm if is_close else self._last_pre_open_xy_by_arm
                 retry_verb = "closing again here will close" if is_close else "opening again here will open"
 
-                # One-Shot Pre-Close / Pre-Open Chase (D01 / D02 2.5–12cm shift):
-                # Re-align directly over the displaced target/receptacle BEFORE closing/opening!
+                # Pre-Open safety rule (irreversible release, Codex #383-2 / #493):
+                # NEVER auto-shift-and-drop while holding! On ANY accepted `hot_swap` or `abort_replan`
+                # during `is_open`, refuse ONCE returning `holding=True, steps=0` with `observed_new_xy`
+                # so System-2 verifies placement (explicit retry within 3.5cm always opens immediately).
+                if want_pre_open_gate and action_taken in ("hot_swap", "abort_replan"):
+                    self.stats["pre_commit_intercepts"] += 1
+                    if cur_xy_pre is not None:
+                        xy_map[arm] = cur_xy_pre
+                    res_hint = ""
+                    if res_goal is not None and len(res_goal) >= 2:
+                        res_hint = f" (observed_new_xy=({float(res_goal[0]):.3f}, {float(res_goal[1]):.3f}))"
+                    note = (
+                        f"[sys0_pre_commit_gate] receptacle shift/disturbance before gripper({opening!r}): "
+                        f"{getattr(receipt, 'reason', '')}{res_hint}; verify target before releasing "
+                        f"({retry_verb})"
+                    )
+                    return self._make_refused_grip(
+                        arm=arm,
+                        holding=True,
+                        opening=0.25,
+                        note=note,
+                    )
+
+                # One-Shot Pre-Close Chase (D01 2.5–12cm shift; reversible grasp):
+                # Re-align directly over the displaced target BEFORE closing in the SAME call!
                 if (
-                    action_taken == "hot_swap"
-                    and (self.cfg.enable_pre_commit_chase or want_pre_open_gate)
+                    is_close
+                    and action_taken == "hot_swap"
+                    and self.cfg.enable_pre_commit_chase
                     and res_goal is not None
                     and len(res_goal) >= 2
                 ):
