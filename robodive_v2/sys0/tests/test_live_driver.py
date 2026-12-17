@@ -638,9 +638,11 @@ class TestSys0LiveMotionHook(unittest.TestCase):
 
         hook = Sys0LiveMotionHook(
             eng,
-            config=LiveMotionHookConfig(benchmark="liberopro2"),
+            config=LiveMotionHookConfig(benchmark="liberopro2", enable_release_floor_guard=True),
             get_support_surface_z_fn=lambda _xy: 0.02,
         )
+        # Default config MUST keep enable_release_floor_guard=False (never false-block elevated drawers/shelves!)
+        self.assertFalse(LiveMotionHookConfig().enable_release_floor_guard)
         w = hook.wrap_dispatch(raw_dispatch, threading.RLock())
         # 1st high-air open while holding -> safely refused (holding=True!)
         g1 = w("gripper", ("open",), {})
