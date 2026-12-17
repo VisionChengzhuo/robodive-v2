@@ -165,6 +165,7 @@ class LiveSimSys1Hook:
         self._frame_seq: int = 0
         self._pending_preempt: Optional[PreemptSignal] = None
         self._cell_before_frame: Optional[FrameEnvelope] = None
+        self._is_holding: bool = False
         self._telemetry: Dict[str, int] = {
             "thing_cache_recorded": 0,
             "tracks_armed": 0,
@@ -190,6 +191,7 @@ class LiveSimSys1Hook:
             self._frame_seq = 0
             self._pending_preempt = None
             self._cell_before_frame = None
+            self._is_holding = False
             for k in self._telemetry:
                 self._telemetry[k] = 0
         self.motion_monitor.reset()
@@ -241,6 +243,7 @@ class LiveSimSys1Hook:
             return
         with self._lock:
             self._pending_preempt = None
+            is_holding = self._is_holding
         goal_xyz, arm = _extract_goto_xyz_and_arm(args, kwargs, self._default_arm)
         if goal_xyz is None:
             return
@@ -248,7 +251,7 @@ class LiveSimSys1Hook:
             cam, rgb, camera, robot_mask, tcp_xyz = _extract_host_pure_rgb(host, self._preferred_cams)
             if cam is None or rgb is None or camera is None:
                 return
-            # Preserve pre-action non-heartbeat frame for Wave-2b JEV K=2 verification
+            # Preserve pre-action non-heartbeat frame for Wave-2b/3 JEV K=2 verification
             with self._lock:
                 if self._cell_before_frame is None:
                     self._frame_seq += 1
@@ -259,6 +262,12 @@ class LiveSimSys1Hook:
                         fk_state={"tcp_xyz": tcp_xyz} if tcp_xyz is not None else {},
                         is_heartbeat=False,
                     )
+            # Never arm target tracking while carrying an object in the gripper:
+            # the held object is not in RobotPixels and will overlap the placement
+            # receptacle during carry/place, causing false target_moved before release!
+            if is_holding:
+                self.motion_monitor._target = None
+                return
             # Match nearest measured target within 12cm XY of goto target (object-agnostic!)
             matched = None
             best_d = 0.12
@@ -331,13 +340,15 @@ class LiveSimSys1Hook:
                 return None, None
 
             if op == "gripper":
-                # Once an object is grasped, disarm old pickup-spot tracking so carry-phase
-                # motions do not false-trigger against the vacated pickup location (while
-                # keeping FrameValidityGate 100% active on every subsequent frame).
-                if result is not None and bool(getattr(result, "holding", False)):
-                    self.motion_monitor._target = None
+                # Track holding state accurately: while carrying an object, disarm target
+                # tracking so carry/placement motions never mistake the held object overlapping
+                # the receptacle for receptacle movement (keeping FrameValidityGate 100% active).
+                held = bool(result is not None and getattr(result, "holding", False))
                 with self._lock:
+                    self._is_holding = held
                     self._pending_preempt = None
+                if held:
+                    self.motion_monitor._target = None
                 return None, None
 
             if not self.enable_motion_monitor:
@@ -630,9 +641,33 @@ class LiveSimSys1Hook:
                 fk_state={"tcp_xyz": tcp_xyz} if tcp_xyz is not None else {},
                 is_heartbeat=False,
             )
-            metrics: Dict[str, Any] = {"verify_mode": str(verify_mode)}
-            if holding_now is not None:
-                metrics["holding_now"] = bool(holding_now)
+            eff_holding = self._is_holding if holding_now is None else bool(holding_now)
+            eff_mode = str(verify_mode or "motion_verify").strip().lower()
+            # Ensure JEV evaluates the INTERMEDIATE step completion (waypoint / grasp / release),
+            # NOT whether the entire multi-step episode instruction is already complete!
+            if eff_mode == "placement_verify":
+                eff_subgoal = (
+                    "The robot arm cleanly placed and released the object onto the target surface "
+                    "with no drop or unexpected scene disturbance"
+                )
+            elif eff_mode == "grasp_verify":
+                eff_subgoal = (
+                    "The robot arm cleanly grasped and lifted the target object "
+                    "with no drop, collision, or unexpected scene disturbance"
+                )
+            else:
+                eff_subgoal = (
+                    "The robot arm moved smoothly to its intermediate waypoint "
+                    "with no collision, jam, or unexpected scene disturbance"
+                )
+            metrics: Dict[str, Any] = {"verify_mode": eff_mode, "holding_now": eff_holding}
+            if subgoal_desc:
+                metrics["episode_context"] = str(subgoal_desc)[:160]
+            # Physical grasp guard: grasp_verify cannot silently approve if gripper is empty
+            if eff_mode == "grasp_verify" and not eff_holding:
+                with self._lock:
+                    self._telemetry["jev_k2_fallbacks"] += 1
+                return False, None
             req = SubgoalVerifyRequest(
                 req_id=f"k2_jev_{turn_id}_{fid}",
                 turn_id=int(turn_id),
@@ -640,8 +675,8 @@ class LiveSimSys1Hook:
                 generation=int(generation),
                 frame_id=fid,
                 mono_ts=after_env.mono_ts,
-                subgoal=str(subgoal_desc or "confirm subgoal completed"),
-                kind=str(verify_mode or "subgoal_verify"),
+                subgoal=eff_subgoal,
+                kind=eff_mode,
                 before_frame=before_env,
                 after_frame=after_env,
                 metrics=metrics,

@@ -710,6 +710,50 @@ def test_wave3_lookalike_distractor_zero_false_preempt_and_sam3_confirm_and_d07_
     assert rep_d07 is not None and rep_d07.viewpoint_shift is True and sig_d07 is None
     assert any("sys1_sensor_gate" in n and "viewpoint shifted" in n for n in mv_res.notes)
 
+    # 4. Wave-3b carry-phase guard: while holding=True, goto toward measured receptacle MUST NOT arm tracking!
+    host.img = im0
+    hook.on_after_dispatch("gripper", ("close",), {}, SimpleNamespace(holding=True), host=host, sim_step=6)
+    assert hook.has_active_track() is False
+    hook.on_before_dispatch("goto", ((pt0[0], pt0[1], 0.08),), {}, host=host)
+    assert hook.has_active_track() is False
+    # After gripper('open') releases object (holding=False), arming works cleanly again
+    hook.on_after_dispatch("gripper", ("open",), {}, SimpleNamespace(holding=False), host=host, sim_step=7)
+    hook.on_before_dispatch("goto", ((pt0[0], pt0[1], 0.08),), {}, host=host)
+    assert hook.has_active_track() is True
+
+    # 5. Wave-3b intermediate-step JEV prompt: never passes full-episode instruction as subgoal!
+    seen_subgoals = []
+
+    def _capture_transport(url, headers, payload, timeout_s):
+        seen_subgoals.append(payload["state"]["subgoal"])
+        return 200, {}, json.dumps(
+            {
+                "answers": {
+                    "is_occluded": {"type": "noul", "noul": 0.05},
+                    "subgoal_achieved": {"type": "noul", "noul": 0.88},
+                    "state_changed": {"type": "noul", "noul": 0.90},
+                    "verdict": {"type": "choice", "choice": "PASS", "probabilities": {"PASS": 0.90}},
+                }
+            }
+        )
+
+    v_cap = AsyncSys1Verifier(Sys1Config(backend="jev", enable_silent_finish=True), transport_fn=_capture_transport)
+    hook_jev = LiveSimSys1Hook(PureRGBMotionMonitor(), None, sys1_verifier=v_cap, benchmark="liberopro2")
+    ok_mid, _ = hook_jev.verify_k2_standby_with_jev(
+        host, subgoal_desc="Confirm motion completed cleanly for: put the cream cheese in the bowl", sim_step=10, turn_id=2, generation=1
+    )
+    assert ok_mid is True
+    assert len(seen_subgoals) == 1
+    assert "cream cheese" not in seen_subgoals[0]
+    assert "intermediate waypoint" in seen_subgoals[0]
+    # Physical grasp guard: grasp_verify while holding_now=False must refuse without approving
+    ok_empty_grasp, _ = hook_jev.verify_k2_standby_with_jev(
+        host, subgoal_desc="grasp", verify_mode="grasp_verify", holding_now=False, sim_step=11, turn_id=2, generation=1
+    )
+    assert ok_empty_grasp is False
+    v_cap.close()
+
+
 
 
 
