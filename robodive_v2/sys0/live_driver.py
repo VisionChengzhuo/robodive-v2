@@ -100,7 +100,7 @@ class RepeatedCorridorObstructionTracker:
         reached = getattr(move_obj, "reached", True)
         err_mm = float(getattr(move_obj, "err_mm", 0.0) or 0.0)
         lag_mm = float(getattr(move_obj, "lag_mm", 0.0) or 0.0)
-        is_obstructed = blocked or (reached is False and max(err_mm, lag_mm) >= 12.0)
+        is_obstructed = blocked or (reached is False and max(err_mm, lag_mm) >= 10.0)
         if not is_obstructed:
             return None
 
@@ -691,6 +691,12 @@ class Sys0LiveMotionHook:
         if chase_note and hasattr(res, "notes") and isinstance(res.notes, list):
             res.notes.append(chase_note)
 
+        # Clear any stale pending preempt receipt immediately on successful grasp (`holding=True`)
+        if is_close and getattr(res, "holding", None) is True and self._consume_pending_receipt_fn is not None:
+            try:
+                self._consume_pending_receipt_fn()
+            except Exception:
+                pass
         # D17 consecutive grasp-failure backoff tracking
         if is_close and self.cfg.enable_d17_grasp_backoff:
             holding = getattr(res, "holding", None)
