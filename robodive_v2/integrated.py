@@ -1027,8 +1027,15 @@ def build_arg_parser() -> argparse.ArgumentParser:
     ap.add_argument(
         "--prompt-profile",
         default="w5b_sweet",
-        choices=("off", "arm_a", "arm_b", "arm_c", "w4b_safe", "w4b_fast", "w5_light", "w5_med", "w5_safe", "w5_fast", "w5b_sweet", "w5b_gold", "w6b_gold"),
+        choices=("off", "arm_a", "arm_b", "arm_c", "w4b_safe", "w4b_fast", "w5_light", "w5_med", "w5_safe", "w5_fast", "w5b_sweet", "w5b_gold", "w6b_gold", "w8_fast"),
         help="Static RoboDive v2 streaming execution harness profile (ignored in sync_baseline)",
+    )
+    ap.add_argument(
+        "--motion-mode",
+        dest="robodojo_motion_profile",
+        default=None,
+        choices=("v1", "v2", "v3"),
+        help="Phase-2 opt-in System-0 motion speed profile (e.g. v3 per V-Ruling #349; strictly robodive_v2-only, ignored in sync_baseline)",
     )
     ap.add_argument(
         "--effort-routing",
@@ -1079,6 +1086,7 @@ def config_from_args(args: argparse.Namespace) -> IntegratedConfig:
         enable_sys0_midmotion_preempt=not args.disable_preempt,
         enable_t3j_triangulation=bool(args.enable_t3j),
         enable_pre_descend_refine=bool(args.enable_pre_descend),
+        robodojo_motion_profile=(args.robodojo_motion_profile if args.mode == "robodive_v2" else None),
     )
 
 

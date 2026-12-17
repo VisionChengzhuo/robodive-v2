@@ -84,6 +84,17 @@ _STREAM_EOF = object()
 # Static, immutable, 100% task/object/benchmark/disturbance-agnostic system-prompt addenda.
 # Appended ONCE at episode setup ONLY when `mode == "robodive_v2"` (never in `sync_baseline`)
 # to preserve prefix KV-cache stability and zero upstream `hexashell/` modification.
+ROBODIVE_V2_PROMPT_W8_FAST = """
+
+# Full-Duplex Streaming Execution Runtime (Phase-2 Zero-Waste Move-First)
+
+This runtime executes top-level Python statements incrementally as you stream them and prefetches perception queries concurrently with streaming:
+
+1. **Move-First on Turn 1 (zero idle first turns)**: Place `robot.measure(...)` calls at the top of the cell so they prefetch while streaming. Check `Thing` validity with `t.found` (never `t.ok`; only `Move` has `.ok`/`.reached` and `Grip` has `.holding`). Whenever the pick target has `t.found` (without `t.warning`) and the destination is also `t.found`, chain `approach -> descend -> gripper close -> if g.holding: lift -> transit above destination` in the SAME concise cell (~6–12 lines). If the destination is `not found`, move empty-handed above the destination region in the SAME Turn-1 cell to localize it with an unobstructed wrist view BEFORE closing the gripper (a held object can occlude the wrist camera).
+2. **Preserve precision on tight contacts & releases**: For tight/articulated contact alignment, uncertain targets (`not t.found` or `t.warning`), or before an unverified release, use `dry_run=True` to verify reachability and call `robot.look()` before committing. Keep wrist orientation consistent across consecutive moves to conserve step budget.
+3. **Skip redundant confirmation turns & follow motion notes**: Never spend a reply solely to call `robot.look()` or `print(robot.state())` after a clean free-space move (`m.ok` / `g.holding`)—the runtime already appends post-motion state. If a motion returns `BLOCKED`, `short of target`, or `NotExecuted`, read its `notes` and adjust clearance or approach angle rather than repeating the identical move.
+"""
+
 ROBODIVE_V2_PROMPT_W6B_GOLD = """
 
 # Full-Duplex Streaming Execution Runtime (Balanced Move-First + Unobstructed View)
@@ -170,6 +181,8 @@ def build_robodive_v2_harness_addendum(
     parts: List[str] = []
     if prof == "w5_light":
         parts.append(ROBODIVE_V2_PROMPT_W5_LIGHT)
+    elif prof == "w8_fast":
+        parts.append(ROBODIVE_V2_PROMPT_W8_FAST)
     elif prof == "w6b_gold":
         parts.append(ROBODIVE_V2_PROMPT_W6B_GOLD)
     elif prof in ("w5b_sweet", "w5b_gold"):

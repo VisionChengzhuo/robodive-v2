@@ -61,13 +61,13 @@ def build_robodojo_integrated_config(cfg: Mapping[str, Any] | None = None) -> In
 
     two_hands_raw = _env_or_cfg(raw, "two_hands", None)
     two_hands_val: bool | None = None if two_hands_raw is None else _as_bool(two_hands_raw, True)
-    motion_prof_raw = _env_or_cfg(raw, "motion_profile", None)
+    motion_prof_raw = _env_or_cfg(raw, "motion_profile", _env_or_cfg(raw, "motion_mode", None))
     motion_prof = str(motion_prof_raw).strip().lower() if motion_prof_raw else None
     if motion_prof is not None and motion_prof not in ("v1", "v2", "v3"):
         raise ValueError(f"Invalid ROBODIVE_MOTION_PROFILE={motion_prof!r}")
 
     prompt_profile = str(_env_or_cfg(raw, "prompt_profile", "w5b_sweet")).strip().lower()
-    if prompt_profile not in ("off", "arm_a", "arm_b", "arm_c", "w4b_safe", "w4b_fast", "w5_light", "w5_med", "w5_safe", "w5_fast", "w5b_sweet", "w5b_gold", "w6b_gold"):
+    if prompt_profile not in ("off", "arm_a", "arm_b", "arm_c", "w4b_safe", "w4b_fast", "w5_light", "w5_med", "w5_safe", "w5_fast", "w5b_sweet", "w5b_gold", "w6b_gold", "w8_fast"):
         raise ValueError(f"Invalid ROBODIVE_PROMPT_PROFILE={prompt_profile!r}")
     eff_mode_raw = str(_env_or_cfg(raw, "effort_routing_mode", _env_or_cfg(raw, "adaptive_effort", "fixed"))).strip().lower()
     if eff_mode_raw == "off":

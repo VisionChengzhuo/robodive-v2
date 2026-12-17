@@ -1023,6 +1023,37 @@ def test_wave7b_codex_p0_bug_fixes() -> None:
         tk.stop()
 
 
+def test_wave8_phase2_opt_in_ablation_switches() -> None:
+    """Verify Phase-2 opt-in switches (`--motion-mode v3` per V-Ruling #349, `w8_fast`) default OFF
+    and are strictly ignored in `sync_baseline`.
+    """
+    from robodive_v2.duplex.engine import ROBODIVE_V2_PROMPT_W8_FAST, build_robodive_v2_harness_addendum
+    from robodive_v2.eval.xpl_policy import build_robodojo_integrated_config
+    from robodive_v2.integrated import build_arg_parser, config_from_args
+
+    ap = build_arg_parser()
+    # Default off
+    a_def = config_from_args(ap.parse_args(["--bench", "liberopro2", "--task", "t0", "--seed", "1", "--out", "/tmp/x"]))
+    assert a_def.robodojo_motion_profile is None
+    # Opt-in v3 in robodive_v2, strictly ignored in sync_baseline
+    a_v3 = config_from_args(ap.parse_args(["--bench", "liberopro2", "--task", "t0", "--seed", "1", "--out", "/tmp/x", "--motion-mode", "v3", "--prompt-profile", "w8_fast"]))
+    assert a_v3.robodojo_motion_profile == "v3" and a_v3.prompt_profile == "w8_fast"
+    a_sync = config_from_args(ap.parse_args(["--bench", "liberopro2", "--task", "t0", "--seed", "1", "--out", "/tmp/x", "--mode", "sync_baseline", "--motion-mode", "v3"]))
+    assert a_sync.robodojo_motion_profile is None
+    assert a_sync.metadata_dict()["switches"]["robodojo_motion_profile"] is None
+
+    rd_v3 = build_robodojo_integrated_config({"robodive_motion_mode": "v3", "robodive_prompt_profile": "w8_fast"})
+    assert rd_v3.robodojo_motion_profile == "v3" and rd_v3.prompt_profile == "w8_fast"
+    rd_sync = build_robodojo_integrated_config({"robodive_mode": "sync_baseline", "robodive_motion_mode": "v3"})
+    assert rd_sync.robodojo_motion_profile is None
+
+    add = build_robodive_v2_harness_addendum(prompt_profile="w8_fast", enable_compound_cell_prompt=True, two_hands=False)
+    assert add == ROBODIVE_V2_PROMPT_W8_FAST
+    for forbidden in ("book", "caddy", "bowl", "drawer", "libero", "robodojo", "target.ok"):
+        assert forbidden not in add.lower()
+
+
+
 
 
 
