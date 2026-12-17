@@ -289,6 +289,7 @@ class Sam3TrackerEngine:
         point_uv: Optional[Sequence[float]] = None,
         bbox_xyxy: Optional[Sequence[float]] = None,
         init_mask: Optional[np.ndarray] = None,
+        robot_mask: Optional[np.ndarray] = None,
         image_id: Optional[str] = None,
         return_mask: bool = True,
     ) -> Dict[str, Any]:
@@ -355,6 +356,26 @@ class Sam3TrackerEngine:
             torch.cuda.synchronize()
             step_ms = (time.perf_counter() - t_step0) * 1000.0
 
+            mask_bool = self._decode_pred_mask(out["pred_masks"], h, w)
+            obj_logit = float(out["object_score_logits"].reshape(-1)[0].item())
+            obj_score = sigmoid_safe(obj_logit)
+            iou_score = float(out["iou_score"].reshape(-1)[0].item()) if "iou_score" in out else 1.0
+
+            # Pre-conditioning-memory occlusion & area gating (Codex #2 P0-4):
+            # reject arm-occluded, empty, oversized, or low-score init masks BEFORE committing
+            # `cond_frame_outputs[0]` to `self._tracks`.
+            raw_area = int(np.count_nonzero(mask_bool))
+            if raw_area < 25 or raw_area > int(0.35 * h * w):
+                return {"ok": False, "track_id": tid, "frame_idx": 0, "error": "invalid_init_mask_area"}
+            if obj_logit < self.occlusion_logit_thresh:
+                return {"ok": False, "track_id": tid, "frame_idx": 0, "error": "init_mask_low_object_score"}
+            if robot_mask is not None and np.asarray(robot_mask).shape == (h, w):
+                rm = np.asarray(robot_mask, dtype=bool)
+                rob_ov = float(np.count_nonzero(mask_bool & rm)) / float(max(1, raw_area))
+                clean_area = int(np.count_nonzero(mask_bool & ~rm))
+                if rob_ov > self.max_robot_overlap_for_mem or clean_area < 25:
+                    return {"ok": False, "track_id": tid, "frame_idx": 0, "error": "init_mask_robot_occluded"}
+
             st.output_dict["cond_frame_outputs"][0] = self._compact_mem_entry(out, keep_spatial_mem=True)
             st.next_frame_idx = 1
             now_ts = time.monotonic()
@@ -362,10 +383,6 @@ class Sam3TrackerEngine:
             self._tracks[tid] = st
             self._evict_stale_tracks_locked(now_ts)
 
-            mask_bool = self._decode_pred_mask(out["pred_masks"], h, w)
-            obj_logit = float(out["object_score_logits"].reshape(-1)[0].item())
-            obj_score = sigmoid_safe(obj_logit)
-            iou_score = float(out["iou_score"].reshape(-1)[0].item()) if "iou_score" in out else 1.0
             centroid_uv, bbox, area = _summarize_mask(mask_bool)
 
             resp: Dict[str, Any] = {
@@ -564,15 +581,19 @@ def create_tracker_http_server(
                 if path == "/track/init":
                     rgb = _decode_image_b64(str(body["image_b64"]))
                     init_mask = rle_to_mask(body["mask_rle"]) if isinstance(body.get("mask_rle"), Mapping) else None
-                    resp = engine.init_track(
-                        track_id=str(body["track_id"]),
-                        rgb=rgb,
-                        point_uv=body.get("point_uv"),
-                        bbox_xyxy=body.get("bbox_xyxy"),
-                        init_mask=init_mask,
-                        image_id=body.get("image_id"),
-                        return_mask=bool(body.get("return_mask", True)),
-                    )
+                    rmask = rle_to_mask(body["robot_mask_rle"]) if isinstance(body.get("robot_mask_rle"), Mapping) else None
+                    init_kw: Dict[str, Any] = {
+                        "track_id": str(body["track_id"]),
+                        "rgb": rgb,
+                        "point_uv": body.get("point_uv"),
+                        "bbox_xyxy": body.get("bbox_xyxy"),
+                        "init_mask": init_mask,
+                        "image_id": body.get("image_id"),
+                        "return_mask": bool(body.get("return_mask", True)),
+                    }
+                    if rmask is not None:
+                        init_kw["robot_mask"] = rmask
+                    resp = engine.init_track(**init_kw)
                     self._send_json(HTTPStatus.OK, resp)
                     return
                 if path == "/track/step":
