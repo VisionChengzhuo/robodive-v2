@@ -912,6 +912,8 @@ def test_wave4_check_scene_changed_outside_robot_d02_vs_base_and_d09():
     hook_aim = LiveSimSys1Hook(PureRGBMotionMonitor(), None, sys1_verifier=v_aim, benchmark="liberopro2")
     host.img, host.rmask = im0, rm0
     hook_aim.on_after_dispatch("measure", ("obj",), {}, SimpleNamespace(id=1, label="obj", found=True, center_xyz=obj_pt, top=0.05), host=host, sim_step=1)
+    assert abs((hook_aim.get_nearest_cached_top_z((obj_pt[0] + 0.02, obj_pt[1])) or 0.0) - 0.05) < 1e-6
+    assert hook_aim.get_nearest_cached_top_z((obj_pt[0] + 0.50, obj_pt[1])) is None
     hook_aim.on_before_dispatch("goto", ((obj_pt[0], obj_pt[1], 0.08),), {}, host=host)
     assert hook_aim.telemetry_snapshot()["jev_aim_checks"] == 1
     # Wait briefly for fast mock transport, then verify non-blocking advisory note on Move.notes (ZERO hard veto!)

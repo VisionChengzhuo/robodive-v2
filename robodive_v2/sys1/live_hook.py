@@ -253,6 +253,21 @@ class LiveSimSys1Hook:
         with self._lock:
             return len(self._measured_targets)
 
+    def get_nearest_cached_top_z(self, xy: Sequence[float], *, max_xy_dist_m: float = 0.12) -> Optional[float]:
+        """Return nearest single-episode measured Thing `top_z` within `max_xy_dist_m` (pure RGB)."""
+        if xy is None or len(xy) < 2:
+            return None
+        best_d = float(max_xy_dist_m)
+        best_z: Optional[float] = None
+        with self._lock:
+            for rec in self._measured_targets.values():
+                c3 = rec["center_xyz"]
+                d = math.hypot(c3[0] - float(xy[0]), c3[1] - float(xy[1]))
+                if d <= best_d:
+                    best_d = d
+                    best_z = float(rec.get("top_z", c3[2]))
+        return best_z
+
     def peek_pending_preempt(self) -> Optional[PreemptSignal]:
         """Inspect latest unconsumed pure-RGB `PreemptSignal` (e.g. tail of `goto` before `gripper`)."""
         with self._lock:
