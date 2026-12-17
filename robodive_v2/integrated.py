@@ -192,8 +192,10 @@ class IntegratedConfig:
     def to_sys1_config(self) -> Sys1Config:
         is_v2 = self.mode == "robodive_v2"
         jev_on = is_v2 and self.enable_sys1_jev_verify
+        has_klink = bool(os.environ.get("KLINK_API_KEY") or os.environ.get("ROBODIVE_SYS1_FALLBACK_KEY"))
         return Sys1Config(
             backend="jev" if jev_on else "disabled",
+            fallback_backend="luna" if (jev_on and has_klink) else "disabled",
             enable_silent_finish=jev_on,
             enable_pre_action_corroboration=jev_on,
             enable_constrained_recheck=jev_on,
@@ -613,6 +615,7 @@ class RoboDiveV2Runtime:
         self.live_sys1_hook = LiveSimSys1Hook(
             self.motion_monitor,
             self.perception,
+            sys1_verifier=self.sys1_verifier,
             on_preempt=self._on_live_preempt,
             benchmark=config.benchmark,
             enable_motion_monitor=(config.mode == "robodive_v2" and config.enable_sys1_motion_monitor),
@@ -812,9 +815,12 @@ class RoboDiveV2Runtime:
         self.live_sys1_hook.reset_episode()
         self._last_live_receipt = None
         self._pending_pre_commit_receipt = None
-        for k in self.live_sys0_hook.stats:
-            self.live_sys0_hook.stats[k] = 0
-        self.live_sys0_hook._frame_seq = 0
+        if hasattr(self.live_sys0_hook, "reset_episode"):
+            self.live_sys0_hook.reset_episode()
+        else:
+            for k in self.live_sys0_hook.stats:
+                self.live_sys0_hook.stats[k] = 0
+            self.live_sys0_hook._frame_seq = 0
 
     def close(self) -> None:
         self.perception.close()

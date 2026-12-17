@@ -1504,6 +1504,74 @@ def test_wave2_semicolon_ast_point_prompt_prefetch_k2_barrier_guard_and_d01_prec
     rt.close()
 
 
+def test_wave3_semicolon_leading_space_chunk_boundaries_and_jev_k2_gate() -> None:
+    """Wave-3 (#123/#126): Zero `SyntaxError: unexpected indent` across any `;` chunk split + JEV-gated K=2."""
+    import ast
+    from robodive_v2.duplex.stream_ast import (
+        IncrementalASTStreamSplitter,
+        code_has_post_motion_barrier,
+        code_has_post_motion_measure_or_find,
+    )
+
+    # 1) Exact failing real-Astra cells from Wave-2 (`l2_astra_lp2_48_v2_w2`):
+    real_cells = [
+        "c=robot.measure('cream cheese'); print(c)\nb=robot.measure('basket'); print(b)\nrobot.look('all',tile=True)",
+        "bm=robot.find('agentview',at=(334,300))[0]; pm=robot.find('agentview',at=(390,365))[0]; print(bm,pm); b=robot.measure(bm)",
+        "x,y,_=book.center\nm=robot.goto((x,y,.084),pitch=90,yaw=book.grip_yaw); print(m)\nif m.ok:\n g=robot.gripper('close');print(g)\n if g.holding:\n  print(robot.goto((x,y,.27)))\nrobot.look('all',tile=True)",
+        "b=robot.measure(('agentview',(384,300)));  \t  p=robot.measure(('agentview',(395,368)));   print(b);  ",
+    ]
+    # Test BOTH exact split right after `;` AND 1-char-at-a-time streaming!
+    for cell in real_cells:
+        # Split immediately after every `;` (the exact worst-case boundary!)
+        chunks: List[str] = []
+        buf = ""
+        for ch in cell:
+            buf += ch
+            if ch == ";":
+                chunks.append(buf)
+                buf = ""
+        if buf:
+            chunks.append(buf)
+
+        sp = IncrementalASTStreamSplitter()
+        emitted: List[str] = []
+        for ch_chunk in chunks:
+            stmts, _ = sp.feed(ch_chunk)
+            emitted.extend(s.code for s in stmts)
+        emitted.extend(s.code for s in sp.finalize())
+        assert len(emitted) >= 1
+        for stmt_code in emitted:
+            ast.parse(stmt_code, "<test>", "exec")  # MUST NEVER raise SyntaxError: unexpected indent!
+
+        # 1-char streaming
+        sp_char = IncrementalASTStreamSplitter()
+        emitted_c: List[str] = []
+        for ch in cell:
+            stmts, _ = sp_char.feed(ch)
+            emitted_c.extend(s.code for s in stmts)
+        emitted_c.extend(s.code for s in sp_char.finalize())
+        assert len(emitted_c) >= 1
+        for stmt_code in emitted_c:
+            ast.parse(stmt_code, "<test_char>", "exec")
+
+    # 2) Wave-3 JEV K=2 barrier classification (`D/E` goto+look allowed under JEV; `C` goto+measure blocked)
+    assert code_has_post_motion_barrier("print(robot.goto((.6,.16,.14))); robot.look('all')") is True
+    assert code_has_post_motion_measure_or_find("print(robot.goto((.6,.16,.14))); robot.look('all')") is False
+    assert code_has_post_motion_measure_or_find("print(robot.goto((.6,.16,.14))); print(robot.measure(b)); robot.look('all')") is True
+
+    # 3) LiveSimSys1Hook receives sys1_verifier from RoboDiveV2Runtime for Wave-3 JEV-gated K=2
+    rt_jev = RoboDiveV2Runtime(
+        IntegratedConfig(
+            benchmark="liberopro2",
+            mode="robodive_v2",
+            enable_sys1_jev_verify=True,
+        )
+    )
+    assert rt_jev.live_sys1_hook.sys1_verifier is rt_jev.sys1_verifier
+    rt_jev.close()
+
+
+
 
 
 

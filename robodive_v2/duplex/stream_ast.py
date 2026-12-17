@@ -56,6 +56,9 @@ _PARTIAL_MOTION_RE = re.compile(
 _PARTIAL_BARRIER_RE = re.compile(
     r"""\brobot\.(?:look|look_from|measure|find|image)\s*\("""
 )
+_PARTIAL_MEASURE_OR_FIND_RE = re.compile(
+    r"""\brobot\.(?:measure|find)\s*\("""
+)
 
 _POINT_QUERY_PREFIX = "__pt__:"
 
@@ -91,6 +94,17 @@ def code_has_post_motion_barrier(code: str) -> bool:
         return False
     tail = code[motion_pos + 1 :]
     return _PARTIAL_BARRIER_RE.search(tail) is not None
+
+
+def code_has_post_motion_measure_or_find(code: str) -> bool:
+    """Return True if `code` calls `measure`/`find` AFTER a non-dry-run motion call (cannot be verified by JEV alone)."""
+    if not code:
+        return False
+    motion_pos = SpeculativePerceptionScanner._find_first_motion_pos(code)
+    if motion_pos is None:
+        return False
+    tail = code[motion_pos + 1 :]
+    return _PARTIAL_MEASURE_OR_FIND_RE.search(tail) is not None
 
 
 @dataclass(frozen=True)
@@ -546,6 +560,7 @@ class IncrementalASTStreamSplitter:
         self._in_string: Optional[str] = None  # "'", '"', "'''", '"""'
         self._stmt_index: int = 0
         self._finalized: bool = False
+        self._after_top_level_semi: bool = False
         self.scanner = SpeculativePerceptionScanner(clock=clock)
 
     def reset(self) -> None:
@@ -556,6 +571,7 @@ class IncrementalASTStreamSplitter:
         self._in_string = None
         self._stmt_index = 0
         self._finalized = False
+        self._after_top_level_semi = False
         self.scanner.reset()
 
     def feed(self, code_delta: str) -> Tuple[List[StreamedStatement], List[SpeculativePerceptionIntent]]:
@@ -569,6 +585,11 @@ class IncrementalASTStreamSplitter:
         ready: List[StreamedStatement] = []
 
         self._partial_line += code_delta
+        if self._after_top_level_semi:
+            self._partial_line = self._partial_line.lstrip(" \t")
+            if self._partial_line:
+                self._after_top_level_semi = False
+
         while "\n" in self._partial_line:
             line, self._partial_line = self._partial_line.split("\n", 1)
             full_line = line + "\n"
@@ -596,6 +617,8 @@ class IncrementalASTStreamSplitter:
             seg = src[:semi_idx].strip()
             if not seg:
                 self._partial_line = src[semi_idx + 1 :].lstrip(" \t")
+                if not self._partial_line:
+                    self._after_top_level_semi = True
                 continue
             if _COMPOUND_START_RE.match(seg) or _COMPOUND_CONT_RE.match(seg):
                 # Compound one-liner like `if cond: a=1; b=2` must stay whole until `\n` or finalize()
@@ -604,6 +627,27 @@ class IncrementalASTStreamSplitter:
                 break
             ready.extend(self._compile_and_emit(seg, is_final=False))
             self._partial_line = src[semi_idx + 1 :].lstrip(" \t")
+            if not self._partial_line:
+                self._after_top_level_semi = True
+        return ready
+
+    def finalize(self) -> List[StreamedStatement]:
+        """Flush any remaining partial line/compound block at end-of-stream."""
+        if self._finalized:
+            return []
+        self._finalized = True
+        ready: List[StreamedStatement] = []
+        if self._partial_line:
+            if self._after_top_level_semi:
+                self._partial_line = self._partial_line.lstrip(" \t")
+                self._after_top_level_semi = False
+            if self._partial_line:
+                self._stmt_lines.append(self._partial_line)
+            self._partial_line = ""
+        if self._stmt_lines:
+            src = "".join(self._stmt_lines)
+            self._stmt_lines.clear()
+            ready.extend(self._compile_and_emit(src, is_final=True))
         return ready
 
     @staticmethod
@@ -649,21 +693,6 @@ class IncrementalASTStreamSplitter:
                 return i
             i += 1
         return None
-
-    def finalize(self) -> List[StreamedStatement]:
-        """Flush any remaining partial line/compound block at end-of-stream."""
-        if self._finalized:
-            return []
-        self._finalized = True
-        ready: List[StreamedStatement] = []
-        if self._partial_line:
-            self._stmt_lines.append(self._partial_line)
-            self._partial_line = ""
-        if self._stmt_lines:
-            src = "".join(self._stmt_lines)
-            self._stmt_lines.clear()
-            ready.extend(self._compile_and_emit(src, is_final=True))
-        return ready
 
     def _process_complete_line(self, line: str) -> List[StreamedStatement]:
         ready: List[StreamedStatement] = []

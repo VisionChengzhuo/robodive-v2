@@ -56,6 +56,7 @@ from .stream_ast import (
     SpeculativePerceptionIntent,
     StreamedStatement,
     code_has_post_motion_barrier,
+    code_has_post_motion_measure_or_find,
     encode_point_query,
 )
 from .streaming_gateway import StreamingGatewayAdapter, StreamingReply
@@ -301,11 +302,13 @@ class DuplexDispatchInterceptor:
         self.saw_motion_in_cell: bool = False
         self.saw_settle_barrier_in_cell: bool = False
         self.saw_post_motion_barrier_in_cell: bool = False
+        self.saw_post_motion_measure_in_cell: bool = False
 
     def reset_cell_flags(self) -> None:
         self.saw_motion_in_cell = False
         self.saw_settle_barrier_in_cell = False
         self.saw_post_motion_barrier_in_cell = False
+        self.saw_post_motion_measure_in_cell = False
 
     def dispatch(self, name: str, args: tuple, kwargs: dict) -> Any:
         op = str(name or "").strip().lower()
@@ -322,6 +325,7 @@ class DuplexDispatchInterceptor:
             self.saw_settle_barrier_in_cell = True
             if self.saw_motion_in_cell:
                 self.saw_post_motion_barrier_in_cell = True
+                self.saw_post_motion_measure_in_cell = True
             if self.saw_motion_in_cell and self._get_latest_frame is not None:
                 self.safety.acquire_settle_barrier(
                     self._get_latest_frame,
@@ -883,11 +887,30 @@ class DuplexEpisodeRunner:
                 pass
             return {}
 
+        def _k2_blocked_by_code(code_txt: str) -> bool:
+            if not code_has_post_motion_barrier(code_txt):
+                return False
+            if self.cfg.enable_sys1_jev_verify and self.live_sys1_hook is not None:
+                # Wave-3 Optimistic K=2 + 0% FPR JEV gate (#122/#126):
+                # Allow optimistic K=2 on `D/E` class (`goto; look()`) ONLY when:
+                # (1) no post-motion `measure`/`find` exists (not `C` class), AND
+                # (2) EpisodeThingCache has >=2 measured objects (pickup & destination known).
+                if code_has_post_motion_measure_or_find(code_txt):
+                    return True
+                recorded = 0
+                if hasattr(self.live_sys1_hook, "telemetry_snapshot"):
+                    try:
+                        recorded = int(self.live_sys1_hook.telemetry_snapshot().get("thing_cache_recorded", 0))
+                    except Exception:
+                        recorded = 0
+                return recorded < 2
+            return True
+
         def _launch_k2_if_clear(name: str, args: tuple, kwargs: dict, pred_fk: Mapping[str, Any]) -> None:
             if not self.cfg.enable_k2_double_buffer or ep.conv is None:
                 return
             code_txt = str(inflight_ctx.get("code") or "")
-            if code_has_post_motion_barrier(code_txt):
+            if _k2_blocked_by_code(code_txt):
                 return
             est_rem_s = max(self.cfg.k2_min_remaining_s, float(kwargs.get("_est_duration_s", 2.0)))
             # Build 100% OpenAI-legal deep-copied snapshot (never mutates live ep.conv!)
@@ -943,7 +966,7 @@ class DuplexEpisodeRunner:
             if not pred_fk:
                 return
             code_txt = str(inflight_ctx.get("code") or "")
-            if code_has_post_motion_barrier(code_txt):
+            if _k2_blocked_by_code(code_txt):
                 return
             if not bool(inflight_ctx.get("stream_done", True)):
                 # Defer K=2 until the rest of this cell's code finishes streaming (typically <0.3s)
@@ -953,6 +976,7 @@ class DuplexEpisodeRunner:
             _launch_k2_if_clear(name, args, kwargs, pred_fk)
 
         inflight_ctx["launch_k2_if_clear"] = _launch_k2_if_clear
+        inflight_ctx["k2_blocked_by_code"] = _k2_blocked_by_code
 
         def _on_before_disp(op: str, args: tuple, kwargs: dict, commit_locked: bool) -> None:
             if self.live_sys1_hook is None:
@@ -1135,6 +1159,20 @@ class DuplexEpisodeRunner:
             disturbance_seen_in_turn[0] = False
             turn_had_error = False
             turn_note_changed = False
+            if (
+                self.cfg.enable_sys1_jev_verify
+                and self.live_sys1_hook is not None
+                and hasattr(self.live_sys1_hook, "capture_cell_before_frame")
+            ):
+                try:
+                    self.live_sys1_hook.capture_cell_before_frame(
+                        getattr(ep.session, "host", None),
+                        sim_step=int(ep.session.step or 0),
+                        turn_id=ep.turns,
+                        generation=self.safety.generation,
+                    )
+                except Exception:
+                    pass
 
             # Use pre-validated K=2 standby candidate if available (0 ms cloud wait!)
             if pending_standby is not None:
@@ -1205,7 +1243,8 @@ class DuplexEpisodeRunner:
                         deferred = inflight_ctx.get("deferred_k2")
                         if deferred is not None:
                             inflight_ctx["deferred_k2"] = None
-                            if self.tracker.is_in_motion and not code_has_post_motion_barrier(inflight_ctx["code"]):
+                            blocked_fn = inflight_ctx.get("k2_blocked_by_code") or code_has_post_motion_barrier
+                            if self.tracker.is_in_motion and not blocked_fn(inflight_ctx["code"]):
                                 launch_fn = inflight_ctx.get("launch_k2_if_clear")
                                 if callable(launch_fn):
                                     launch_fn(*deferred)
@@ -1252,7 +1291,8 @@ class DuplexEpisodeRunner:
                 deferred = inflight_ctx.get("deferred_k2")
                 if deferred is not None:
                     inflight_ctx["deferred_k2"] = None
-                    if self.tracker.is_in_motion and not code_has_post_motion_barrier(str(inflight_ctx.get("code") or "")):
+                    blocked_fn = inflight_ctx.get("k2_blocked_by_code") or code_has_post_motion_barrier
+                    if self.tracker.is_in_motion and not blocked_fn(str(inflight_ctx.get("code") or "")):
                         launch_fn = inflight_ctx.get("launch_k2_if_clear")
                         if callable(launch_fn):
                             launch_fn(*deferred)
@@ -1354,12 +1394,36 @@ class DuplexEpisodeRunner:
                 ep.end = "finish"
                 return
             if self.double_buffer.has_standby_or_inflight and not ep.session.over:
+                effective_barrier = interceptor.saw_post_motion_barrier_in_cell
+                if (
+                    effective_barrier
+                    and self.cfg.enable_sys1_jev_verify
+                    and not interceptor.saw_post_motion_measure_in_cell
+                    and self.live_sys1_hook is not None
+                    and hasattr(self.live_sys1_hook, "verify_k2_standby_with_jev")
+                    and not turn_had_error
+                    and not turn_note_changed
+                    and not disturbance_seen_in_turn[0]
+                ):
+                    try:
+                        approved, _verdict = self.live_sys1_hook.verify_k2_standby_with_jev(
+                            getattr(ep.session, "host", None),
+                            subgoal_desc=f"Confirm motion completed cleanly for: {ep.session.instruction}",
+                            sim_step=int(ep.session.step or 0),
+                            turn_id=ep.turns,
+                            generation=self.safety.generation,
+                        )
+                        if approved:
+                            effective_barrier = False
+                            self.tracker.record_jev_turn_saved()
+                    except Exception:
+                        pass
                 swap = self.double_buffer.await_and_validate_swap(
                     get_current_fk(),
                     cell_ok=not turn_had_error,
                     instruction_changed=turn_note_changed,
                     has_disturbance=disturbance_seen_in_turn[0],
-                    has_settle_barrier=interceptor.saw_post_motion_barrier_in_cell,
+                    has_settle_barrier=effective_barrier,
                 )
                 if swap.accepted and swap.candidate is not None:
                     pending_standby = swap.candidate
