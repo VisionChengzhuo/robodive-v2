@@ -577,10 +577,25 @@ def test_wave5_doppio_frame_hub_bimanual_fk_arrival_gate_and_reasoning_replay(tm
             plan_ready_mono=0.2,
             predicted_start_fk={"at": (0.10, 0.10, 0.10), "approx_compound": True},
         )
+        # Wave-9e Codex #3 P0-1: even `approx_compound` MUST NEVER bypass large 43cm FK drift!
         dec = db.await_and_validate_swap(
             {"at": (0.50, 0.20, 0.25)}, cell_ok=True, arrival_consistency_ok=True
         )
-        assert dec.accepted is True and dec.reason == "committed"
+        assert dec.accepted is False and "fk_pos_drift" in dec.reason
+        # Matching pose within tolerance commits cleanly
+        db._standby = StandbyCandidate(
+            generation=safety.generation,
+            code=good_code,
+            reply=rep,
+            dry_run=DryRunReport(ok=True, est_duration_s=1.0, predicted_end_fk={"at": (0.5, 0.2, 0.25)}, provenance="pure_rgb_fk"),
+            plan_started_mono=0.3,
+            plan_ready_mono=0.4,
+            predicted_start_fk={"at": (0.50, 0.20, 0.25), "approx_compound": True},
+        )
+        dec2 = db.await_and_validate_swap(
+            {"at": (0.505, 0.201, 0.249)}, cell_ok=True, arrival_consistency_ok=True
+        )
+        assert dec2.accepted is True and dec2.reason == "committed"
     finally:
         db.close()
 
@@ -1444,7 +1459,7 @@ def test_wave9_codex2_hardening_all_p0_p1() -> None:
             ["--bench", "liberopro2", "--task", "t0", "--seed", "1", "--out", "/tmp/x", "--prompt-profile", "w9_concise_safe"]
         )
     )
-    assert ns_w9.prompt_profile == "w9_concise_safe" and ns_w9.effective_k2_double_buffer() is True
+    assert ns_w9.prompt_profile == "w9_concise_safe" and ns_w9.effective_k2_double_buffer() is False
 
     # 0b) Wave-9b `w9b_concise_fast` prompt profile (#599): zero forbidden words, explicit `not dest.found` gate
     #     first + inline `d2 = robot.measure(dest)` instead of forced turn-splitting `robot.look()`
@@ -1460,7 +1475,7 @@ def test_wave9_codex2_hardening_all_p0_p1() -> None:
             ["--bench", "liberopro2", "--task", "t0", "--seed", "1", "--out", "/tmp/x", "--prompt-profile", "w9b_concise_fast"]
         )
     )
-    assert ns_w9b.prompt_profile == "w9b_concise_fast" and ns_w9b.effective_k2_double_buffer() is True
+    assert ns_w9b.prompt_profile == "w9b_concise_fast" and ns_w9b.effective_k2_double_buffer() is False
 
     # 0c) Wave-9c `w9c_two_phase` prompt profile (#612): zero forbidden words, Phase-1 stop above dest
     #     with fresh overhead look() + Phase-2 direct single-cell descend->open
@@ -1476,7 +1491,7 @@ def test_wave9_codex2_hardening_all_p0_p1() -> None:
             ["--bench", "liberopro2", "--task", "t0", "--seed", "1", "--out", "/tmp/x", "--prompt-profile", "w9c_two_phase"]
         )
     )
-    assert ns_w9c.prompt_profile == "w9c_two_phase" and ns_w9c.effective_k2_double_buffer() is True
+    assert ns_w9c.prompt_profile == "w9c_two_phase" and ns_w9c.effective_k2_double_buffer() is False
 
     # 1) P0-A: Move.notes slip detection & unexpected holding: True->False transition (NO .dropped attr!)
     import threading
@@ -1750,6 +1765,57 @@ def test_wave9_codex2_hardening_all_p0_p1() -> None:
 
     ep_shrink = SimpleNamespace(conv=_FakeConvShrink())
     assert DuplexEpisodeRunner._recover_from_413_payload_too_large(ep_shrink) == 2
+
+    # 10) Wave-9e Codex #3 P0-2 + P0-1 + P0-A regression tests:
+    # (a) Valid pending `abort_replan` receipt MUST survive K=2 `invalidate_all()` generation bump!
+    rt3 = RoboDiveV2Runtime(IntegratedConfig(benchmark="liberopro2", mode="robodive_v2"))
+    try:
+        rt3.live_sys1_hook._ckpt_track_meta = {"anchor_id": "target_X", "active": True}
+        rt3.motion_monitor._target = SimpleNamespace(anchor_id="target_X")
+        sig3 = SimpleNamespace(
+            kind="target_moved",
+            arm="single",
+            frame_id=9,
+            sim_step=20,
+            generation=rt3.runner.safety.generation,
+            mono_ts=time.monotonic(),
+            anchor_id="target_X",
+            displacement_m=0.14,
+            delta_xyz_m=(0.14, 0.0, 0.0),
+            new_target_xyz=None,
+            occluded=False,
+            obstacle_aabb_world=None,
+            obstacle_provenance="pure_rgb_triangulation",
+            confidence=0.95,
+        )
+        rec3 = rt3._on_live_preempt(sig3)
+        assert rec3 is not None and rec3.accepted is True
+        # Simulate K=2 standby invalidation bumping safety.generation before gripper('close')
+        rt3.runner.double_buffer.invalidate_all("foreground_runtime_close")
+        popped3 = rt3._consume_pending_live_receipt(arm="single")
+        assert popped3 is not None and popped3.anchor_id == "target_X" and popped3.episode_uid == rec3.episode_uid
+    finally:
+        rt3.close()
+
+    # (b) Codex #3 P0-1: subscript mutation `p[0] = 0.9` fails closed (`[]`) & unresolved xyz+by fails closed (`[]`)
+    assert extract_cell_motion_ops("p = [0.4, 0.0, 0.2]\np[0] = 0.9\nrobot.goto(p)\n") == []
+    assert extract_cell_motion_ops("robot.goto(unknown_xyz, by=(0.0, 0.0, 0.1))\n") == []
+
+    # (c) Codex #3 P0-A: `goto(slip) -> look() -> gripper()` / `home()` MUST STILL block blind motion in same cell!
+    from hexashell.kernel.host import CallFailed
+    ic._raw_dispatch = _raw_solid_dispatch
+    ic.reset_cell_flags()
+    ic.dispatch("gripper", ("close",), {})
+    ic.dispatch("goto", ((0.3, 0.0, 0.3),), {})
+    assert ic._slip_blind_block_active is True
+    # Sensing (`look`) is permitted, but MUST NOT clear the intra-cell blind-motion latch!
+    ic.dispatch("look", ("all",), {})
+    assert ic._slip_blind_block_active is True
+    with pytest.raises(CallFailed, match="carry_slip_detected"):
+        ic.dispatch("gripper", ("open",), {})
+    with pytest.raises(CallFailed, match="carry_slip_detected"):
+        ic.dispatch("home", (), {})
+
 
 
 

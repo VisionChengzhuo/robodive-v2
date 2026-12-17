@@ -787,8 +787,9 @@ class DuplexDispatchInterceptor:
         tier = classify_call_safety(op, args, kwargs, current_fk=cur_fk, config=self.cfg)
 
         # Perception calls: enforce sync_settle_barrier after motion + check speculative SAM 3 prefetch
+        # (Wave-9e Codex #3 P0-A: sensing is permitted while slip latch is active, but does NOT clear
+        # the intra-cell blind-motion block — only the next turn's replan boundary resets it!)
         if op in ("find", "measure"):
-            self._slip_blind_block_active = False
             self.saw_settle_barrier_in_cell = True
             self.saw_any_measure_or_find_in_cell = True
             if self.saw_motion_in_cell:
@@ -812,9 +813,8 @@ class DuplexDispatchInterceptor:
                 self._on_after_dispatch(op, args, kwargs, result, False)
             return result
 
-        # Render / camera image capture calls
+        # Render / camera image capture calls (permitted while slip latch is active; does NOT clear it!)
         if op in ("look", "look_from", "image"):
-            self._slip_blind_block_active = False
             self.saw_settle_barrier_in_cell = True
             if self.saw_motion_in_cell:
                 self.saw_post_motion_barrier_in_cell = True
@@ -836,10 +836,10 @@ class DuplexDispatchInterceptor:
 
         # Motion calls
         if op in ("goto", "gripper", "home", "wait", "arc", "both"):
-            # Wave-9 Codex #2 P0-A intra-statement slip guard: if a held object already slipped out
-            # earlier inside the same compound statement (`if`/`for`/`def`) without a fresh look()/measure(),
-            # fail cleanly via CallFailed so blind Descend+Open+Retract never burn 43+ sim steps!
-            if self._slip_blind_block_active and op in ("goto", "gripper", "arc", "both"):
+            # Wave-9d/9e Codex #2/#3 P0-A intra-statement slip guard: if a held solid object already
+            # slipped out earlier in this cell, block ALL subsequent blind motions (`goto`, `gripper`,
+            # `arc`, `both`, `home`) until System-2 replans on the next turn (sensing still allowed)!
+            if self._slip_blind_block_active and op in ("goto", "gripper", "arc", "both", "home"):
                 from hexashell.kernel.host import CallFailed
 
                 raise CallFailed(
@@ -2113,8 +2113,10 @@ class DuplexEpisodeRunner:
             on_async_cruise_enter=_on_async_cruise,
             on_before_dispatch=_on_before_disp,
             on_after_dispatch=_on_after_disp,
-            on_runtime_state_mutation=lambda kind, _arm: self.double_buffer.invalidate_all(
-                f"foreground_runtime_{kind}"
+            on_runtime_state_mutation=lambda kind, _arm: (
+                self.double_buffer.invalidate_all(f"foreground_runtime_{kind}")
+                if self.double_buffer.has_standby_or_inflight
+                else None
             ),
             sys0_manages_gripper_commit_lock=sys0_manages_gripper_lock,
             dispatch_lock=dispatch_lock,

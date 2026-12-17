@@ -114,7 +114,9 @@ def test_integrated_cli_and_config_parity() -> None:
     )
     icfg_v2 = config_from_args(args_v2)
     assert icfg_v2.effective_reasoning_effort() == "high"
-    assert icfg_v2.to_duplex_config().enable_k2_double_buffer is True
+    # Wave-9e Codex #3 P0-1: K=2 defaults OFF across both benchmarks; opt-in via --enable-k2
+    assert icfg_v2.to_duplex_config().enable_k2_double_buffer is False
+    assert config_from_args(ap.parse_args(["--bench", "liberopro2", "--task", "t0", "--seed", "1", "--out", "/tmp/o", "--enable-k2"])).to_duplex_config().enable_k2_double_buffer is True
     assert icfg_v2.to_sys1_config().enable_silent_finish is False  # Default OFF!
     assert icfg_v2.to_duplex_config().realtime_stress_hz == pytest.approx(10.0)
 

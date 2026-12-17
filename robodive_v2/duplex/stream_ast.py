@@ -1583,9 +1583,11 @@ def _extract_dict_kw_spec(node: Optional[ast.AST], env: Optional[Mapping[str, An
 
 
 def _invalidate_target_names(tgt: ast.AST, env: Dict[str, Any]) -> None:
-    """Remove assigned variable name(s) from `env` when an RHS cannot be resolved statically."""
+    """Remove assigned/mutated variable name(s) from `env` (handles subscripts like `p[0] = 0.9`)."""
     if isinstance(tgt, ast.Name):
         env.pop(tgt.id, None)
+    elif isinstance(tgt, (ast.Subscript, ast.Attribute)):
+        _invalidate_target_names(tgt.value, env)
     elif isinstance(tgt, (ast.Tuple, ast.List)):
         for elt in tgt.elts:
             _invalidate_target_names(elt, env)
@@ -1666,20 +1668,27 @@ def extract_cell_motion_ops(
                 if isinstance(dry_node, ast.Constant) and bool(dry_node.value):
                     continue
                 arm: Optional[str] = None
-                xyz = _eval_numeric_vec3(kw_map.get("xyz"), local_env)
-                by = _eval_numeric_vec3(kw_map.get("by"), local_env)
+                xyz_node = kw_map.get("xyz")
+                by_node = kw_map.get("by")
+                xyz = _eval_numeric_vec3(xyz_node, local_env) if xyz_node is not None else None
+                by = _eval_numeric_vec3(by_node, local_env) if by_node is not None else None
                 if len(node.args) >= 2:
                     a0 = _eval_safe_expr(node.args[0], local_env)
                     if isinstance(a0, str):
                         arm = a0.strip().lower()
-                        if xyz is None:
-                            xyz = _eval_numeric_vec3(node.args[1], local_env)
-                elif len(node.args) >= 1 and xyz is None:
-                    xyz = _eval_numeric_vec3(node.args[0], local_env)
+                        if xyz_node is None:
+                            xyz_node = node.args[1]
+                            xyz = _eval_numeric_vec3(xyz_node, local_env)
+                elif len(node.args) >= 1 and xyz_node is None:
+                    xyz_node = node.args[0]
+                    xyz = _eval_numeric_vec3(xyz_node, local_env)
                 if arm is None and "arm" in kw_map:
                     a_kw = _eval_safe_expr(kw_map.get("arm"), local_env)
                     if isinstance(a_kw, str):
                         arm = a_kw.strip().lower()
+                # Wave-9e Codex #3 P0-1: fail closed if an explicit `xyz` or `by` arg is unresolvable!
+                if (xyz_node is not None and xyz is None) or (by_node is not None and by is None):
+                    return []
                 if xyz is None and by is None:
                     # Fail closed if ANY non-dry_run goto in the cell cannot be statically resolved!
                     return []
@@ -1727,17 +1736,16 @@ def extract_cell_motion_ops(
                 if not resolved_any:
                     return []
 
-        # 2. Update `local_env` sequentially after this statement (invalidating names whose RHS is dynamic).
+        # 2. Update `local_env` sequentially after this statement (invalidating mutated/dynamic vars).
         if isinstance(stmt, ast.Assign):
             val = _eval_safe_expr(stmt.value, local_env)
-            if val is None:
-                for tgt in stmt.targets:
+            for tgt in stmt.targets:
+                if val is None or isinstance(tgt, (ast.Subscript, ast.Attribute)):
                     _invalidate_target_names(tgt, local_env)
-            else:
-                for tgt in stmt.targets:
+                else:
                     _bind_safe_target(tgt, val, local_env)
         elif isinstance(stmt, ast.AnnAssign):
-            if stmt.value is not None:
+            if stmt.value is not None and not isinstance(stmt.target, (ast.Subscript, ast.Attribute)):
                 val = _eval_safe_expr(stmt.value, local_env)
                 if val is None:
                     _invalidate_target_names(stmt.target, local_env)

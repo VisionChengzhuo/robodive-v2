@@ -120,7 +120,7 @@ class IntegratedConfig:
     # Independent System-2 Duplex ablation switches
     enable_stream_ast_dispatch: bool = True
     enable_speculative_prefetch: bool = True
-    # None -> auto default: True on LIBERO-Pro 2.0, False on RoboDojo (Wave-9 empirical ruling)
+    # Wave-9e Codex #3 P0-1: default OFF across BOTH benchmarks unless explicitly opted in (--enable-k2)
     enable_k2_double_buffer: Optional[bool] = None
     enable_commit_lock_barrier: bool = True
     enable_compound_cell_prompt: bool = True
@@ -157,7 +157,7 @@ class IntegratedConfig:
             return False
         if self.enable_k2_double_buffer is not None:
             return bool(self.enable_k2_double_buffer)
-        return self.benchmark != "robodojo"
+        return False
 
     def effective_robodojo_two_hands(self) -> bool:
         if self.mode != "robodive_v2" or self.benchmark != "robodojo":
@@ -847,7 +847,10 @@ class RoboDiveV2Runtime:
         cur_anchor = str(b_anchor or self._get_active_anchor_id(rec.arm) or "").strip()
         if not cur_anchor or rec.anchor_id != cur_anchor:
             return None
-        if rec.generation >= 0 and rec.generation != self.runner.safety.generation:
+        # Wave-9e Codex #3 P0-2: decouple receipt validity from K=2 standby generation bumps!
+        # Receipt provenance is strictly bound by `(episode_uid, arm, grasp_rev, anchor_id, goal_rev, obs_step)`.
+        # Only reject negative or future generations; never discard a fresh receipt because K=2 standby bumped generation!
+        if rec.generation < 0 or rec.generation > self.runner.safety.generation:
             return None
         return rec
 
@@ -913,16 +916,27 @@ class RoboDiveV2Runtime:
 
         raw_step = getattr(self.runner.active_session, "step", None)
         sess_step = int(raw_step) if isinstance(raw_step, int) and raw_step >= 0 else -1
-        sig_step = int(getattr(preempt_sig, "sim_step", -1) if getattr(preempt_sig, "sim_step", None) is not None else -1)
+        sig_step_raw = getattr(preempt_sig, "sim_step", None)
+        sig_step = int(sig_step_raw) if isinstance(sig_step_raw, int) and sig_step_raw >= 0 else -1
         poll_step = int(self._active_poll_obs_step)
-        obs_step = max(0, sess_step, sig_step, poll_step)
+        # Wave-9e Codex #3 P0-2: use exact observation-time step (poll_step -> sig_step -> sess_step)
+        # instead of max(...) so older observations cannot appear current!
+        if poll_step >= 0:
+            obs_step = poll_step
+        elif sig_step >= 0:
+            obs_step = sig_step
+        elif sess_step >= 0:
+            obs_step = sess_step
+        else:
+            obs_step = 0
         ep_uid, b_arm, b_grasp_rev, b_anchor, b_goal_rev, b_obs_step = self.live_sys0_hook.get_binding_tuple(
             arm_str, obs_step
         )
         eff_anchor = str(preempt_sig.anchor_id or b_anchor or "").strip() or None
+        obs_gen = int(getattr(preempt_sig, "generation", self.runner.safety.generation))
         event = DisturbanceEvent(
             event_id=int(getattr(preempt_sig, "frame_id", 0)),
-            generation=int(getattr(preempt_sig, "generation", self.runner.safety.generation)),
+            generation=obs_gen,
             frame_id=int(getattr(preempt_sig, "frame_id", 0)),
             mono_ts=float(getattr(preempt_sig, "mono_ts", time.monotonic())),
             kind=preempt_sig.kind,
@@ -946,7 +960,7 @@ class RoboDiveV2Runtime:
             arm=b_arm,
             anchor_id=eff_anchor,
             obs_step=b_obs_step,
-            generation=self.runner.safety.generation,
+            generation=obs_gen,
         )
         self._last_live_receipt = receipt
         if receipt.accepted:

@@ -164,6 +164,8 @@ def _fk_within_tolerance(
     if p_pred is not None:
         if p_act is None:
             return False, "missing_actual_fk_pos"
+        if not (all(math.isfinite(v) for v in p_pred) and all(math.isfinite(v) for v in p_act)):
+            return False, "nonfinite_fk_pos"
         dist = math.sqrt(
             (p_pred[0] - p_act[0]) ** 2
             + (p_pred[1] - p_act[1]) ** 2
@@ -174,6 +176,8 @@ def _fk_within_tolerance(
     if r_pred is not None:
         if r_act is None:
             return False, "missing_actual_fk_rot"
+        if not (all(math.isfinite(v) for v in r_pred) and all(math.isfinite(v) for v in r_act)):
+            return False, "nonfinite_fk_rot"
         max_ang = max(abs(a - b) for a, b in zip(r_pred, r_act))
         if max_ang > rot_tol_deg:
             return False, f"fk_rot_drift_{max_ang:.1f}deg_gt_{rot_tol_deg:.1f}deg"
@@ -534,21 +538,21 @@ class DoubleBufferCoordinator:
             self.safety.bump_generation()
             return SwapDecision(accepted=False, reason=h_reason, tail_wait_s=tail_wait_s)
 
-        skip_approx_fk = bool(arrival_consistency_ok and cand.predicted_start_fk.get("approx_compound"))
-        if not skip_approx_fk:
-            fk_ok, fk_reason = _fk_within_tolerance(
-                cand.predicted_start_fk,
-                actual_fk,
-                pos_tol_m=self.cfg.k2_fk_pos_tol_m,
-                rot_tol_deg=self.cfg.k2_fk_rot_tol_deg,
+        # Wave-9e Codex #3 P0-1: NEVER bypass FK drift tolerance even for `approx_compound` plans!
+        _ = arrival_consistency_ok
+        fk_ok, fk_reason = _fk_within_tolerance(
+            cand.predicted_start_fk,
+            actual_fk,
+            pos_tol_m=self.cfg.k2_fk_pos_tol_m,
+            rot_tol_deg=self.cfg.k2_fk_rot_tol_deg,
+        )
+        if not fk_ok:
+            self.tracker.record_background_cloud_span(
+                cand.plan_started_mono, cand.plan_ready_mono, committed=False
             )
-            if not fk_ok:
-                self.tracker.record_background_cloud_span(
-                    cand.plan_started_mono, cand.plan_ready_mono, committed=False
-                )
-                self.tracker.record_k2_discard()
-                self.safety.bump_generation()
-                return SwapDecision(accepted=False, reason=fk_reason, tail_wait_s=tail_wait_s)
+            self.tracker.record_k2_discard()
+            self.safety.bump_generation()
+            return SwapDecision(accepted=False, reason=fk_reason, tail_wait_s=tail_wait_s)
 
         if tracked_3d_now and cand.tracked_3d_snapshot:
             ev_ok, ev_reason = _evidence_3d_within_tolerance(cand.tracked_3d_snapshot, tracked_3d_now)
