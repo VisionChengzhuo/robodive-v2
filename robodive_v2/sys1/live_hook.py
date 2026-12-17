@@ -161,6 +161,8 @@ class LiveSimSys1Hook:
         benchmark: str = "liberopro2",
         enable_motion_monitor: bool = True,
         enable_sam3_preempt_confirm: bool = True,
+        max_contact_zooms_per_episode: int = 3,
+        contact_zoom_min_move_m: float = 0.015,
     ) -> None:
         self.motion_monitor = motion_monitor
         self.perception_facade = perception_facade
@@ -170,6 +172,8 @@ class LiveSimSys1Hook:
         self.benchmark = str(benchmark or "liberopro2").strip().lower()
         self.enable_motion_monitor = bool(enable_motion_monitor)
         self.enable_sam3_preempt_confirm = bool(enable_sam3_preempt_confirm)
+        self.max_contact_zooms_per_episode = max(0, int(max_contact_zooms_per_episode))
+        self.contact_zoom_min_move_m = max(0.0, float(contact_zoom_min_move_m))
         self._preferred_cams = ("agentview", "head") if self.benchmark == "liberopro2" else ("head", "agentview")
         self._default_arm: ArmName = "single" if self.benchmark == "liberopro2" else "left"
         self._lock = threading.Lock()
@@ -181,6 +185,8 @@ class LiveSimSys1Hook:
         self._is_holding: bool = False
         self._aim_future: Any = None
         self._aim_generation: int = 0
+        self._last_contact_zoom_tcp: Optional[Tuple[float, float, float]] = None
+        self._turn_visual_anomaly_reason: str = ""
         self.failure_deduplicator = FailureDeduplicator()
         self._telemetry: Dict[str, int] = {
             "thing_cache_recorded": 0,
@@ -221,6 +227,8 @@ class LiveSimSys1Hook:
                     pass
                 self._aim_future = None
             self._aim_generation = 0
+            self._last_contact_zoom_tcp = None
+            self._turn_visual_anomaly_reason = ""
             for k in self._telemetry:
                 self._telemetry[k] = 0
         self.failure_deduplicator.reset()
@@ -279,6 +287,13 @@ class LiveSimSys1Hook:
         with self._lock:
             return self.failure_deduplicator.record(msg)
 
+    def consume_turn_visual_anomaly(self) -> str:
+        """Return and clear any visual/dynamic anomaly reason recorded since the last turn (for EffortRouter)."""
+        with self._lock:
+            reason = self._turn_visual_anomaly_reason
+            self._turn_visual_anomaly_reason = ""
+            return reason
+
     def render_contact_zoom_for_host(
         self,
         host: Any,
@@ -291,16 +306,32 @@ class LiveSimSys1Hook:
         """On-demand 2.5x pure-RGB contact macro crop around own FK TCP (ZERO overlays, <1ms CPU).
 
         Intended ONLY for recovery turns after empty-grasp / stall / blocked / `NotExecuted`
-        (0ms latency tax on healthy turns). Returns `(cam_name, rgb_uint8_or_jpeg_bytes)`.
+        (0ms latency tax on healthy turns). Capped at `max_contact_zooms_per_episode` (default 3)
+        with `contact_zoom_min_move_m` pose-dedup cooldown to avoid bloating visual tokens on
+        struggling turns. Returns `(cam_name, rgb_uint8_or_jpeg_bytes)`.
         """
         try:
+            with self._lock:
+                if (
+                    self.max_contact_zooms_per_episode > 0
+                    and self._telemetry["contact_zoom_rendered"] >= self.max_contact_zooms_per_episode
+                ):
+                    return None, None
+                prev_zoom_tcp = self._last_contact_zoom_tcp
             cam, rgb, camera, _robot_mask, host_tcp = _extract_host_pure_rgb(host, self._preferred_cams)
             if cam is None or rgb is None or camera is None or not hasattr(camera, "pixel"):
                 return None, None
             pt = tcp_xyz if (tcp_xyz is not None and len(tcp_xyz) >= 3) else host_tcp
             if pt is None:
                 return None, None
-            px = camera.pixel((float(pt[0]), float(pt[1]), float(pt[2])))
+            pt3 = (float(pt[0]), float(pt[1]), float(pt[2]))
+            if (
+                prev_zoom_tcp is not None
+                and self.contact_zoom_min_move_m > 0.0
+                and math.dist(prev_zoom_tcp, pt3) < self.contact_zoom_min_move_m
+            ):
+                return None, None
+            px = camera.pixel(pt3)
             if px is None or len(px) < 2:
                 return None, None
             crop = render_contact_zoom_rgb(
@@ -313,6 +344,7 @@ class LiveSimSys1Hook:
                 return None, None
             with self._lock:
                 self._telemetry["contact_zoom_rendered"] += 1
+                self._last_contact_zoom_tcp = pt3
             if as_jpeg:
                 return cam, encode_rgb_jpeg_safe(crop, min_side=out_size, max_side=max(out_size, 320))
             return cam, crop
@@ -357,6 +389,7 @@ class LiveSimSys1Hook:
             if vis_l1 <= float(visual_l1_eps) and tcp_delta <= float(tcp_delta_eps_m):
                 with self._lock:
                     self._telemetry["no_effect_notes"] += 1
+                    self._turn_visual_anomaly_reason = "no_effect"
                 return True, "[obs] NO EFFECT: scene unchanged after action."
             return False, ""
         except Exception:
@@ -639,12 +672,15 @@ class LiveSimSys1Hook:
             self._telemetry["validity_checks"] += 1
             if val_rep.blackout_or_low_var:
                 self._telemetry["d08_blackout"] += 1
+                self._turn_visual_anomaly_reason = "d08_blackout"
             if val_rep.exposure_jump:
                 self._telemetry["d09_exposure"] += 1
             if val_rep.frozen_frame:
                 self._telemetry["d10_frozen"] += 1
+                self._turn_visual_anomaly_reason = "d10_frozen"
             if val_rep.viewpoint_shift:
                 self._telemetry["d07_viewpoint"] += 1
+                self._turn_visual_anomaly_reason = "d07_viewpoint"
 
         if not val_rep.valid and (val_rep.frozen_frame or val_rep.viewpoint_shift):
             if self.perception_facade is not None:
@@ -660,6 +696,7 @@ class LiveSimSys1Hook:
             with self._lock:
                 self._telemetry["preempt_emitted"] += 1
                 self._pending_preempt = sig
+                self._turn_visual_anomaly_reason = str(sig.kind or "target_moved")
             if self.on_preempt is not None:
                 self.on_preempt(sig)
         return val_rep, sig

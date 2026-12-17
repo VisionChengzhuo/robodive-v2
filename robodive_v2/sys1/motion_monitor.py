@@ -250,7 +250,7 @@ class PureRGBMotionMonitor:
         max_origin_robot_frac: float = 0.15,
         obstacle_diff_thresh: float = 38.0,
         obstacle_min_area_frac: float = 0.015,
-        min_anchor_texture_ptp: int = 8,
+        min_anchor_texture_ptp: int = 2,
         enable_global_fallback: bool = True,
         global_min_zncc: float = 0.85,
         min_second_peak_margin: float = 0.10,
