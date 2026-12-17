@@ -183,7 +183,13 @@ class ObjectAgnosticStallGuard:
         common = [c for c in env_b.rgb_by_cam.keys() if c in env_a.rgb_by_cam]
         return common[0] if common else None
 
-    def observe(self, envelope: FrameEnvelope, *, subgoal_signature: str = "") -> StallVerdict:
+    def observe(
+        self,
+        envelope: FrameEnvelope,
+        *,
+        subgoal_signature: str = "",
+        sensor_outage: bool = False,
+    ) -> StallVerdict:
         """Evaluate whether consecutive real post-action frames show zero physical progress."""
         if envelope.is_heartbeat:
             return StallVerdict(
@@ -192,6 +198,18 @@ class ObjectAgnosticStallGuard:
                 reason="heartbeat_ignored",
                 frame_id=envelope.frame_id,
                 mono_ts=envelope.mono_ts,
+            )
+        if sensor_outage:
+            # During D08 blackout / D10-D11 frozen frames, never mistake a frozen/blank sensor
+            # window for a physical deadlock (arm must keep stepping through the outage window).
+            return StallVerdict(
+                stalled=False,
+                streak=self._streak,
+                reason="sensor_outage_ignored",
+                frame_id=envelope.frame_id,
+                mono_ts=envelope.mono_ts,
+                no_effect=False,
+                no_effect_note="",
             )
 
         sig = str(subgoal_signature or "").strip()

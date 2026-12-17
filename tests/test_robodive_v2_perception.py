@@ -25,7 +25,10 @@ from robodive_v2.perception import (
     ZeroSimDepthEnvWrapper,
     assert_hexashell_pure_rgb,
     assert_zero_sim_depth_obs,
+    aggregate_sparse_displacement_median,
     cv_camera_to_hexashell_pose,
+    estimate_mask_grasp_axes_2d,
+    estimate_surface_outward_normal_svd,
     extract_projective_mask_center_uv,
     hexashell_camera_to_cv,
     project_point_cv,
@@ -333,4 +336,36 @@ def test_wave5_one_to_two_view_upgrade_stale_counter_and_poisoned_oracle():
     with pytest.raises(SimDepthLeakError):
         assert_hexashell_pure_rgb(type("_PoisonHost", (), {"depth": True})(), context="poisoned_oracle")
     facade.close()
+
+
+def test_wave7_articulated_pure_rgb_grasp_axes_and_svd_normal():
+    # 1. Elongated horizontal handle mask -> major_angle ~ 0 deg, minor_angle ~ +/-90 deg, aspect >= 4
+    m_horiz = np.zeros((120, 160), dtype=np.uint8)
+    cv2.rectangle(m_horiz, (40, 55), (120, 67), 1, -1)
+    ax = estimate_mask_grasp_axes_2d(m_horiz)
+    assert ax.valid is True
+    assert abs(ax.major_angle_deg) < 5.0
+    assert abs(abs(ax.minor_angle_deg) - 90.0) < 5.0
+    assert ax.aspect_ratio > 4.0
+
+    # 2. Sparse pure-RGB triangulated vertical panel at x = 0.60, camera at x = 0.0 -> outward normal = (-1, 0, 0)
+    pts_panel = np.array(
+        [
+            [0.60, -0.10, 0.10],
+            [0.60, 0.10, 0.10],
+            [0.60, -0.10, 0.25],
+            [0.60, 0.10, 0.25],
+            [0.601, 0.00, 0.18],
+        ],
+        dtype=np.float64,
+    )
+    n_out = estimate_surface_outward_normal_svd(pts_panel, camera_origin_xyz=(0.0, 0.0, 0.40))
+    assert n_out is not None
+    assert n_out[0] < -0.99 and abs(n_out[1]) < 0.05 and abs(n_out[2]) < 0.05
+
+    # 3. Median sparse displacement ignores a wild triangulation outlier cleanly
+    prev_pts = np.array([[0.5, 0.0, 0.1], [0.5, 0.05, 0.1], [0.5, -0.05, 0.1], [0.5, 0.0, 0.2]], dtype=np.float64)
+    curr_pts = prev_pts + np.array([[-0.04, 0.0, 0.0], [-0.04, 0.0, 0.0], [-0.04, 0.0, 0.0], [0.90, -0.80, 0.50]])
+    med = aggregate_sparse_displacement_median(prev_pts, curr_pts)
+    assert med is not None and abs(med[0] - (-0.04)) < 1e-4 and abs(med[1]) < 1e-4
 

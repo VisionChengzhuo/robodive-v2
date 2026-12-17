@@ -631,3 +631,105 @@ def refine_hexashell_shape_with_t3j(
 
     should_apply = (not hull_ok) or (worst_expl < 0.75) or is_clipped_circle
     return best_tri, should_apply
+
+
+# ---------------------------------------------------------------------------
+# Wave-7 Pure-RGB Articulated Grasp-Axis & Outward Surface Normal Primitives
+# ---------------------------------------------------------------------------
+@dataclass(frozen=True)
+class MaskGraspAxes2D:
+    """Pure-RGB 2D oriented bounding box grasp-axis geometry from a binary mask."""
+
+    valid: bool
+    center_uv: Tuple[float, float]
+    major_angle_deg: float
+    minor_angle_deg: float
+    length_px: float
+    width_px: float
+    aspect_ratio: float
+
+
+def estimate_mask_grasp_axes_2d(mask: np.ndarray) -> MaskGraspAxes2D:
+    """Compute oriented major/minor grasp axes of a 2D segmentation mask via `cv2.minAreaRect` (<0.3ms CPU).
+
+    100% pure RGB (binary mask only, ZERO depth). Parallel-jaw grasp closes along `minor_angle_deg`
+    (perpendicular to the elongated handle/bar major axis `major_angle_deg`).
+    """
+    m = np.asarray(mask) > 0
+    if m.ndim != 2 or int(np.count_nonzero(m)) < 10:
+        return MaskGraspAxes2D(False, (0.0, 0.0), 0.0, 90.0, 0.0, 0.0, 1.0)
+    ys, xs = np.nonzero(m)
+    pts = np.column_stack([xs.astype(np.float32), ys.astype(np.float32)])
+    (cx, cy), (w_box, h_box), angle = cv2.minAreaRect(pts)
+    if w_box >= h_box:
+        length_px = float(w_box)
+        width_px = float(h_box)
+        major_deg = float(angle)
+    else:
+        length_px = float(h_box)
+        width_px = float(w_box)
+        major_deg = float(angle + 90.0)
+    # Normalize major_deg to [-90, 90)
+    major_deg = ((major_deg + 90.0) % 180.0) - 90.0
+    minor_deg = ((major_deg + 180.0) % 180.0) - 90.0
+    aspect = length_px / max(1.0, width_px)
+    return MaskGraspAxes2D(
+        valid=True,
+        center_uv=(float(cx), float(cy)),
+        major_angle_deg=round(major_deg, 2),
+        minor_angle_deg=round(minor_deg, 2),
+        length_px=round(length_px, 2),
+        width_px=round(width_px, 2),
+        aspect_ratio=round(aspect, 3),
+    )
+
+
+def estimate_surface_outward_normal_svd(
+    points_3d: np.ndarray,
+    camera_origin_xyz: Sequence[float],
+) -> Optional[Tuple[float, float, float]]:
+    """Estimate unit outward surface normal via SVD on sparse pure-RGB triangulated 3D points (<0.2ms).
+
+    Orients the plane normal toward `camera_origin_xyz` (outward facing the observer), useful for
+    initializing pull direction on articulated panels/drawers without any simulator depth.
+    """
+    pts = np.asarray(points_3d, dtype=np.float64)
+    if pts.ndim != 2 or pts.shape[1] != 3 or pts.shape[0] < 3:
+        return None
+    finite = np.all(np.isfinite(pts), axis=1)
+    pts = pts[finite]
+    if pts.shape[0] < 3:
+        return None
+    centroid = pts.mean(axis=0)
+    centered = pts - centroid
+    try:
+        _, svals, vt = np.linalg.svd(centered, full_matrices=False)
+    except np.linalg.LinAlgError:
+        return None
+    if svals.size < 3 or float(svals[0]) < 1e-5:
+        return None
+    normal = vt[-1]
+    nrm = float(np.linalg.norm(normal))
+    if not math.isfinite(nrm) or nrm < 1e-9:
+        return None
+    normal = normal / nrm
+    cam_orig = np.asarray(camera_origin_xyz, dtype=np.float64).reshape(3)
+    if float(np.dot(normal, cam_orig - centroid)) < 0.0:
+        normal = -normal
+    return (round(float(normal[0]), 5), round(float(normal[1]), 5), round(float(normal[2]), 5))
+
+
+def aggregate_sparse_displacement_median(
+    prev_pts_3d: np.ndarray,
+    curr_pts_3d: np.ndarray,
+) -> Optional[Tuple[float, float, float]]:
+    """Outlier-resistant `np.median` aggregation of sparse triangulated 3D point displacements."""
+    a = np.asarray(prev_pts_3d, dtype=np.float64)
+    b = np.asarray(curr_pts_3d, dtype=np.float64)
+    if a.ndim != 2 or b.ndim != 2 or a.shape != b.shape or a.shape[1] != 3 or a.shape[0] == 0:
+        return None
+    ok = np.all(np.isfinite(a), axis=1) & np.all(np.isfinite(b), axis=1)
+    if not np.any(ok):
+        return None
+    med = np.median(b[ok] - a[ok], axis=0)
+    return (round(float(med[0]), 5), round(float(med[1]), 5), round(float(med[2]), 5))
