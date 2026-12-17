@@ -184,7 +184,7 @@ class SpeculativePerceptionPrefetcher:
         worker_fn: Callable[[PrefetchRequest], Any],
         *,
         max_workers: int = 3,
-        max_age_s: float = 2.0,
+        max_age_s: float = 12.0,
     ) -> None:
         self._worker_fn = worker_fn
         self._max_age_s = float(max_age_s)

@@ -216,7 +216,7 @@ class PureRGBMotionMonitor:
         self,
         *,
         move_thresh_m: float = 0.025,
-        search_radius_px: int = 44,
+        search_radius_px: int = 64,
         patch_half_px: int = 10,
         min_zncc: float = 0.60,
         obstacle_diff_thresh: float = 38.0,

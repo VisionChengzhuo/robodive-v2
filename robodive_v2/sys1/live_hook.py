@@ -157,6 +157,7 @@ class LiveSimSys1Hook:
         self._lock = threading.Lock()
         self._measured_targets: Dict[str, Dict[str, Any]] = {}
         self._frame_seq: int = 0
+        self._pending_preempt: Optional[PreemptSignal] = None
         self._telemetry: Dict[str, int] = {
             "thing_cache_recorded": 0,
             "tracks_armed": 0,
@@ -173,12 +174,34 @@ class LiveSimSys1Hook:
         with self._lock:
             self._measured_targets.clear()
             self._frame_seq = 0
+            self._pending_preempt = None
             for k in self._telemetry:
                 self._telemetry[k] = 0
         self.motion_monitor.reset()
 
     def default_head_cam(self) -> str:
         return self._preferred_cams[0]
+
+    @property
+    def monitor(self) -> PureRGBMotionMonitor:
+        """Alias for `motion_monitor`."""
+        return self.motion_monitor
+
+    def has_active_track(self) -> bool:
+        """Whether `PureRGBMotionMonitor` currently has an armed target track."""
+        return self.motion_monitor._target is not None
+
+    def peek_pending_preempt(self) -> Optional[PreemptSignal]:
+        """Inspect latest unconsumed pure-RGB `PreemptSignal` (e.g. tail of `goto` before `gripper`)."""
+        with self._lock:
+            return self._pending_preempt
+
+    def consume_pending_preempt(self) -> Optional[PreemptSignal]:
+        """Consume and clear latest pending pure-RGB `PreemptSignal`."""
+        with self._lock:
+            sig = self._pending_preempt
+            self._pending_preempt = None
+            return sig
 
     def on_before_dispatch(
         self,
@@ -196,6 +219,8 @@ class LiveSimSys1Hook:
             return
         if kwargs.get("dry_run") or kwargs.get("contact") or kwargs.get("gentle"):
             return
+        with self._lock:
+            self._pending_preempt = None
         goal_xyz, arm = _extract_goto_xyz_and_arm(args, kwargs, self._default_arm)
         if goal_xyz is None:
             return
@@ -274,6 +299,16 @@ class LiveSimSys1Hook:
                         }
                 return None, None
 
+            if op == "gripper":
+                # Once an object is grasped, disarm old pickup-spot tracking so carry-phase
+                # motions do not false-trigger against the vacated pickup location (while
+                # keeping FrameValidityGate 100% active on every subsequent frame).
+                if result is not None and bool(getattr(result, "holding", False)):
+                    self.motion_monitor._target = None
+                with self._lock:
+                    self._pending_preempt = None
+                return None, None
+
             if not self.enable_motion_monitor:
                 return None, None
             if op not in ("goto", "wait", "both") or kwargs.get("dry_run"):
@@ -309,8 +344,10 @@ class LiveSimSys1Hook:
             return None, None
 
         with self._lock:
-            self._frame_seq += 1
-            fid = max(int(sim_step), self._frame_seq)
+            # Strictly monotonic frame_id even when multiple polls occur within the same sim_step
+            # (e.g. tail of goto followed immediately by Pre-Close gripper check).
+            self._frame_seq = max(self._frame_seq + 1, int(sim_step))
+            fid = self._frame_seq
 
         env = FrameEnvelope(
             frame_id=fid,
@@ -344,6 +381,7 @@ class LiveSimSys1Hook:
         if sig is not None:
             with self._lock:
                 self._telemetry["preempt_emitted"] += 1
+                self._pending_preempt = sig
             if self.on_preempt is not None:
                 self.on_preempt(sig)
         return val_rep, sig

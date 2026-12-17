@@ -494,11 +494,24 @@ def test_live_hook_tall_object_zero_parallax_and_unarmed_validity_and_monochrome
     assert sig_static is None and len(emitted) == 0
 
     # 4. Real 6cm horizontal shift of monochrome mug -> fires target_moved with dz == 0.0!
+    assert hook.has_active_track() is True
     host.img = _mono_scene((0.06, 0.0, 0.0))
-    rep_mv, sig_mv = hook.on_after_dispatch("goto", ((0.0, 0.0, 0.20),), {}, None, host=host, sim_step=4)
+    rep_mv, sig_mv = hook.on_after_dispatch("goto", ((0.0, 0.0, 0.20),), {}, None, host=host, sim_step=82)
     assert rep_mv is not None and rep_mv.valid is True
     assert sig_mv is not None and sig_mv.kind == "target_moved"
     assert abs(sig_mv.delta_xyz_m[2]) < 1e-4
     assert sig_mv.displacement_m >= 0.045
+    assert hook.peek_pending_preempt() is sig_mv
+
+    # 5. Same sim_step=82 poll (e.g. Pre-Close gripper check right after goto) gets strictly monotonic frame_id!
+    _, sig_mv2 = hook.poll_host_frame(host, sim_step=82)
+    assert sig_mv2 is not None and sig_mv2.frame_id > sig_mv.frame_id
+    consumed = hook.consume_pending_preempt()
+    assert consumed is sig_mv2 and hook.peek_pending_preempt() is None
+
+    # 6. Successful grasp disarms old pickup-spot track (avoiding carry-phase false preempts)
+    hook.on_after_dispatch("gripper", ("close",), {}, SimpleNamespace(holding=True), host=host, sim_step=94)
+    assert hook.has_active_track() is False
+
 
 
