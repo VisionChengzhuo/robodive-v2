@@ -963,10 +963,46 @@ class Sys0LiveMotionHook:
         except Exception as exc:
             msg = str(exc).lower()
             is_arm_clash = ("come within" in msg or "each other" in msg)
-            if not (self.cfg.enable_bimanual_k4_recovery and is_arm_clash):
-                raise
             left_spec = kwargs.get("left") if "left" in kwargs else (args[0] if len(args) >= 1 else None)
             right_spec = kwargs.get("right") if "right" in kwargs else (args[1] if len(args) >= 2 else None)
+            if not (self.cfg.enable_bimanual_k4_recovery and is_arm_clash):
+                if (
+                    self.cfg.enable_ik_unreachable_hint
+                    and getattr(exc, "kind", None) == "NotExecuted"
+                    and hasattr(exc, "text")
+                ):
+                    st_ik = None
+                    if any(
+                        isinstance(sp, Mapping) and sp.get("by") is not None and sp.get("xyz") is None
+                        for sp in (left_spec, right_spec)
+                    ):
+                        try:
+                            with dispatch_lock:
+                                st_ik = raw_dispatch("state", (), {})
+                        except Exception:
+                            st_ik = None
+                    hints: List[str] = []
+                    for arm_name, sp in (("left", left_spec), ("right", right_spec)):
+                        if not isinstance(sp, Mapping) or set(sp.keys()) == {"grip"}:
+                            continue
+                        if arm_name in msg or ("left" not in msg and "right" not in msg):
+                            cur_a = self._sync_engine_state(st_ik, arm_name) if st_ik is not None else None
+                            tgt_a = self._resolve_both_target_xyz(sp, cur_a)
+                            if tgt_a is not None:
+                                h = self._probe_nearby_reachable_hint(
+                                    raw_dispatch,
+                                    dispatch_lock,
+                                    arm=arm_name,
+                                    p_goal=np.asarray(tgt_a, dtype=np.float64),
+                                    base_kwargs=sp,
+                                )
+                                if h:
+                                    hints.append(f"({arm_name}) {h}")
+                    if hints:
+                        new_text = f"{exc.text}\n  " + "\n  ".join(hints)
+                        exc.text = new_text
+                        exc.args = (new_text,)
+                raise
             if not (isinstance(left_spec, Mapping) and isinstance(right_spec, Mapping)):
                 raise
 
