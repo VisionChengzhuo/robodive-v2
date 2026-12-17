@@ -23,6 +23,7 @@ from typing import Any, Callable, Dict, Mapping, Optional, Sequence, Tuple
 import cv2
 import numpy as np
 
+from .checkpoint_tracker import CheckpointTrackerBackend, MaskTrackObservation
 from .crops import encode_rgb_jpeg_safe, render_contact_zoom_rgb
 from .motion_monitor import FrameValidityReport, PureRGBMotionMonitor, _ray_plane_world
 from .stall_guard import FailureDedupeResult, FailureDeduplicator, compute_rgb_delta_l1
@@ -280,6 +281,9 @@ class LiveSimSys1Hook:
         benchmark: str = "liberopro2",
         enable_motion_monitor: bool = True,
         enable_sam3_preempt_confirm: bool = True,
+        checkpoint_tracker: Optional[CheckpointTrackerBackend] = None,
+        enable_checkpoint_mask_tracker: bool = False,
+        enable_carry_receptacle_tracking: bool = False,
         max_contact_zooms_per_episode: int = 3,
         contact_zoom_min_move_m: float = 0.015,
     ) -> None:
@@ -288,11 +292,14 @@ class LiveSimSys1Hook:
         self.sys1_verifier = sys1_verifier
         self.on_preempt = on_preempt
         self.sam3_confirm_fn = sam3_confirm_fn
+        self.checkpoint_tracker = checkpoint_tracker
         self.benchmark = str(benchmark or "liberopro2").strip().lower()
         if hasattr(self.motion_monitor, "sim_dt_s"):
             self.motion_monitor.sim_dt_s = 0.05 if self.benchmark == "liberopro2" else 0.04
         self.enable_motion_monitor = bool(enable_motion_monitor)
         self.enable_sam3_preempt_confirm = bool(enable_sam3_preempt_confirm)
+        self.enable_checkpoint_mask_tracker = bool(enable_checkpoint_mask_tracker)
+        self.enable_carry_receptacle_tracking = bool(enable_carry_receptacle_tracking)
         self.max_contact_zooms_per_episode = max(0, int(max_contact_zooms_per_episode))
         self.contact_zoom_min_move_m = max(0.0, float(contact_zoom_min_move_m))
         self._preferred_cams = ("agentview", "head") if self.benchmark == "liberopro2" else ("head", "agentview")
@@ -306,6 +313,9 @@ class LiveSimSys1Hook:
         self._is_holding: bool = False
         self._aim_future: Any = None
         self._aim_generation: int = 0
+        self._subgoal_future: Any = None
+        self._subgoal_meta: Optional[Dict[str, Any]] = None
+        self._ckpt_track_meta: Optional[Dict[str, Any]] = None
         self._last_contact_zoom_tcp: Optional[Tuple[float, float, float]] = None
         self._turn_visual_anomaly_reason: str = ""
         self._miscalibrated_cams: set[str] = set()
@@ -330,6 +340,15 @@ class LiveSimSys1Hook:
             "jev_k2_checks": 0,
             "jev_k2_swaps_approved": 0,
             "jev_k2_fallbacks": 0,
+            "async_subgoal_launched": 0,
+            "async_subgoal_approved": 0,
+            "ckpt_tracker_inits": 0,
+            "ckpt_tracker_steps": 0,
+            "ckpt_tracker_occluded": 0,
+            "ckpt_tracker_preempts": 0,
+            "ckpt_tracker_fallbacks": 0,
+            "carry_receptacle_tracks": 0,
+            "carry_receptacle_preempts": 0,
             "pre_descend_shots": 0,
             "pre_descend_applied": 0,
             "contact_zoom_rendered": 0,
@@ -351,6 +370,14 @@ class LiveSimSys1Hook:
                 except Exception:
                     pass
                 self._aim_future = None
+            if self._subgoal_future is not None:
+                try:
+                    self._subgoal_future.cancel()
+                except Exception:
+                    pass
+                self._subgoal_future = None
+            self._subgoal_meta = None
+            self._ckpt_track_meta = None
             self._aim_generation = 0
             self._last_contact_zoom_tcp = None
             self._turn_visual_anomaly_reason = ""
@@ -360,11 +387,16 @@ class LiveSimSys1Hook:
             self._measure_drift_detected = False
             for k in self._telemetry:
                 self._telemetry[k] = 0
+        if self.checkpoint_tracker is not None:
+            try:
+                self.checkpoint_tracker.reset_track(None)
+            except Exception:
+                pass
         self.failure_deduplicator.reset()
         self.motion_monitor.reset()
 
     def on_generation_change(self, generation: int, *, turn_id: Optional[int] = None) -> None:
-        """Propagate monotonic generation/turn epoch to `AsyncSys1Verifier` and drop stale aim futures."""
+        """Propagate monotonic generation/turn epoch to `AsyncSys1Verifier` and drop stale futures."""
         with self._lock:
             self._aim_generation = int(generation)
             if self._aim_future is not None:
@@ -373,6 +405,13 @@ class LiveSimSys1Hook:
                 except Exception:
                     pass
                 self._aim_future = None
+            if self._subgoal_future is not None:
+                try:
+                    self._subgoal_future.cancel()
+                except Exception:
+                    pass
+                self._subgoal_future = None
+            self._subgoal_meta = None
         if self.sys1_verifier is not None and hasattr(self.sys1_verifier, "advance_generation"):
             try:
                 self.sys1_verifier.advance_generation(int(generation), turn_id=turn_id)
@@ -388,8 +427,10 @@ class LiveSimSys1Hook:
         return self.motion_monitor
 
     def has_active_track(self) -> bool:
-        """Whether `PureRGBMotionMonitor` currently has an armed target track."""
-        return self.motion_monitor._target is not None
+        """Whether `PureRGBMotionMonitor` or optional `CheckpointTracker` currently has an armed track."""
+        with self._lock:
+            has_ckpt = self._ckpt_track_meta is not None
+        return bool(self.motion_monitor._target is not None or has_ckpt)
 
     def measured_thing_count(self) -> int:
         """Number of distinct Things measured in the current episode (for Wave-3 K=2 Scheme A gate)."""
@@ -649,12 +690,6 @@ class LiveSimSys1Hook:
                         gpx = camera.pixel(goal_xyz)
                         if gpx is not None:
                             self._cell_exclude_uv = (float(gpx[0]), float(gpx[1]))
-            # Never arm target tracking while carrying an object in the gripper:
-            # the held object is not in RobotPixels and will overlap the placement
-            # receptacle during carry/place, causing false target_moved before release!
-            if is_holding:
-                self.motion_monitor._target = None
-                return
             # Match nearest measured target within 12cm XY of goto target (object-agnostic!)
             matched = None
             best_d = 0.12
@@ -665,7 +700,41 @@ class LiveSimSys1Hook:
                     if dxy < best_d:
                         best_d = dxy
                         matched = rec
+
+            # Never arm CPU patch tracking while carrying an object in the gripper:
+            # the held object is not in RobotPixels and overlaps the placement receptacle.
+            # When the Phase-2 stateful checkpoint mask tracker is explicitly enabled for
+            # carry-phase receptacle tracking, arm ONLY the occlusion-aware mask tracker!
+            if is_holding:
+                self.motion_monitor._target = None
+                if (
+                    self.enable_checkpoint_mask_tracker
+                    and self.enable_carry_receptacle_tracking
+                    and self.checkpoint_tracker is not None
+                    and matched is not None
+                ):
+                    target_xyz = matched["center_xyz"]
+                    px = camera.pixel(target_xyz) if hasattr(camera, "pixel") else None
+                    if px is not None:
+                        self._init_checkpoint_track(
+                            track_id=f"carry_{matched['anchor_id']}",
+                            anchor_id=str(matched["anchor_id"]),
+                            cam=cam,
+                            rgb=rgb,
+                            target_xyz=target_xyz,
+                            plane_z=float(target_xyz[2]),
+                            init_uv=(float(px[0]), float(px[1])),
+                            arm=arm,
+                            robot_mask=robot_mask,
+                            phase="carry_receptacle",
+                        )
+                else:
+                    with self._lock:
+                        self._ckpt_track_meta = None
+                return
             if matched is None:
+                with self._lock:
+                    self._ckpt_track_meta = None
                 return
             target_xyz = matched["center_xyz"]
             # Align ray-plane intersection plane_z with projected target_xyz[2] so static tall
@@ -688,6 +757,19 @@ class LiveSimSys1Hook:
             if armed:
                 with self._lock:
                     self._telemetry["tracks_armed"] += 1
+            if self.enable_checkpoint_mask_tracker and self.checkpoint_tracker is not None:
+                self._init_checkpoint_track(
+                    track_id=f"approach_{matched['anchor_id']}",
+                    anchor_id=str(matched["anchor_id"]),
+                    cam=cam,
+                    rgb=rgb,
+                    target_xyz=target_xyz,
+                    plane_z=plane_z,
+                    init_uv=(float(px[0]), float(px[1])),
+                    arm=arm,
+                    robot_mask=robot_mask,
+                    phase="approach",
+                )
             # Wave-5 Doppio-aligned zero-blocking async pre-action target_detail aim corroboration
             # (AUROC=0.9855, P50=0.365s, 0% FPR at <=0.10; 100% hidden behind goto motion, ZERO hard veto!)
             v = self.sys1_verifier
@@ -794,6 +876,7 @@ class LiveSimSys1Hook:
                 with self._lock:
                     self._is_holding = held
                     self._pending_preempt = None
+                    self._ckpt_track_meta = None
                 if held:
                     self.motion_monitor._target = None
                 return None, None
@@ -914,6 +997,8 @@ class LiveSimSys1Hook:
             if val_rep.viewpoint_shift:
                 # Permanent D07 extrinsics shift: disarm monocular ray_plane on shifted cam & clear dynamic cache
                 self.motion_monitor._target = None
+                with self._lock:
+                    self._ckpt_track_meta = None
             if self.perception_facade is not None:
                 # Preserve valid pre-freeze 3D cache on D10/D11 temporary sensor freeze;
                 # only wipe dynamic 3D cache on permanent D07 viewpoint extrinsics shift.
@@ -927,7 +1012,35 @@ class LiveSimSys1Hook:
             # Never emit monocular ray_plane target_moved preempts from a D07-shifted camera
             return val_rep, None
 
-        if sig is not None and sig.kind == "target_moved" and self.enable_sam3_preempt_confirm:
+        # Phase-2 optional stateful checkpoint mask tracker (`Sam3TrackerBase.track_step()`):
+        # runs ONLY when `enable_checkpoint_mask_tracker=True` on (a) carry-phase receptacle
+        # tracking, or (b) Stage-2 upgrade whenever CPU ZNCC flags suspect/moved.
+        # Strict fail-open: if sidecar is unavailable (`obs.ok=False`), falls through to CPU+SAM3.
+        ckpt_handled = False
+        if self.enable_checkpoint_mask_tracker and self.checkpoint_tracker is not None and not commit_locked:
+            with self._lock:
+                meta = dict(self._ckpt_track_meta) if self._ckpt_track_meta is not None else None
+            should_step = False
+            if meta is not None and meta.get("cam") == cam:
+                if meta.get("phase") == "carry_receptacle":
+                    should_step = True
+                elif (sig is not None and sig.kind == "target_moved") or self.motion_monitor.is_preempt_suspect:
+                    should_step = True
+            if should_step and meta is not None and camera is not None:
+                obs, ckpt_sig = self._evaluate_checkpoint_track_frame(
+                    meta,
+                    rgb=rgb,
+                    camera=camera,
+                    robot_mask=robot_mask,
+                    frame_id=fid,
+                    mono_ts=now_ts,
+                    generation=int(generation),
+                )
+                if obs is not None and obs.ok:
+                    ckpt_handled = True
+                    sig = ckpt_sig
+
+        if not ckpt_handled and sig is not None and sig.kind == "target_moved" and self.enable_sam3_preempt_confirm:
             sig = self._confirm_target_moved_with_sam3(
                 sig, host=host, cam=cam, rgb=rgb, camera=camera, robot_mask=robot_mask
             )
@@ -1393,6 +1506,348 @@ class LiveSimSys1Hook:
             with self._lock:
                 self._telemetry["hook_errors"] += 1
             return None
+
+    def _init_checkpoint_track(
+        self,
+        *,
+        track_id: str,
+        anchor_id: str,
+        cam: str,
+        rgb: np.ndarray,
+        target_xyz: Tuple[float, float, float],
+        plane_z: float,
+        init_uv: Tuple[float, float],
+        arm: ArmName,
+        robot_mask: Optional[np.ndarray],
+        phase: str = "approach",
+        init_mask: Optional[np.ndarray] = None,
+    ) -> Optional[MaskTrackObservation]:
+        """Initialize a single-episode stateful checkpoint mask track (strictly fail-open)."""
+        if not self.enable_checkpoint_mask_tracker or self.checkpoint_tracker is None:
+            return None
+        try:
+            obs = self.checkpoint_tracker.init_track(
+                track_id=str(track_id),
+                rgb=rgb,
+                init_uv=init_uv,
+                init_mask=init_mask,
+                robot_mask=robot_mask,
+            )
+            if not obs.ok:
+                with self._lock:
+                    self._ckpt_track_meta = None
+                    self._telemetry["ckpt_tracker_fallbacks"] += 1
+                return obs
+            ref_uv = obs.centroid_uv if obs.centroid_uv is not None else init_uv
+            move_thresh = (
+                max(0.035, float(self.motion_monitor.move_thresh_m))
+                if phase == "carry_receptacle"
+                else float(self.motion_monitor.move_thresh_m)
+            )
+            with self._lock:
+                self._ckpt_track_meta = {
+                    "track_id": str(track_id),
+                    "anchor_id": str(anchor_id),
+                    "cam": str(cam),
+                    "target_xyz": (float(target_xyz[0]), float(target_xyz[1]), float(target_xyz[2])),
+                    "plane_z": float(plane_z),
+                    "init_uv": (float(ref_uv[0]), float(ref_uv[1])),
+                    "arm": arm,
+                    "phase": str(phase),
+                    "move_thresh_m": move_thresh,
+                }
+                self._telemetry["ckpt_tracker_inits"] += 1
+                if phase == "carry_receptacle":
+                    self._telemetry["carry_receptacle_tracks"] += 1
+            return obs
+        except Exception:
+            with self._lock:
+                self._ckpt_track_meta = None
+                self._telemetry["ckpt_tracker_fallbacks"] += 1
+            return None
+
+    def _evaluate_checkpoint_track_frame(
+        self,
+        meta: Mapping[str, Any],
+        *,
+        rgb: np.ndarray,
+        camera: Any,
+        robot_mask: Optional[np.ndarray],
+        frame_id: int,
+        mono_ts: float,
+        generation: int,
+        image_id: Optional[str] = None,
+        min_pixel_disp: float = 6.0,
+    ) -> Tuple[Optional[MaskTrackObservation], Optional[PreemptSignal]]:
+        """Run one `track_step()` checkpoint query and project non-robot centroid onto `plane_z`."""
+        if self.checkpoint_tracker is None:
+            return None, None
+        obs = self.checkpoint_tracker.step_track(
+            str(meta["track_id"]),
+            rgb,
+            robot_mask=robot_mask,
+            image_id=image_id,
+        )
+        with self._lock:
+            self._telemetry["ckpt_tracker_steps"] += 1
+        if not obs.ok:
+            with self._lock:
+                self._telemetry["ckpt_tracker_fallbacks"] += 1
+            return obs, None
+        if obs.occluded or obs.centroid_uv is None:
+            with self._lock:
+                self._telemetry["ckpt_tracker_occluded"] += 1
+            return obs, None
+
+        cu, cv = float(obs.centroid_uv[0]), float(obs.centroid_uv[1])
+        init_uv = meta["init_uv"]
+        px_disp = math.hypot(cu - float(init_uv[0]), cv - float(init_uv[1]))
+        if px_disp < float(min_pixel_disp):
+            return obs, None
+
+        refined_pt = _ray_plane_world(camera, cu, cv, float(meta["plane_z"]))
+        if refined_pt is None or not np.all(np.isfinite(refined_pt)):
+            return obs, None
+
+        old_pt = np.asarray(meta["target_xyz"], dtype=np.float64)
+        delta = refined_pt - old_pt
+        horiz_disp = math.hypot(float(delta[0]), float(delta[1]))
+        if horiz_disp < float(meta["move_thresh_m"]):
+            return obs, None
+
+        phase = str(meta.get("phase") or "approach")
+        with self._lock:
+            self._telemetry["ckpt_tracker_preempts"] += 1
+            if phase == "carry_receptacle":
+                self._telemetry["carry_receptacle_preempts"] += 1
+        sig = PreemptSignal(
+            event_id=f"ckpt_{phase}_{frame_id}",
+            kind="target_moved",
+            arm=meta["arm"],
+            frame_id=int(frame_id),
+            mono_ts=float(mono_ts),
+            generation=int(generation),
+            anchor_id=str(meta["anchor_id"]),
+            new_target_xyz=(round(float(refined_pt[0]), 4), round(float(refined_pt[1]), 4), round(float(refined_pt[2]), 4)),
+            delta_xyz_m=(round(float(delta[0]), 4), round(float(delta[1]), 4), round(float(delta[2]), 4)),
+            displacement_m=round(horiz_disp, 4),
+            occluded=False,
+            obstacle_provenance="pure_rgb_triangulation",
+            confidence=round(min(0.99, max(0.85, float(obs.object_score))), 4),
+        )
+        return obs, sig
+
+    def step_checkpoint_tracker_for_host(
+        self,
+        host: Any,
+        *,
+        sim_step: int = 0,
+        generation: int = 0,
+        commit_locked: bool = False,
+        image_id: Optional[str] = None,
+    ) -> Tuple[Optional[MaskTrackObservation], Optional[PreemptSignal]]:
+        """Explicit on-demand checkpoint query (`Sam3TrackerBase.track_step()`) for segmented midpoints / pre-commit.
+
+        Runs pure-RGB `FrameValidityGate` first, excludes FK `RobotPixels`, holds course on
+        `obs.occluded=True`, and emits `PreemptSignal` only on verified physical+pixel target motion.
+        """
+        if not self.enable_checkpoint_mask_tracker or self.checkpoint_tracker is None or commit_locked:
+            return None, None
+        with self._lock:
+            meta = dict(self._ckpt_track_meta) if self._ckpt_track_meta is not None else None
+        if meta is None:
+            return None, None
+        cam_req = str(meta["cam"])
+        with self._lock:
+            if cam_req in self._miscalibrated_cams:
+                return None, None
+        cam, rgb, camera, robot_mask, tcp_xyz = _extract_host_pure_rgb(host, (cam_req,))
+        if cam != cam_req or rgb is None or camera is None:
+            return None, None
+        val_rep = self.motion_monitor.validity_gate.check(
+            cam, rgb, robot_mask=robot_mask, tcp_xyz=tcp_xyz, is_heartbeat=False
+        )
+        if not val_rep.valid:
+            return None, None
+        with self._lock:
+            self._frame_seq = max(self._frame_seq + 1, int(sim_step))
+            fid = self._frame_seq
+        now_ts = time.monotonic()
+        obs, sig = self._evaluate_checkpoint_track_frame(
+            meta,
+            rgb=rgb,
+            camera=camera,
+            robot_mask=robot_mask,
+            frame_id=fid,
+            mono_ts=now_ts,
+            generation=int(generation),
+            image_id=image_id,
+        )
+        if sig is not None:
+            with self._lock:
+                self._telemetry["preempt_emitted"] += 1
+                self._pending_preempt = sig
+                self._turn_visual_anomaly_reason = str(sig.kind or "target_moved")
+            if self.on_preempt is not None:
+                self.on_preempt(sig)
+        return obs, sig
+
+    def launch_async_subgoal_verify(
+        self,
+        host: Any,
+        *,
+        subgoal_desc: str,
+        holding_now: Optional[bool] = None,
+        verify_mode: str = "placement_verify",
+        sim_step: int = 0,
+        turn_id: int = 0,
+        generation: int = 0,
+        candidates: Sequence[ActionCandidate] = (),
+        budget_s: Optional[float] = None,
+    ) -> bool:
+        """Non-blocking (<1ms caller) async JEV `silent_finish` submission hidden behind motion/thinking.
+
+        Strictly OFF unless `sys1_verifier.config.enable_silent_finish=True`. Enforces generation
+        fencing and strict asymmetric authority (ZERO hard veto).
+        """
+        v = self.sys1_verifier
+        if v is None or not getattr(v.config, "enable_silent_finish", False):
+            return False
+        if v.config.normalized_backend() == "disabled":
+            return False
+        try:
+            cam, rgb, _camera, robot_mask, tcp_xyz = _extract_host_pure_rgb(host, self._preferred_cams)
+            if cam is None or rgb is None:
+                return False
+            val_rep = self.motion_monitor.validity_gate.check(
+                cam, rgb, robot_mask=robot_mask, tcp_xyz=tcp_xyz, is_heartbeat=False
+            )
+            if not val_rep.valid:
+                return False
+            eff_holding = self._is_holding if holding_now is None else bool(holding_now)
+            eff_mode = str(verify_mode or "motion_verify").strip().lower()
+            if eff_mode == "grasp_verify" and not eff_holding:
+                return False
+
+            with self._lock:
+                self._frame_seq = max(self._frame_seq + 1, int(sim_step))
+                fid = self._frame_seq
+                before_env = self._cell_before_frame
+                if self._subgoal_future is not None:
+                    try:
+                        self._subgoal_future.cancel()
+                    except Exception:
+                        pass
+                    self._subgoal_future = None
+                    self._subgoal_meta = None
+
+            rgb_by_cam = {cam: rgb.copy()}
+            wrist_cams = ("wrist",) if self.benchmark == "liberopro2" else ("left_wrist", "right_wrist")
+            w_cam, w_rgb, _, _, _ = _extract_host_pure_rgb(host, wrist_cams)
+            if w_cam is not None and w_rgb is not None and w_cam not in rgb_by_cam:
+                rgb_by_cam[w_cam] = w_rgb.copy()
+
+            after_env = FrameEnvelope(
+                frame_id=fid,
+                mono_ts=time.monotonic(),
+                sim_step=int(sim_step),
+                turn_id=int(turn_id),
+                generation=int(generation),
+                rgb_by_cam=rgb_by_cam,
+                fk_state={"tcp_xyz": tcp_xyz} if tcp_xyz is not None else {},
+                is_heartbeat=False,
+            )
+            if eff_mode == "placement_verify":
+                eff_subgoal = (
+                    "The robot arm cleanly placed and released the object onto the target surface "
+                    "with no drop or unexpected scene disturbance"
+                )
+            elif eff_mode == "grasp_verify":
+                eff_subgoal = (
+                    "The robot arm cleanly grasped and lifted the target object "
+                    "with no drop, collision, or unexpected scene disturbance"
+                )
+            else:
+                eff_subgoal = (
+                    "The robot arm moved smoothly to its intermediate waypoint "
+                    "with no collision, jam, or unexpected scene disturbance"
+                )
+            metrics: Dict[str, Any] = {"verify_mode": eff_mode, "holding_now": eff_holding}
+            if subgoal_desc:
+                metrics["episode_context"] = str(subgoal_desc)[:160]
+            req = SubgoalVerifyRequest(
+                req_id=f"async_sg_{generation}_{fid}",
+                turn_id=int(turn_id),
+                step_id=str(sim_step),
+                generation=int(generation),
+                frame_id=fid,
+                mono_ts=after_env.mono_ts,
+                subgoal=eff_subgoal,
+                kind=eff_mode,
+                before_frame=before_env,
+                after_frame=after_env,
+                metrics=metrics,
+                candidates=tuple(candidates),
+                budget_s=budget_s,
+            )
+            fut = v.verify_subgoal_async(req)
+            with self._lock:
+                self._subgoal_future = fut
+                self._subgoal_meta = {
+                    "generation": int(generation),
+                    "verify_mode": eff_mode,
+                    "req_id": req.req_id,
+                }
+                self._telemetry["async_subgoal_launched"] += 1
+            return True
+        except Exception:
+            with self._lock:
+                self._telemetry["hook_errors"] += 1
+            return False
+
+    def poll_async_subgoal_verify(self, *, timeout_s: float = 0.0) -> Tuple[bool, Optional[JevVerdict]]:
+        """Non-blocking poll of background `launch_async_subgoal_verify` (ZERO hard veto).
+
+        Returns `(approved_silent_finish, verdict)`. Still-running, stale, timed-out, or
+        low-confidence responses safely return `(False, None/verdict)`.
+        """
+        with self._lock:
+            fut = self._subgoal_future
+            meta = dict(self._subgoal_meta) if self._subgoal_meta is not None else None
+            cur_gen = self._aim_generation
+        if fut is None or meta is None:
+            return False, None
+        if timeout_s <= 0.0 and not fut.done():
+            return False, None
+        try:
+            verdict: JevVerdict = fut.result(timeout=max(0.0, float(timeout_s)))
+        except Exception:
+            return False, None
+        with self._lock:
+            if self._subgoal_future is fut:
+                self._subgoal_future = None
+                self._subgoal_meta = None
+        if verdict.stale_discarded or int(verdict.generation) != int(meta["generation"]):
+            return False, verdict
+        if cur_gen > 0 and int(verdict.generation) != cur_gen:
+            return False, verdict
+        if verdict.status in ("timeout", "invalid", "loop_blocked"):
+            return False, verdict
+        eff_mode = str(meta["verify_mode"])
+        if eff_mode == "placement_verify":
+            approved = bool(verdict.silent_finish and verdict.status == "pass")
+        else:
+            raw_sig = verdict.raw_signals or {}
+            p_occ = float(raw_sig.get("p_occluded", 0.0) or 0.0)
+            p_sg = float(raw_sig.get("p_subgoal_achieved", 0.5) or 0.0)
+            ch = str(raw_sig.get("choice", "") or "").upper()
+            ch_conf = float(raw_sig.get("choice_conf", 0.0) or 0.0)
+            hard_visual_fail = (p_sg <= 0.15) or (ch == "FAIL" and ch_conf >= 0.85)
+            approved = bool((not hard_visual_fail) and p_occ < 0.60)
+        if approved:
+            with self._lock:
+                self._telemetry["async_subgoal_approved"] += 1
+        return approved, verdict
 
     def telemetry_snapshot(self) -> Dict[str, int]:
         with self._lock:

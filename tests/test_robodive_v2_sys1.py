@@ -1375,6 +1375,276 @@ def test_wave7_d11_all_freeze_d07_permanent_fallback_hysteresis_and_age_fence():
     assert hook_bi.check_single_step_no_effect(bi_host)[0] is True
 
 
+def test_wave8_checkpoint_tracker_rle_http_sidecar_and_fail_open():
+    import threading
+    from robodive_v2.sys1 import (
+        Sam3TrackerHTTPClient,
+        extract_non_robot_centroid,
+        mask_to_rle,
+        rle_to_mask,
+        validate_loopback_tracker_url,
+    )
+    from robodive_v2.sys1.sam3_tracker_sidecar import create_tracker_http_server
+
+    # 1. Loopback-only URL validation (zero external egress!)
+    assert validate_loopback_tracker_url("http://127.0.0.1:18771") == ("127.0.0.1", 18771)
+    assert validate_loopback_tracker_url("http://localhost:18772") == ("localhost", 18772)
+    for bad_url in ("https://127.0.0.1:18771", "http://10.0.0.1:18771", "http://example.com:80"):
+        try:
+            validate_loopback_tracker_url(bad_url)
+            raise AssertionError(f"Expected ValueError for {bad_url}")
+        except ValueError:
+            pass
+
+    # 2. Vectorized RLE roundtrip on 512x512 mask
+    m = np.zeros((512, 512), dtype=bool)
+    m[120:180, 200:260] = True
+    m[0, 0] = True  # edge case: starts with True pixel
+    rle = mask_to_rle(m)
+    m_dec = rle_to_mask(rle)
+    assert np.array_equal(m, m_dec)
+
+    # 3. FK RobotPixels exclusion & high-overlap rejection
+    rm_partial = np.zeros((512, 512), dtype=bool)
+    rm_partial[120:180, 200:210] = True  # 10/60 = 16.7% overlap -> cleanly excluded
+    c_uv, bbox, area, ov, reason = extract_non_robot_centroid(m, rm_partial)
+    assert reason == "ok" and c_uv is not None and 230.0 <= c_uv[0] <= 240.0 and 0.14 < ov < 0.20
+    rm_heavy = np.zeros((512, 512), dtype=bool)
+    rm_heavy[120:180, 200:250] = True  # >80% overlap -> robot_occluded!
+    c_occ, _, _, ov2, reason2 = extract_non_robot_centroid(m, rm_heavy)
+    assert c_occ is None and reason2 == "robot_occluded" and ov2 > 0.70
+
+    # 4. Real loopback ThreadingHTTPServer <-> Sam3TrackerHTTPClient end-to-end RPC test
+    class _FakeTrackerEngine:
+        def __init__(self):
+            self.tracks = {}
+            self.resets = []
+            self.mode = "visible"  # visible | moved | occluded
+
+        def init_track(self, track_id, rgb, *, point_uv=None, bbox_xyxy=None, init_mask=None, image_id=None, return_mask=True):
+            h, w = rgb.shape[:2]
+            mk = np.zeros((h, w), dtype=bool)
+            cx = int(round(point_uv[0])) if point_uv else 80
+            cy = int(round(point_uv[1])) if point_uv else 120
+            mk[max(0, cy - 12):min(h, cy + 12), max(0, cx - 12):min(w, cx + 12)] = True
+            self.tracks[track_id] = 1
+            out = {"ok": True, "track_id": track_id, "frame_idx": 0, "object_score": 0.96, "iou_score": 0.94, "encode_ms": 18.2, "track_step_ms": 5.4, "total_ms": 23.6}
+            if return_mask:
+                out["mask_rle"] = mask_to_rle(mk)
+            return out
+
+        def step_track(self, track_id, rgb, *, image_id=None, return_mask=True):
+            h, w = rgb.shape[:2]
+            fidx = self.tracks.get(track_id, 0)
+            self.tracks[track_id] = fidx + 1
+            if self.mode == "occluded":
+                return {"ok": True, "track_id": track_id, "frame_idx": fidx, "object_score": 0.08, "iou_score": 0.1, "encode_ms": 17.5, "track_step_ms": 5.1, "total_ms": 22.6}
+            mk = np.zeros((h, w), dtype=bool)
+            cx = 220 if self.mode == "moved" else 80
+            mk[108:132, cx - 12:cx + 12] = True
+            out = {"ok": True, "track_id": track_id, "frame_idx": fidx, "object_score": 0.93, "iou_score": 0.91, "encode_ms": 17.8, "track_step_ms": 5.2, "total_ms": 23.0}
+            if return_mask:
+                out["mask_rle"] = mask_to_rle(mk)
+            return out
+
+        def reset_track(self, track_id=None):
+            self.resets.append(track_id)
+            if track_id is None:
+                self.tracks.clear()
+            else:
+                self.tracks.pop(track_id, None)
+            return {"ok": True, "cleared": 1}
+
+        def health(self):
+            return {"ok": True, "gpu_name": "FakeGPU", "active_tracks": len(self.tracks)}
+
+    fake_eng = _FakeTrackerEngine()
+    srv = create_tracker_http_server(fake_eng, host="127.0.0.1", port=0)
+    port = srv.server_address[1]
+    th = threading.Thread(target=srv.serve_forever, daemon=True)
+    th.start()
+    try:
+        client = Sam3TrackerHTTPClient(f"http://127.0.0.1:{port}", timeout_s=1.0)
+        h_info = client.health()
+        assert h_info["ok"] is True and h_info["gpu_name"] == "FakeGPU"
+
+        rgb = _textured_rgb(240, 320, seed=11)
+        obs0 = client.init_track("t1", rgb, init_uv=(80.0, 120.0))
+        assert obs0.ok is True and obs0.occluded is False and obs0.centroid_uv is not None
+        assert abs(obs0.centroid_uv[0] - 80.0) <= 2.0 and obs0.track_step_ms > 0.0
+
+        fake_eng.mode = "moved"
+        rm_none = np.zeros((240, 320), dtype=bool)
+        obs1 = client.step_track("t1", rgb, robot_mask=rm_none)
+        assert obs1.ok is True and obs1.occluded is False and obs1.centroid_uv is not None
+        assert abs(obs1.centroid_uv[0] - 220.0) <= 2.0
+
+        fake_eng.mode = "occluded"
+        obs2 = client.step_track("t1", rgb, robot_mask=rm_none)
+        assert obs2.ok is True and obs2.occluded is True and obs2.centroid_uv is None
+
+        client.reset_track(None)
+        assert None in fake_eng.resets and len(fake_eng.tracks) == 0
+        client.close()
+    finally:
+        srv.shutdown()
+        srv.server_close()
+
+    # 5. Fail-open + circuit breaker when sidecar is offline
+    dead_client = Sam3TrackerHTTPClient(f"http://127.0.0.1:{port}", timeout_s=0.05, max_consecutive_errors=2, circuit_cooldown_s=5.0)
+    obs_dead = dead_client.init_track("t_dead", _textured_rgb(120, 160, seed=3), init_uv=(50.0, 50.0))
+    assert obs_dead.ok is False and obs_dead.backend == "unavailable"
+    dead_client.init_track("t_dead", _textured_rgb(120, 160, seed=3), init_uv=(50.0, 50.0))
+    # 3rd call hits open circuit in <1ms without socket wait
+    t0 = time.perf_counter()
+    obs_cb = dead_client.step_track("t_dead", _textured_rgb(120, 160, seed=3))
+    assert obs_cb.ok is False and "circuit_open" in obs_cb.reason and (time.perf_counter() - t0) < 0.02
+    dead_client.close()
+
+
+def test_wave8_live_hook_checkpoint_tracker_carry_receptacle_and_async_silent_finish():
+    from types import SimpleNamespace
+    from robodive_v2.sys1 import LocalCallableCheckpointTracker
+
+    pose_gl = np.eye(4)
+    pose_gl[:3, 3] = [0.0, 0.0, 1.0]
+    cam = Camera("agentview", focal=320.0, pose=pose_gl, width=320, height=240)
+    im_base = _textured_rgb(240, 320, seed=21)
+
+    p_obj = tuple(float(v) for v in cam.on_plane([(80.0, 120.0)], 0.0)[0])
+    p_rec = tuple(float(v) for v in cam.on_plane([(110.0, 120.0)], 0.0)[0])
+
+    class _Host:
+        def __init__(self, img, rmask=None):
+            self.img = img
+            self.rmask = np.zeros((240, 320), dtype=bool) if rmask is None else rmask
+            self.depth = False
+
+        def views(self):
+            return {"agentview": SimpleNamespace(image=self.img, camera=cam, robot=self.rmask)}
+
+        def _tcp(self):
+            t = np.eye(4)
+            t[:3, 3] = (0.0, 0.0, 0.35)
+            return t
+
+    state = {"cx": 80, "cy": 120, "score": 0.95, "resets": 0}
+
+    def _mk_circle(cx, cy):
+        mk = np.zeros((240, 320), dtype=bool)
+        yy, xx = np.ogrid[:240, :320]
+        mk[((xx - cx) ** 2 + (yy - cy) ** 2) <= 14 ** 2] = True
+        return mk
+
+    def _init_fn(track_id, rgb, *, init_uv=None, **kw):
+        cx = int(round(init_uv[0])) if init_uv else 80
+        cy = int(round(init_uv[1])) if init_uv else 120
+        return _mk_circle(cx, cy), 0.96, 0.95
+
+    def _step_fn(track_id, rgb, *, frame_idx=1, **kw):
+        return _mk_circle(state["cx"], state["cy"]), state["score"], 0.92
+
+    def _reset_fn(track_id):
+        state["resets"] += 1
+
+    tracker = LocalCallableCheckpointTracker(_init_fn, _step_fn, _reset_fn)
+    host = _Host(im_base)
+
+    # 1. Default-OFF invariance: enable_checkpoint_mask_tracker=False NEVER calls tracker
+    hook_off = LiveSimSys1Hook(PureRGBMotionMonitor(), None, checkpoint_tracker=tracker, enable_checkpoint_mask_tracker=False)
+    hook_off.on_after_dispatch("measure", ("obj",), {}, SimpleNamespace(id=1, label="obj", found=True, center_xyz=p_obj, top=0.05), host=host, sim_step=1)
+    hook_off.on_before_dispatch("goto", ((p_obj[0], p_obj[1], 0.12),), {}, host=host)
+    assert hook_off.telemetry_snapshot()["ckpt_tracker_inits"] == 0
+
+    # 2. Approach phase: occlusion holds course (0 false preempt), large 150px jump re-acquires & emits PreemptSignal
+    preempts = []
+    hook = LiveSimSys1Hook(
+        PureRGBMotionMonitor(),
+        None,
+        on_preempt=preempts.append,
+        checkpoint_tracker=tracker,
+        enable_checkpoint_mask_tracker=True,
+        enable_carry_receptacle_tracking=True,
+    )
+    hook.on_after_dispatch("measure", ("obj",), {}, SimpleNamespace(id=1, label="obj", found=True, center_xyz=p_obj, top=0.05), host=host, sim_step=1)
+    hook.on_after_dispatch("measure", ("plate",), {}, SimpleNamespace(id=2, label="plate", found=True, center_xyz=p_rec, top=0.02), host=host, sim_step=2)
+    hook.on_before_dispatch("goto", ((p_obj[0], p_obj[1], 0.12),), {}, host=host)
+    assert hook.telemetry_snapshot()["ckpt_tracker_inits"] == 1
+
+    # Occluded frame (`object_score=0.10`) -> holds course, ZERO false preempt
+    state["score"] = 0.10
+    obs_occ, sig_occ = hook.step_checkpoint_tracker_for_host(host, sim_step=5, generation=1)
+    assert obs_occ is not None and obs_occ.occluded is True and sig_occ is None
+    assert hook.telemetry_snapshot()["ckpt_tracker_occluded"] == 1 and len(preempts) == 0
+
+    # Target teleports +150px across table -> stateful track_step re-acquires & projects exact 3D world XY!
+    state["score"] = 0.94
+    state["cx"] = 230
+    exp_moved = cam.on_plane([(230.0, 120.0)], 0.0)[0]
+    obs_mv, sig_mv = hook.step_checkpoint_tracker_for_host(host, sim_step=8, generation=1)
+    assert obs_mv is not None and obs_mv.occluded is False and sig_mv is not None
+    assert sig_mv.kind == "target_moved" and sig_mv.obstacle_provenance == "pure_rgb_triangulation"
+    assert abs(sig_mv.new_target_xyz[0] - float(exp_moved[0])) < 0.015
+    assert hook.telemetry_snapshot()["ckpt_tracker_preempts"] == 1
+
+    # 3. Carry-phase D02 receptacle teleport tracking while `is_holding=True`!
+    hook.on_after_dispatch("gripper", ("close",), {}, SimpleNamespace(holding=True), host=host, sim_step=10)
+    assert hook._is_holding is True
+    hook.on_before_dispatch("goto", ((p_rec[0], p_rec[1], 0.14),), {}, host=host)
+    assert hook.telemetry_snapshot()["carry_receptacle_tracks"] == 1
+    # Receptacle teleports from u=110 to u=240 while robot carries object -> poll_host_frame catches it!
+    state["cx"] = 240
+    im_carry = im_base.copy()
+    cv2.circle(im_carry, (240, 120), 16, (235, 60, 40), -1)
+    host.img = im_carry
+    _, sig_carry = hook.poll_host_frame(host, sim_step=15, generation=2)
+    assert sig_carry is not None and sig_carry.anchor_id == "thing_2_plate"
+    assert hook.telemetry_snapshot()["carry_receptacle_preempts"] == 1
+
+    # 4. Episode reset clears remote tracker memory (zero cross-episode leakage)
+    hook.reset_episode()
+    assert state["resets"] >= 1 and hook.has_active_track() is False
+    assert hook.telemetry_snapshot()["ckpt_tracker_inits"] == 0
+
+    # 5. Phase-2 non-blocking async JEV `silent_finish` (generation-fenced, ZERO hard veto!)
+    def _pass_transport(url, headers, payload, timeout_s):
+        body = json.dumps(
+            {
+                "answers": {
+                    "is_occluded": {"type": "noul", "noul": 0.04},
+                    "subgoal_achieved": {"type": "noul", "noul": 0.94},
+                    "state_changed": {"type": "noul", "noul": 0.92},
+                    "verdict": {"type": "choice", "choice": "PASS", "probabilities": {"PASS": 0.95, "FAIL": 0.02, "AMBIGUOUS": 0.03}},
+                }
+            }
+        )
+        return 200, {}, body
+
+    v_sf = AsyncSys1Verifier(
+        Sys1Config(backend="jev", enable_silent_finish=True),
+        transport_fn=_pass_transport,
+    )
+    hook_sf = LiveSimSys1Hook(PureRGBMotionMonitor(), None, sys1_verifier=v_sf, benchmark="liberopro2")
+    host.img = im_base
+    hook_sf.on_generation_change(5, turn_id=2)
+    assert hook_sf.launch_async_subgoal_verify(
+        host, subgoal_desc="place plate", holding_now=False, verify_mode="placement_verify", sim_step=20, turn_id=2, generation=5
+    ) is True
+    approved, verd = hook_sf.poll_async_subgoal_verify(timeout_s=0.5)
+    assert approved is True and verd is not None and verd.silent_finish is True
+    assert hook_sf.telemetry_snapshot()["async_subgoal_approved"] == 1
+
+    # Advancing generation cancels & rejects stale in-flight async subgoal verify!
+    assert hook_sf.launch_async_subgoal_verify(
+        host, subgoal_desc="place plate", holding_now=False, verify_mode="placement_verify", sim_step=21, turn_id=2, generation=5
+    ) is True
+    hook_sf.on_generation_change(6, turn_id=3)
+    app_stale, _ = hook_sf.poll_async_subgoal_verify(timeout_s=0.1)
+    assert app_stale is False
+    v_sf.close()
+
+
+
 
 
 
