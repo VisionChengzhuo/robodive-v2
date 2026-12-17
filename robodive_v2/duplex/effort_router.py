@@ -169,7 +169,7 @@ class AdaptiveEffortRouter:
         base_effort: str = "high",
         periodic_full_check_interval: int = 4,
         latency_window: Optional[OnlineLatencyWindow] = None,
-        min_latency_gain_s: float = 1.2,
+        min_latency_gain_s: float = 2.0,
         k2_overlap_margin_s: float = 0.5,
         k2_max_consecutive_rejects: int = 2,
     ) -> None:
