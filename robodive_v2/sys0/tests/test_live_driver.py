@@ -580,6 +580,31 @@ class TestSys0LiveMotionHook(unittest.TestCase):
         self.assertEqual(hook.stats["ik_unreachable_hints"], 1)
         self.assertTrue(all(kw.get("dry_run") is True for _, kw in dry_run_probes))
 
+        # RoboDojo both() non-clash NotExecuted (e.g. wrist singularity) also gets zero-step IK hint!
+        rd_eng = build_robodojo_sys0_engine(
+            {
+                "left": np.array([0.0, 0.65, 0.85, -0.65, 0.0, 0.0]),
+                "right": np.array([0.0, 0.65, 0.85, -0.65, 0.0, 0.0]),
+            }
+        )
+
+        def rd_singularity_dispatch(name: str, args: tuple, kwargs: dict) -> Any:
+            if name == "both":
+                raise CallFailed("NotExecuted", "left: wrist singularity; nothing moved")
+            if name == "goto" and kwargs.get("dry_run"):
+                ok = kwargs.get("pitch") == 45.0
+                return _MockMove(at=args[1], steps=0, reached=ok)
+            return None
+
+        rd_hook = Sys0LiveMotionHook(rd_eng, config=LiveMotionHookConfig(benchmark="robodojo"))
+        w_rd = rd_hook.wrap_dispatch(rd_singularity_dispatch, threading.RLock())
+        with self.assertRaises(CallFailed) as ctx_rd:
+            w_rd("both", (), {"left": {"xyz": (-0.25, -0.15, 0.80), "pitch": 90}, "right": {"grip": "open"}})
+        self.assertEqual(ctx_rd.exception.kind, "NotExecuted")
+        self.assertIn("(left)", ctx_rd.exception.text)
+        self.assertIn("pitch=45", ctx_rd.exception.text)
+        self.assertEqual(rd_hook.stats["ik_unreachable_hints"], 1)
+
     def test_wave5_rotation_aware_proprio_stall_and_release_floor_guard(self) -> None:
         from robodive_v2.sys0 import RotationAwareProprioStallDetector
 
