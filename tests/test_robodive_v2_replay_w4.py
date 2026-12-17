@@ -766,8 +766,10 @@ def test_wave6b_adaptive_effort_router_and_dual_protocol_override() -> None:
     assert r_safe.select_effort(EffortRoutingContext(turn_index=1, measured_thing_count=2, low_budget_urgency=True)).effort == "xhigh"
     assert r_safe.select_effort(EffortRoutingContext(turn_index=1, measured_thing_count=2, verify_finish_escalation=True)).effort == "xhigh"
 
-    # Clean localized turns downshift to medium and trigger periodic full-effort check after interval
-    clean_ctx = EffortRoutingContext(turn_index=2, measured_thing_count=2, holding_now=True)
+    # Clean localized empty-hand turns downshift to medium and trigger periodic full-effort check after interval;
+    # ER-12 (#390/#392): holding_now=True ALWAYS stays at base_effort for precision alignment & release!
+    assert r_safe.select_effort(EffortRoutingContext(turn_index=2, measured_thing_count=2, holding_now=True)).effort == "xhigh"
+    clean_ctx = EffortRoutingContext(turn_index=2, measured_thing_count=2, holding_now=False)
     for _ in range(3):
         dec = r_safe.select_effort(clean_ctx)
         assert dec.effort == "medium" and not dec.escalated
@@ -873,7 +875,8 @@ def test_wave7_effort_v2_k2_gate_stuck_detector_and_gateway_hardening() -> None:
         lw.observe("low", 2.8)
 
     r_lp2 = AdaptiveEffortRouter(mode="adaptive_v2_safe", base_effort="high", latency_window=lw)
-    clean_ctx = EffortRoutingContext(turn_index=2, measured_thing_count=2, holding_now=True, prev_code_len=240, prev_motion_calls=2)
+    clean_ctx = EffortRoutingContext(turn_index=2, measured_thing_count=2, holding_now=False, prev_code_len=240, prev_motion_calls=2)
+    assert r_lp2.select_effort(EffortRoutingContext(turn_index=2, measured_thing_count=2, holding_now=True)).reason == "holding_precision_base"
     dec_lp2 = r_lp2.select_effort(clean_ctx)
     assert dec_lp2.effort == "high" and "insufficient_latency_gain" in dec_lp2.reason
 

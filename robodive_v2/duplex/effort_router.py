@@ -340,6 +340,9 @@ class AdaptiveEffortRouter:
             return EffortDecision(effort=self.base_effort, reason="recover_unlocalized_or_rough", escalated=True)
         if ctx.measured_thing_count < 2:
             return EffortDecision(effort=self.base_effort, reason="explore_unmeasured_scene", escalated=True)
+        if ctx.holding_now:
+            # ER-12 (#390/#392): precision carry / alignment / irreversible release NEVER downshifts!
+            return EffortDecision(effort=self.base_effort, reason="holding_precision_base", escalated=True)
         if ctx.low_budget_urgency:
             return EffortDecision(effort=self.base_effort, reason="late_turn_or_step_urgency", escalated=True)
 
@@ -396,6 +399,9 @@ class AdaptiveEffortRouter:
                 return self._escalate_v2("recover_hard_unlocalized")
             if ctx.measured_thing_count < 2:
                 return EffortDecision(effort=self.base_effort, reason="explore_unmeasured_scene", escalated=True)
+            if ctx.holding_now:
+                # ER-12 (#390/#392): precision carry / alignment / irreversible release NEVER downshifts!
+                return EffortDecision(effort=self.base_effort, reason="holding_precision_base", escalated=True)
             if ctx.low_budget_urgency:
                 return EffortDecision(effort=self.base_effort, reason="late_turn_or_step_urgency", escalated=True)
             if ctx.prev_reply_text and _SELF_CORR_RE.search(ctx.prev_reply_text):
