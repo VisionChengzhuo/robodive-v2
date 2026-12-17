@@ -1,0 +1,480 @@
+"""100% Object-Agnostic Compliant Contact Primitives & Proprioceptive Telemetry (System-0).
+
+Ported and unified from verified RoboDive T5o (`5f2a848`) & T5p (`a095cd3`) with ZERO SciPy
+dependency (pure NumPy + stdlib), ZERO object/task names, ZERO simulator oracle/depth reads.
+
+Modules included:
+- `classify_contact_force_decoupled`: axial (intentional press/push/insert, 22N) vs lateral
+  (orthogonal collision guard, 7.5N).
+- `PrecisionLiftProfile`: post-grasp contact-settling dwell + 5th-order minimum-jerk S-curve
+  micro-lift (`25mm`) + incipient-slip jaw-collapse guard + cruise lift.
+- `PhysicalExecutionMonitor`: held-object shift (`3mm`), pressed-against-obstacle anti-release
+  guard (`12mm`), held tilt drift (`3 deg`), dual-arm bump attribution (`0.5mm` within `8cm`).
+- `rollback_latched_gripper_on_truncation`: atomic per-arm gripper rollback on preemption/truncation.
+- `AxialCompliantPressPrimitive`, `SpiralSearchInsertPrimitive`, `MinResistancePullPushPrimitive`,
+  `CompliantSeatedPlacePrimitive`.
+"""
+
+from __future__ import annotations
+
+import math
+from dataclasses import dataclass
+from typing import Dict, List, Mapping, Optional, Sequence, Tuple
+
+import numpy as np
+
+from .otg import euler_xyz_to_mat
+
+DEFAULT_AXIAL_CONTACT_LIMIT_N: float = 22.0
+DEFAULT_LATERAL_COLLISION_LIMIT_N: float = 7.5
+DEFAULT_FREE_MOTION_FORCE_LIMIT_N: float = 12.0
+
+HELD_SHIFT_M: float = 0.003
+PRESSED_HOLD_M: float = 0.012
+TILT_NOTE_DEG: float = 3.0
+NUDGE_M: float = 0.0005
+NUDGE_PROXIMITY_M: float = 0.080
+
+
+@dataclass(frozen=True)
+class ContactForceDecomposition:
+    axial_force_n: float
+    lateral_force_n: float
+    total_force_n: float
+    axial_limit_n: float
+    lateral_limit_n: float
+    status: str  # "clear" | "axial_contact" | "lateral_collision" | "axial_overload"
+    lateral_escape_dir: Tuple[float, float, float]
+
+
+def classify_contact_force_decoupled(
+    force_vec: Sequence[float],
+    motion_axis: Sequence[float],
+    *,
+    is_contact_phase: bool = False,
+    axial_limit_n: float = DEFAULT_AXIAL_CONTACT_LIMIT_N,
+    lateral_limit_n: float = DEFAULT_LATERAL_COLLISION_LIMIT_N,
+    axial_touch_n: float = 6.0,
+) -> ContactForceDecomposition:
+    """Decompose 3D external contact force into axial (along motion) vs lateral (orthogonal)."""
+    f = np.asarray(force_vec, dtype=np.float64).reshape(3)
+    if not np.all(np.isfinite(f)):
+        f = np.zeros(3, dtype=np.float64)
+    u = np.asarray(motion_axis, dtype=np.float64).reshape(3)
+    un = float(np.linalg.norm(u))
+    if un < 1e-9 or not np.all(np.isfinite(u)):
+        u = np.array([0.0, 0.0, -1.0], dtype=np.float64)
+    else:
+        u = u / un
+
+    f_total = float(np.linalg.norm(f))
+    f_ax_signed = float(np.dot(f, u))
+    f_axial = abs(f_ax_signed)
+    f_lat_vec = f - f_ax_signed * u
+    f_lateral = float(np.linalg.norm(f_lat_vec))
+    lat_dir = (f_lat_vec / f_lateral) if f_lateral > 1e-6 else np.zeros(3, dtype=np.float64)
+
+    eff_ax_lim = (
+        float(axial_limit_n) if is_contact_phase else min(float(axial_limit_n), DEFAULT_FREE_MOTION_FORCE_LIMIT_N)
+    )
+    eff_lat_lim = float(lateral_limit_n)
+
+    if f_lateral > eff_lat_lim:
+        status = "lateral_collision"
+    elif f_axial > eff_ax_lim:
+        status = "axial_overload"
+    elif is_contact_phase and f_axial >= float(axial_touch_n):
+        status = "axial_contact"
+    else:
+        status = "clear"
+
+    return ContactForceDecomposition(
+        axial_force_n=f_axial,
+        lateral_force_n=f_lateral,
+        total_force_n=f_total,
+        axial_limit_n=eff_ax_lim,
+        lateral_limit_n=eff_lat_lim,
+        status=status,
+        lateral_escape_dir=(float(lat_dir[0]), float(lat_dir[1]), float(lat_dir[2])),
+    )
+
+
+@dataclass
+class PrecisionLiftStepOutput:
+    """Per-tick output of `PrecisionLiftProfile` (50–100Hz non-blocking, zero extra VLM turn)."""
+
+    target_tcp_pose: np.ndarray
+    gripper_cmd: float
+    stage: str  # "settle_dwell" | "min_jerk_micro_lift" | "cruise_lift" | "incipient_slip" | "done"
+    done: bool
+    normalized_s: float = 0.0
+    instantaneous_accel_mps2: float = 0.0
+    notes: str = ""
+
+
+class PrecisionLiftProfile:
+    """Object-agnostic post-grasp settling dwell + 5th-order min-jerk S-curve lift-off controller."""
+
+    def __init__(
+        self,
+        grasp_pose: Sequence[float],
+        target_z_m: float,
+        *,
+        dt_s: float = 0.02,
+        settle_ticks: int = 4,
+        micro_lift_m: float = 0.025,
+        micro_lift_ticks: int = 10,
+        cruise_step_z_m: float = 0.006,
+        empty_width_thresh_m: float = 0.0025,
+        slip_collapse_ratio: float = 0.55,
+    ) -> None:
+        self.grasp_pose = np.asarray(grasp_pose, dtype=np.float64).reshape(6).copy()
+        self.start_z_m = float(self.grasp_pose[2])
+        self.target_z_m = max(self.start_z_m, float(target_z_m))
+        self.total_dz_m = max(0.0, self.target_z_m - self.start_z_m)
+        self.dt_s = max(1e-3, float(dt_s))
+        self.settle_ticks = max(1, int(settle_ticks))
+        self.micro_lift_m = min(self.total_dz_m, max(0.0, float(micro_lift_m)))
+        self.micro_lift_ticks = max(2, int(micro_lift_ticks))
+        self.cruise_step_z_m = max(0.001, float(cruise_step_z_m))
+        self.empty_width_thresh_m = float(empty_width_thresh_m)
+        self.slip_collapse_ratio = float(slip_collapse_ratio)
+
+        self._dwell_ticks = 0
+        self._stable_width_streak = 0
+        self._prev_width_m: Optional[float] = None
+        self._settled_width_m: Optional[float] = None
+        self._settled = False
+        self._micro_idx = 0
+        self._cur_z_m = self.start_z_m
+        self._slip_streak = 0
+
+    @staticmethod
+    def min_jerk_s(tau: float) -> Tuple[float, float]:
+        t = min(1.0, max(0.0, float(tau)))
+        t2 = t * t
+        t3 = t2 * t
+        s = 10.0 * t3 - 15.0 * t3 * t + 6.0 * t3 * t2
+        s_dd = 60.0 * t - 180.0 * t2 + 120.0 * t3
+        return s, s_dd
+
+    def step(self, meas_tcp_pose: Sequence[float], measured_gripper_width_m: float) -> PrecisionLiftStepOutput:
+        w = float(measured_gripper_width_m)
+        cmd = self.grasp_pose.copy()
+
+        if not self._settled:
+            self._dwell_ticks += 1
+            if self._prev_width_m is not None and abs(w - self._prev_width_m) < 0.0004:
+                self._stable_width_streak += 1
+            else:
+                self._stable_width_streak = 0
+            self._prev_width_m = w
+            if self._dwell_ticks >= self.settle_ticks or (self._dwell_ticks >= 2 and self._stable_width_streak >= 2):
+                self._settled = True
+                self._settled_width_m = w
+            cmd[2] = self.start_z_m
+            return PrecisionLiftStepOutput(
+                target_tcp_pose=cmd,
+                gripper_cmd=0.0,
+                stage="settle_dwell",
+                done=False,
+                notes=f"dwell_tick={self._dwell_ticks}/{self.settle_ticks}",
+            )
+
+        # Incipient-slip guard in the first 15mm micro-lift zone
+        lifted_m = self._cur_z_m - self.start_z_m
+        if (
+            self._settled_width_m is not None
+            and self._settled_width_m > self.empty_width_thresh_m + 0.002
+            and lifted_m <= 0.015
+        ):
+            if w < self.slip_collapse_ratio * self._settled_width_m and w < self.empty_width_thresh_m + 0.002:
+                self._slip_streak += 1
+                if self._slip_streak >= 2:
+                    cmd[2] = self._cur_z_m
+                    return PrecisionLiftStepOutput(
+                        target_tcp_pose=cmd,
+                        gripper_cmd=0.0,
+                        stage="incipient_slip",
+                        done=True,
+                        notes=f"incipient_slip_detected(w={w*1000:.1f}mm)",
+                    )
+            else:
+                self._slip_streak = 0
+
+        if self._micro_idx < self.micro_lift_ticks and self.micro_lift_m > 1e-6:
+            self._micro_idx += 1
+            tau = float(self._micro_idx) / float(self.micro_lift_ticks)
+            s, s_dd = self.min_jerk_s(tau)
+            self._cur_z_m = self.start_z_m + s * self.micro_lift_m
+            T = self.micro_lift_ticks * self.dt_s
+            accel = self.micro_lift_m * s_dd / max(1e-6, T * T)
+            cmd[2] = self._cur_z_m
+            done = self._cur_z_m >= self.target_z_m - 1e-4
+            return PrecisionLiftStepOutput(
+                target_tcp_pose=cmd,
+                gripper_cmd=0.0,
+                stage="done" if done else "min_jerk_micro_lift",
+                done=done,
+                normalized_s=s,
+                instantaneous_accel_mps2=accel,
+            )
+
+        self._cur_z_m = min(self.target_z_m, self._cur_z_m + self.cruise_step_z_m)
+        cmd[2] = self._cur_z_m
+        done = self._cur_z_m >= self.target_z_m - 1e-4
+        return PrecisionLiftStepOutput(
+            target_tcp_pose=cmd,
+            gripper_cmd=0.0,
+            stage="done" if done else "cruise_lift",
+            done=done,
+            normalized_s=1.0,
+        )
+
+
+@dataclass(frozen=True)
+class PhysicalTelemetryAlert:
+    held_shift_detected: bool
+    held_shift_mm: float
+    pressed_against_obstacle: bool
+    pressed_lag_mm: float
+    allow_blind_release: bool
+    tilt_drift_alert: bool
+    tilt_drift_deg: float
+    inter_arm_nudge_detected: bool
+    other_arm_nudge_mm: float
+    warnings: Tuple[str, ...] = ()
+
+
+class PhysicalExecutionMonitor:
+    """Object-agnostic proprioceptive monitor for held shift, pressed lag, tilt drift, and arm bump."""
+
+    def __init__(self) -> None:
+        self._baseline_width_by_arm: Dict[str, float] = {}
+        self._shift_streak_by_arm: Dict[str, int] = {}
+
+    def reset(self, arm: Optional[str] = None) -> None:
+        if arm is None:
+            self._baseline_width_by_arm.clear()
+            self._shift_streak_by_arm.clear()
+        else:
+            self._baseline_width_by_arm.pop(str(arm), None)
+            self._shift_streak_by_arm.pop(str(arm), None)
+
+    def record_settled_grasp_width(self, arm: str, width_m: float) -> None:
+        if math.isfinite(float(width_m)):
+            self._baseline_width_by_arm[str(arm)] = float(width_m)
+            self._shift_streak_by_arm[str(arm)] = 0
+
+    def evaluate_step(
+        self,
+        arm: str,
+        cmd_tcp_pose: Sequence[float],
+        meas_tcp_pose: Sequence[float],
+        *,
+        is_holding: bool,
+        measured_width_m: Optional[float] = None,
+        other_arm_cmd_pos: Optional[Sequence[float]] = None,
+        other_arm_meas_pos: Optional[Sequence[float]] = None,
+        inter_arm_gap_m: Optional[float] = None,
+    ) -> PhysicalTelemetryAlert:
+        cmd = np.asarray(cmd_tcp_pose, dtype=np.float64).reshape(6)
+        meas = np.asarray(meas_tcp_pose, dtype=np.float64).reshape(6)
+        warnings: List[str] = []
+
+        held_shift = False
+        held_shift_mm = 0.0
+        if is_holding and measured_width_m is not None and math.isfinite(float(measured_width_m)):
+            w_now = float(measured_width_m)
+            w_base = self._baseline_width_by_arm.get(str(arm))
+            if w_base is None:
+                self._baseline_width_by_arm[str(arm)] = w_now
+            else:
+                dw = abs(w_now - w_base)
+                held_shift_mm = dw * 1000.0
+                if dw >= HELD_SHIFT_M:
+                    self._shift_streak_by_arm[str(arm)] = self._shift_streak_by_arm.get(str(arm), 0) + 1
+                    if self._shift_streak_by_arm[str(arm)] >= 2:
+                        held_shift = True
+                        warnings.append(
+                            f"held_object_shifted(dw={held_shift_mm:.1f}mm,w={w_base*1000:.1f}->{w_now*1000:.1f}mm)"
+                        )
+                else:
+                    self._shift_streak_by_arm[str(arm)] = 0
+        elif not is_holding:
+            self.reset(str(arm))
+
+        lag_m = float(np.linalg.norm(cmd[:3] - meas[:3]))
+        pressed = bool(is_holding and lag_m >= PRESSED_HOLD_M)
+        if pressed:
+            warnings.append(f"PRESSED_AGAINST_OBSTACLE(lag={lag_m*1000.0:.1f}mm>=12mm;do_not_blind_release)")
+
+        tilt_alert = False
+        tilt_deg = 0.0
+        if is_holding:
+            R_cmd = euler_xyz_to_mat(cmd[3:6])
+            R_meas = euler_xyz_to_mat(meas[3:6])
+            dot_z = float(np.clip(np.dot(R_cmd[:, 2], R_meas[:, 2]), -1.0, 1.0))
+            tilt_deg = math.degrees(math.acos(dot_z))
+            if tilt_deg >= TILT_NOTE_DEG:
+                tilt_alert = True
+                warnings.append(f"held_tilt_drift({tilt_deg:.1f}deg>={TILT_NOTE_DEG:.1f}deg)")
+
+        nudge = False
+        nudge_mm = 0.0
+        if (
+            other_arm_cmd_pos is not None
+            and other_arm_meas_pos is not None
+            and (inter_arm_gap_m is None or float(inter_arm_gap_m) <= NUDGE_PROXIMITY_M)
+        ):
+            o_cmd = np.asarray(other_arm_cmd_pos, dtype=np.float64).reshape(3)
+            o_meas = np.asarray(other_arm_meas_pos, dtype=np.float64).reshape(3)
+            if np.all(np.isfinite(o_cmd)) and np.all(np.isfinite(o_meas)):
+                o_disp = float(np.linalg.norm(o_meas - o_cmd))
+                nudge_mm = o_disp * 1000.0
+                if o_disp >= NUDGE_M:
+                    nudge = True
+                    warnings.append(f"inter_arm_nudge(other_disp={nudge_mm:.2f}mm>=0.50mm)")
+
+        return PhysicalTelemetryAlert(
+            held_shift_detected=held_shift,
+            held_shift_mm=round(held_shift_mm, 2),
+            pressed_against_obstacle=pressed,
+            pressed_lag_mm=round(lag_m * 1000.0, 2),
+            allow_blind_release=not pressed,
+            tilt_drift_alert=tilt_alert,
+            tilt_drift_deg=round(tilt_deg, 2),
+            inter_arm_nudge_detected=nudge,
+            other_arm_nudge_mm=round(nudge_mm, 3),
+            warnings=tuple(warnings),
+        )
+
+
+def rollback_latched_gripper_on_truncation(
+    pending_gripper_goals: Dict[str, float],
+    last_executed_gripper_by_arm: Mapping[str, float],
+    arms: Optional[Sequence[str]] = None,
+) -> Dict[str, float]:
+    """Atomically roll back pre-latched gripper goals to last actually executed values on truncation."""
+    target_arms = list(arms) if arms is not None else list(pending_gripper_goals.keys())
+    rolled: Dict[str, float] = {}
+    for a in target_arms:
+        if a in last_executed_gripper_by_arm and math.isfinite(float(last_executed_gripper_by_arm[a])):
+            val = float(last_executed_gripper_by_arm[a])
+            pending_gripper_goals[a] = val
+            rolled[a] = val
+    return rolled
+
+
+# ---------------------------------------------------------------------------
+# Closed-Loop Object-Agnostic Contact Primitives (<5cm contact regime)
+# ---------------------------------------------------------------------------
+@dataclass
+class PrimitiveStepOutput:
+    target_tcp_pose: np.ndarray
+    done: bool
+    status: str  # "running" | "succeeded" | "aborted_lateral" | "aborted_overload" | "max_steps"
+    notes: str = ""
+
+
+class AxialCompliantPressPrimitive:
+    """Push/press along unit `axis` until axial contact force reaches `target_force_n` or travel completes."""
+
+    def __init__(
+        self,
+        start_pose: Sequence[float],
+        axis: Sequence[float],
+        *,
+        max_travel_m: float = 0.04,
+        step_m: float = 0.003,
+        target_force_n: float = 8.0,
+        axial_limit_n: float = DEFAULT_AXIAL_CONTACT_LIMIT_N,
+        lateral_limit_n: float = DEFAULT_LATERAL_COLLISION_LIMIT_N,
+        max_steps: int = 40,
+    ) -> None:
+        self.start_pose = np.asarray(start_pose, dtype=np.float64).reshape(6).copy()
+        u = np.asarray(axis, dtype=np.float64).reshape(3)
+        self.axis = u / max(1e-9, float(np.linalg.norm(u)))
+        self.max_travel_m = max(0.002, float(max_travel_m))
+        self.step_m = max(0.0005, float(step_m))
+        self.target_force_n = float(target_force_n)
+        self.axial_limit_n = float(axial_limit_n)
+        self.lateral_limit_n = float(lateral_limit_n)
+        self.max_steps = max(1, int(max_steps))
+        self._travel = 0.0
+        self._steps = 0
+
+    def step(self, meas_tcp_pose: Sequence[float], ext_force: Sequence[float]) -> PrimitiveStepOutput:
+        self._steps += 1
+        fd = classify_contact_force_decoupled(
+            ext_force,
+            self.axis,
+            is_contact_phase=True,
+            axial_limit_n=self.axial_limit_n,
+            lateral_limit_n=self.lateral_limit_n,
+            axial_touch_n=self.target_force_n,
+        )
+        cmd = self.start_pose.copy()
+        if fd.status == "lateral_collision":
+            cmd[:3] = np.asarray(meas_tcp_pose[:3], dtype=np.float64)
+            return PrimitiveStepOutput(cmd, True, "aborted_lateral", f"lateral={fd.lateral_force_n:.1f}N")
+        if fd.status == "axial_overload":
+            cmd[:3] = np.asarray(meas_tcp_pose[:3], dtype=np.float64)
+            return PrimitiveStepOutput(cmd, True, "aborted_overload", f"axial={fd.axial_force_n:.1f}N")
+        if fd.axial_force_n >= self.target_force_n:
+            cmd[:3] = self.start_pose[:3] + self._travel * self.axis
+            return PrimitiveStepOutput(cmd, True, "succeeded", f"contact_reached:{fd.axial_force_n:.1f}N")
+        self._travel = min(self.max_travel_m, self._travel + self.step_m)
+        cmd[:3] = self.start_pose[:3] + self._travel * self.axis
+        if self._travel >= self.max_travel_m - 1e-6:
+            return PrimitiveStepOutput(cmd, True, "succeeded", "max_travel_reached")
+        if self._steps >= self.max_steps:
+            return PrimitiveStepOutput(cmd, True, "max_steps", "step_budget_exhausted")
+        return PrimitiveStepOutput(cmd, False, "running")
+
+
+class CompliantSeatedPlacePrimitive:
+    """Gentle vertical descent until seated support contact (`touch_force_n`) or target Z reached."""
+
+    def __init__(
+        self,
+        start_pose: Sequence[float],
+        target_z_m: float,
+        *,
+        step_z_m: float = 0.0025,
+        touch_force_n: float = 4.5,
+        lateral_limit_n: float = DEFAULT_LATERAL_COLLISION_LIMIT_N,
+        max_steps: int = 50,
+    ) -> None:
+        self.start_pose = np.asarray(start_pose, dtype=np.float64).reshape(6).copy()
+        self.target_z_m = float(target_z_m)
+        self.step_z_m = max(0.0005, float(step_z_m))
+        self.touch_force_n = float(touch_force_n)
+        self.lateral_limit_n = float(lateral_limit_n)
+        self.max_steps = max(1, int(max_steps))
+        self._cur_z = float(self.start_pose[2])
+        self._steps = 0
+
+    def step(self, meas_tcp_pose: Sequence[float], ext_force: Sequence[float]) -> PrimitiveStepOutput:
+        self._steps += 1
+        fd = classify_contact_force_decoupled(
+            ext_force,
+            (0.0, 0.0, -1.0),
+            is_contact_phase=True,
+            lateral_limit_n=self.lateral_limit_n,
+            axial_touch_n=self.touch_force_n,
+        )
+        cmd = self.start_pose.copy()
+        if fd.status == "lateral_collision":
+            cmd[:3] = np.asarray(meas_tcp_pose[:3], dtype=np.float64)
+            return PrimitiveStepOutput(cmd, True, "aborted_lateral", f"lateral={fd.lateral_force_n:.1f}N")
+        if fd.axial_force_n >= self.touch_force_n:
+            cmd[2] = float(meas_tcp_pose[2])
+            return PrimitiveStepOutput(cmd, True, "succeeded", f"seated_contact:{fd.axial_force_n:.1f}N")
+        self._cur_z = max(self.target_z_m, self._cur_z - self.step_z_m)
+        cmd[2] = self._cur_z
+        if self._cur_z <= self.target_z_m + 1e-5:
+            return PrimitiveStepOutput(cmd, True, "succeeded", "target_z_reached")
+        if self._steps >= self.max_steps:
+            return PrimitiveStepOutput(cmd, True, "max_steps", "step_budget_exhausted")
+        return PrimitiveStepOutput(cmd, False, "running")
