@@ -196,6 +196,25 @@ class TestSys0LiveMotionHook(unittest.TestCase):
         # 1st failed straight-line + 2nd K=4 via midpoint + 3rd final target
         self.assertEqual(len(both_calls), 3)
 
+        # RoboDojo long goto MUST NOT be segmented (preserves HexaShell motion=v2 cruise profile!)
+        rd_gotos: List[tuple] = []
+
+        def rd_goto_dispatch(name: str, args: tuple, kwargs: dict) -> Any:
+            if name == "goto":
+                rd_gotos.append(args)
+                return _MockMove(at=args[1], steps=11)
+            return _MockState(at=(-0.39, -0.15, 0.86))
+
+        rd_hook2 = Sys0LiveMotionHook(
+            rd_eng,
+            config=LiveMotionHookConfig(benchmark="robodojo"),
+            on_rgb_frame_cb=lambda _p: (None, None),
+        )
+        w_rd2 = rd_hook2.wrap_dispatch(rd_goto_dispatch, threading.RLock())
+        w_rd2("goto", ("left", (0.05, -0.08, 0.83)), {})
+        self.assertEqual(len(rd_gotos), 1)
+        self.assertEqual(rd_hook2.stats["segmented_gotos"], 0)
+
     def test_wave2_zero_step_tax_on_short_and_vertical_moves_plus_pre_close_d01_chase(self) -> None:
         eng = build_liberopro2_panda_sys0_engine()
         pos = [0.60, 0.16, 0.14]
