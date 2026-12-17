@@ -32,6 +32,8 @@ from .motion_monitor import (
     FrameValidityReport,
     PureRGBMotionMonitor,
     TrackedTargetSpec,
+    compute_residual_lag_flow,
+    restore_degraded_rgb_zero_tax,
 )
 from .stall_guard import (
     FailureDedupeResult,
@@ -87,11 +89,13 @@ __all__ = [
     "build_jev_batch_corroboration_payload",
     "build_jev_subgoal_payload",
     "build_target_detail_composite",
+    "compute_residual_lag_flow",
     "compute_rgb_delta_l1",
     "encode_rgb_jpeg_safe",
     "normalize_failure_cause",
     "parse_strict_klink_verdict",
     "render_contact_zoom_rgb",
+    "restore_degraded_rgb_zero_tax",
     "sanitize_error_text",
     "validate_endpoint_url",
 ]

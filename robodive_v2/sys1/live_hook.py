@@ -111,13 +111,23 @@ def _extract_host_pure_rgb(
             except Exception:
                 pass
 
-    # 3. Extract current FK TCP position if available
+    # 3. Extract current FK TCP position if available — prefer upstream Smith-predictor
+    # `seen_tcp` when observation lag (`lag_steps > 0`, hexashell liberopro2/sim.py:655) is active
+    # so FrameValidityGate aligns TCP with the exact lagged RGB timestamp!
     try:
-        if hasattr(host, "_tcp") and callable(host._tcp):
+        sim_obj = getattr(host, "sim", None)
+        prop_fn = getattr(sim_obj, "proprio", None) if sim_obj is not None else getattr(host, "proprio", None)
+        if callable(prop_fn):
+            prop = prop_fn()
+            if isinstance(prop, Mapping) and int(prop.get("lag_steps") or 0) > 0 and prop.get("seen_tcp") is not None:
+                st = np.asarray(prop["seen_tcp"], dtype=np.float64)
+                if st.shape == (4, 4):
+                    tcp_xyz = (float(st[0, 3]), float(st[1, 3]), float(st[2, 3]))
+        if tcp_xyz is None and hasattr(host, "_tcp") and callable(host._tcp):
             t = np.asarray(host._tcp(), dtype=np.float64)
             if t.shape == (4, 4):
                 tcp_xyz = (float(t[0, 3]), float(t[1, 3]), float(t[2, 3]))
-        elif hasattr(host, "snap") and getattr(host.snap, "arms", None):
+        elif tcp_xyz is None and hasattr(host, "snap") and getattr(host.snap, "arms", None):
             arm_r = next(iter(host.snap.arms.values()))
             fl = np.asarray(arm_r.flange, dtype=np.float64)
             if fl.shape == (4, 4):
@@ -126,6 +136,22 @@ def _extract_host_pure_rgb(
         pass
 
     return cam_name, rgb, camera, robot_mask, tcp_xyz
+
+
+def _extract_host_lag_steps(host: Any) -> int:
+    """Read upstream Smith-predictor `lag_steps` if exposed (0 when no observation lag)."""
+    if host is None:
+        return 0
+    try:
+        sim_obj = getattr(host, "sim", None)
+        prop_fn = getattr(sim_obj, "proprio", None) if sim_obj is not None else getattr(host, "proprio", None)
+        if callable(prop_fn):
+            prop = prop_fn()
+            if isinstance(prop, Mapping):
+                return max(0, int(prop.get("lag_steps") or 0))
+    except Exception:
+        pass
+    return 0
 
 
 def _extract_goto_xyz_and_arm(args: tuple, kwargs: dict, default_arm: ArmName) -> Tuple[Optional[Tuple[float, float, float]], ArmName]:
@@ -189,6 +215,7 @@ class LiveSimSys1Hook:
         self._turn_visual_anomaly_reason: str = ""
         self._miscalibrated_cams: set[str] = set()
         self._last_sensor_outage: bool = False
+        self._last_lag_steps: int = 0
         self.failure_deduplicator = FailureDeduplicator()
         self._telemetry: Dict[str, int] = {
             "thing_cache_recorded": 0,
@@ -233,6 +260,7 @@ class LiveSimSys1Hook:
             self._turn_visual_anomaly_reason = ""
             self._miscalibrated_cams.clear()
             self._last_sensor_outage = False
+            self._last_lag_steps = 0
             for k in self._telemetry:
                 self._telemetry[k] = 0
         self.failure_deduplicator.reset()
@@ -310,9 +338,15 @@ class LiveSimSys1Hook:
         with self._lock:
             return bool(
                 self.motion_monitor.scene_nonstationary
+                or self._last_lag_steps > 0
                 or self._telemetry["preempt_emitted"] > 0
                 or self._telemetry["scene_change_k2_blocks"] > 0
             )
+
+    @property
+    def last_lag_steps(self) -> int:
+        with self._lock:
+            return int(self._last_lag_steps)
 
     def render_contact_zoom_for_host(
         self,
@@ -680,12 +714,14 @@ class LiveSimSys1Hook:
         cam, rgb, camera, robot_mask, tcp_xyz = _extract_host_pure_rgb(host, self._preferred_cams)
         if cam is None or rgb is None:
             return None, None
+        lag_steps = _extract_host_lag_steps(host)
 
         with self._lock:
             # Strictly monotonic frame_id even when multiple polls occur within the same sim_step
             # (e.g. tail of goto followed immediately by Pre-Close gripper check).
             self._frame_seq = max(self._frame_seq + 1, int(sim_step))
             fid = self._frame_seq
+            self._last_lag_steps = lag_steps
             cam_is_miscal = cam in self._miscalibrated_cams
 
         now_ts = time.monotonic()
