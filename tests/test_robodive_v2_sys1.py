@@ -14,6 +14,7 @@ from robodive_v2.sys1 import (
     ActionCandidate,
     AsyncSys1Verifier,
     BatchCorroborateRequest,
+    FailureDeduplicator,
     FrameEnvelope,
     FrameValidityGate,
     JevVerdict,
@@ -26,6 +27,8 @@ from robodive_v2.sys1 import (
     Sys1Config,
     TargetPlanItem,
     build_target_detail_composite,
+    normalize_failure_cause,
+    render_contact_zoom_rgb,
     sanitize_error_text,
     validate_endpoint_url,
 )
@@ -939,6 +942,197 @@ def test_wave4_check_scene_changed_outside_robot_d02_vs_base_and_d09():
     assert div_stale is False
     assert v_aim.frames.active_generation == 99
     v_aim.close()
+
+
+def test_wave6_contact_zoom_and_no_effect_and_failure_dedup():
+    from types import SimpleNamespace
+
+    # 1. Pure-RGB 2.5x contact zoom macro crop: ZERO overlays, raw pixels preserved (<1ms CPU)
+    rgb = np.full((240, 320, 3), 90, dtype=np.uint8)
+    cv2.rectangle(rgb, (145, 105), (175, 135), (20, 210, 140), -1)  # distinctive mint patch at center
+    crop = render_contact_zoom_rgb(rgb, (160.0, 120.0), zoom_factor=2.5, out_size=320)
+    assert crop is not None and crop.shape == (320, 320, 3) and crop.dtype == np.uint8
+    # Center pixel MUST be raw mint color (20, 210, 140) — proves ZERO crosshair/text overlay!
+    center_px = crop[160, 160]
+    assert int(center_px[0]) < 40 and int(center_px[1]) > 190 and int(center_px[2]) > 120
+
+    pose_gl = np.eye(4)
+    pose_gl[:3, 3] = [0.0, 0.0, 1.0]
+    cam = Camera("agentview", focal=320.0, pose=pose_gl, width=320, height=240)
+    tcp_center = tuple(float(v) for v in cam.on_plane([(160.0, 120.0)], 0.0)[0])
+
+    class _Host:
+        def __init__(self, img, tcp):
+            self.img = img
+            self.tcp = tcp
+            self.depth = False
+
+        def views(self):
+            return {"agentview": SimpleNamespace(image=self.img, camera=cam, robot=np.zeros((240, 320), dtype=bool))}
+
+        def _tcp(self):
+            t = np.eye(4)
+            t[:3, 3] = self.tcp
+            return t
+
+    host = _Host(rgb, tcp_center)
+    hook = LiveSimSys1Hook(PureRGBMotionMonitor(), None, benchmark="liberopro2")
+    assert hook.telemetry_snapshot()["contact_zoom_rendered"] == 0
+    z_cam, z_rgb = hook.render_contact_zoom_for_host(host, zoom_factor=2.5, out_size=320)
+    assert z_cam == "agentview" and z_rgb is not None and z_rgb.shape == (320, 320, 3)
+    z_cam2, z_jpg = hook.render_contact_zoom_for_host(host, zoom_factor=2.5, out_size=320, as_jpeg=True)
+    assert z_cam2 == "agentview" and isinstance(z_jpg, bytes) and len(z_jpg) > 500
+    assert hook.telemetry_snapshot()["contact_zoom_rendered"] == 2
+
+    # 2. Single-step NO EFFECT factual feedback (0 bytes on progress, ZERO hard veto on step 1)
+    guard = ObjectAgnosticStallGuard(max_streak=3)
+    f0 = FrameEnvelope(frame_id=1, mono_ts=1.0, rgb_by_cam={"agentview": rgb}, fk_state={"tcp_xyz": [0.1, 0.2, 0.3], "gripper": 0.5})
+    v0 = guard.observe(f0)
+    assert v0.stalled is False and v0.no_effect is False and v0.no_effect_note == ""
+    f1 = FrameEnvelope(frame_id=2, mono_ts=2.0, rgb_by_cam={"agentview": rgb.copy()}, fk_state={"tcp_xyz": [0.1, 0.2, 0.3], "gripper": 0.5})
+    v1 = guard.observe(f1)
+    assert v1.stalled is False and v1.no_effect is True and "[obs] NO EFFECT" in v1.no_effect_note
+    rgb_moved = rgb.copy()
+    cv2.circle(rgb_moved, (60, 60), 30, (240, 40, 40), -1)
+    f2 = FrameEnvelope(frame_id=3, mono_ts=3.0, rgb_by_cam={"agentview": rgb_moved}, fk_state={"tcp_xyz": [0.15, 0.2, 0.3], "gripper": 0.5})
+    v2 = guard.observe(f2)
+    assert v2.stalled is False and v2.no_effect is False and v2.no_effect_note == ""
+
+    # LiveSimSys1Hook.check_single_step_no_effect end-to-end
+    hook.capture_cell_before_frame(host, sim_step=10)
+    ne1, note1 = hook.check_single_step_no_effect(host)
+    assert ne1 is True and "NO EFFECT" in note1
+    host.img = rgb_moved
+    host.tcp = (tcp_center[0] + 0.05, tcp_center[1], tcp_center[2])
+    ne2, note2 = hook.check_single_step_no_effect(host)
+    assert ne2 is False and note2 == ""
+
+    # 3. Numeric-normalized physical FailureDeduplicator & Blocked-Inventory (single-episode reset!)
+    assert normalize_failure_cause("NotExecuted: goto(0.512, -0.140, 0.08) blocked at dist=0.03m") == normalize_failure_cause(
+        "NotExecuted: goto(0.525, -0.135, 0.09) blocked at dist=0.04m"
+    )
+    r1 = hook.record_physical_failure("NotExecuted: goto(0.51, -0.14) blocked")
+    assert r1.count == 1 and r1.advisory_note == ""
+    r2 = hook.record_physical_failure("NotExecuted: goto(0.52, -0.13) blocked")
+    assert r2.count == 2 and "(repeated 2 times)" in r2.collapsed_msg and r2.advisory_note == ""
+    r3 = hook.record_physical_failure("NotExecuted: goto(0.53, -0.12) blocked")
+    assert r3.count == 3 and "Repeated identical physical failure (3 times)" in r3.advisory_note
+    assert len(hook.failure_deduplicator.blocked_inventory()) == 1
+    hook.reset_episode()
+    assert hook.failure_deduplicator.blocked_inventory() == ()
+    assert hook.telemetry_snapshot()["contact_zoom_rendered"] == 0
+    assert hook.telemetry_snapshot()["no_effect_notes"] == 0
+
+
+def test_wave6_motion_monitor_texture_global_fallback_distinct_peak_velocity_coast():
+    pose_gl = np.eye(4)
+    pose_gl[:3, 3] = [0.0, 0.0, 1.0]
+    cam = Camera("agentview", focal=320.0, pose=pose_gl, width=320, height=240)
+
+    def _base_table() -> np.ndarray:
+        im = np.full((240, 320, 3), 125, dtype=np.uint8)
+        for gx in range(25, 310, 45):
+            cv2.line(im, (gx, 10), (gx, 230), (80, 82, 85), 2)
+        for gy in range(25, 230, 45):
+            cv2.line(im, (10, gy), (310, gy), (80, 82, 85), 2)
+        return im
+
+    def _draw_textured_target(im: np.ndarray, cx: int, cy: int) -> None:
+        # Distinctive patterned target (high local texture, asymmetric color corners)
+        cv2.rectangle(im, (cx - 10, cy - 10), (cx + 10, cy + 10), (220, 70, 30), -1)
+        cv2.rectangle(im, (cx - 6, cy - 6), (cx + 1, cy + 1), (30, 200, 230), -1)
+        cv2.circle(im, (cx + 4, cy + 4), 4, (240, 230, 40), -1)
+
+    # 1. Anchor spatial texture gate rejects flat uniform patch
+    mon = PureRGBMotionMonitor(search_radius_px=40, min_anchor_texture_ptp=8)
+    flat_img = _base_table()
+    # Pick a clean uniform region with no grid lines inside [20..40, 20..40]
+    flat_img[100:140, 100:140] = (128, 128, 128)
+    p_flat = tuple(float(v) for v in cam.on_plane([(120.0, 120.0)], 0.0)[0])
+    assert mon.start_tracking(anchor_id="flat", cam="agentview", rgb=flat_img, target_xyz=p_flat, ref_uv=(120.0, 120.0)) is False
+
+    # 2. Full-frame change-masked fallback catches 150px teleport far beyond search_radius_px=40
+    im0 = _base_table()
+    _draw_textured_target(im0, 60, 120)
+    p0 = tuple(float(v) for v in cam.on_plane([(60.0, 120.0)], 0.0)[0])
+    assert mon.start_tracking(anchor_id="obj", cam="agentview", rgb=im0, target_xyz=p0, ref_uv=(60.0, 120.0)) is True
+
+    im_far = _base_table()
+    _draw_textured_target(im_far, 240, 120)  # 180px jump > 40px local window!
+    p_far_exp = cam.on_plane([(240.0, 120.0)], 0.0)[0]
+    env_far = FrameEnvelope(frame_id=2, mono_ts=1.0, rgb_by_cam={"agentview": im_far}, camera_calib={"agentview": cam})
+    rep_far, sig_far = mon.process_frame(env_far)
+    assert rep_far.valid is True and sig_far is not None and sig_far.kind == "target_moved"
+    assert abs(sig_far.new_target_xyz[0] - float(p_far_exp[0])) < 0.015
+
+    # 3. Second-peak distinctness rejects ambiguous duplicate changed targets (best - second < 0.10)
+    mon_dup = PureRGBMotionMonitor(search_radius_px=40, min_second_peak_margin=0.10)
+    assert mon_dup.start_tracking(anchor_id="obj", cam="agentview", rgb=im0, target_xyz=p0, ref_uv=(60.0, 120.0)) is True
+    im_dup = _base_table()
+    _draw_textured_target(im_dup, 180, 90)
+    _draw_textured_target(im_dup, 240, 150)  # identical twin changed peak -> ambiguous!
+    rep_dup, sig_dup = mon_dup.process_frame(
+        FrameEnvelope(frame_id=2, mono_ts=1.0, rgb_by_cam={"agentview": im_dup}, camera_calib={"agentview": cam})
+    )
+    assert rep_dup.valid is True and sig_dup is None
+
+    # 4. Dual physical + pixel gate: sub-6px jitter does NOT trigger (zero static IBVS!)
+    mon_jit = PureRGBMotionMonitor(move_thresh_m=0.005, min_disp_px=6.0)
+    assert mon_jit.start_tracking(anchor_id="obj", cam="agentview", rgb=im0, target_xyz=p0, ref_uv=(60.0, 120.0)) is True
+    im_jit = _base_table()
+    _draw_textured_target(im_jit, 63, 120)  # only 3px shift (< 6px min_disp_px)
+    _, sig_jit = mon_jit.process_frame(
+        FrameEnvelope(frame_id=2, mono_ts=1.0, rgb_by_cam={"agentview": im_jit}, camera_calib={"agentview": cam})
+    )
+    assert sig_jit is None
+
+    # 5. Pure-RGB 1.0s velocity fit + bounded lead extrapolation + short occlusion coasting + commit_locked freeze
+    mon_v = PureRGBMotionMonitor(search_radius_px=120, vel_min_points=4, vel_lead_s=0.15)
+    assert mon_v.start_tracking(anchor_id="mv", cam="agentview", rgb=im0, target_xyz=p0, ref_uv=(60.0, 120.0)) is True
+    last_sig = None
+    last_raw_x = 0.0
+    for step_i, u_pos in enumerate((84, 100, 116, 132), start=1):
+        im_t = _base_table()
+        _draw_textured_target(im_t, u_pos, 120)
+        last_raw_x = float(cam.on_plane([(float(u_pos), 120.0)], 0.0)[0][0])
+        _, last_sig = mon_v.process_frame(
+            FrameEnvelope(
+                frame_id=10 + step_i,
+                mono_ts=10.0 + 0.1 * step_i,
+                rgb_by_cam={"agentview": im_t},
+                camera_calib={"agentview": cam},
+            )
+        )
+    assert last_sig is not None and last_sig.occluded is False
+    # Velocity is +x -> lead-extrapolated x MUST be strictly ahead of raw_x!
+    assert last_sig.new_target_xyz[0] > last_raw_x + 0.01
+
+    # Next frame: arm occludes origin -> coasts along fitted velocity (occluded=True)
+    rm_occ = np.zeros((240, 320), dtype=bool)
+    rm_occ[100:145, 45:80] = True
+    _, sig_coast = mon_v.process_frame(
+        FrameEnvelope(
+            frame_id=15,
+            mono_ts=10.55,
+            rgb_by_cam={"agentview": im_t},
+            robot_masks_by_cam={"agentview": rm_occ},
+            camera_calib={"agentview": cam},
+        )
+    )
+    assert sig_coast is not None and sig_coast.occluded is True and sig_coast.new_target_xyz[0] > last_raw_x
+
+    # During commit_locked=True, NEVER preempt active contact!
+    _, sig_locked = mon_v.process_frame(
+        FrameEnvelope(
+            frame_id=16,
+            mono_ts=10.65,
+            rgb_by_cam={"agentview": im_t},
+            robot_masks_by_cam={"agentview": rm_occ},
+            camera_calib={"agentview": cam},
+        ),
+        commit_locked=True,
+    )
+    assert sig_locked is None
 
 
 

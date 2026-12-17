@@ -15,11 +15,12 @@ pass the 4-Item Frame-Validity Gate (aligned with `@scout` Wave-0 analysis #15):
 
 from __future__ import annotations
 
+from collections import deque
 from dataclasses import dataclass
 import hashlib
 import math
 import time
-from typing import Any, Mapping, Optional, Sequence, Tuple
+from typing import Any, Deque, Mapping, Optional, Sequence, Tuple
 
 import cv2
 import numpy as np
@@ -209,6 +210,30 @@ def _ray_plane_world(camera: Any, u: float, v: float, plane_z: float) -> Optiona
     return None
 
 
+def _distinct_peak(score_map: np.ndarray, half_r: int) -> Tuple[float, Tuple[int, int], float]:
+    """Return `(best_val, best_loc_xy, second_best_val)` after suppressing `2 * half_r` around the peak."""
+    _, max_val, _, max_loc = cv2.minMaxLoc(score_map)
+    suppressed = score_map.copy()
+    rad = max(2, int(2 * half_r))
+    lx, ly = int(max_loc[0]), int(max_loc[1])
+    y0 = max(0, ly - rad)
+    y1 = min(suppressed.shape[0], ly + rad + 1)
+    x0 = max(0, lx - rad)
+    x1 = min(suppressed.shape[1], lx + rad + 1)
+    suppressed[y0:y1, x0:x1] = -1.0
+    _, second_val, _, _ = cv2.minMaxLoc(suppressed)
+    return float(max_val), (lx, ly), float(second_val)
+
+
+def _eval_zncc_map(lab_roi: np.ndarray, tpl: np.ndarray, active: Sequence[Tuple[int, float]]) -> np.ndarray:
+    res_sum = np.zeros((lab_roi.shape[0] - tpl.shape[0] + 1, lab_roi.shape[1] - tpl.shape[1] + 1), dtype=np.float32)
+    w_tot = sum(w_i for _, w_i in active)
+    for ch_i, wt in active:
+        m_ch = cv2.matchTemplate(lab_roi[:, :, ch_i], tpl[:, :, ch_i], cv2.TM_CCOEFF_NORMED)
+        res_sum += float(wt / w_tot) * np.nan_to_num(m_ch, nan=0.0, posinf=0.0, neginf=0.0)
+    return res_sum
+
+
 class PureRGBMotionMonitor:
     """Non-blocking pure-RGB target displacement & obstacle monitor emitting `PreemptSignal`."""
 
@@ -225,6 +250,17 @@ class PureRGBMotionMonitor:
         max_origin_robot_frac: float = 0.15,
         obstacle_diff_thresh: float = 38.0,
         obstacle_min_area_frac: float = 0.015,
+        min_anchor_texture_ptp: int = 8,
+        enable_global_fallback: bool = True,
+        global_min_zncc: float = 0.85,
+        min_second_peak_margin: float = 0.10,
+        min_disp_px: float = 6.0,
+        vel_fit_window_s: float = 1.0,
+        vel_min_points: int = 4,
+        vel_min_speed_mps: float = 0.008,
+        vel_lead_s: float = 0.15,
+        vel_max_lead_m: float = 0.06,
+        occlusion_coast_max_s: float = 1.5,
     ) -> None:
         self.move_thresh_m = float(move_thresh_m)
         self.search_radius_px = int(search_radius_px)
@@ -236,16 +272,52 @@ class PureRGBMotionMonitor:
         self.max_origin_robot_frac = float(max_origin_robot_frac)
         self.obstacle_diff_thresh = float(obstacle_diff_thresh)
         self.obstacle_min_area_frac = float(obstacle_min_area_frac)
+        self.min_anchor_texture_ptp = int(min_anchor_texture_ptp)
+        self.enable_global_fallback = bool(enable_global_fallback)
+        self.global_min_zncc = float(global_min_zncc)
+        self.min_second_peak_margin = float(min_second_peak_margin)
+        self.min_disp_px = float(min_disp_px)
+        self.vel_fit_window_s = float(vel_fit_window_s)
+        self.vel_min_points = max(2, int(vel_min_points))
+        self.vel_min_speed_mps = float(vel_min_speed_mps)
+        self.vel_lead_s = float(vel_lead_s)
+        self.vel_max_lead_m = float(vel_max_lead_m)
+        self.occlusion_coast_max_s = float(occlusion_coast_max_s)
         self.validity_gate = FrameValidityGate()
         self._target: Optional[TrackedTargetSpec] = None
         self._baseline_rgb: Optional[np.ndarray] = None
         self._event_seq: int = 0
+        self._vel_hist: Deque[Tuple[float, float, float]] = deque(maxlen=10)
+        self._last_vel: Optional[Tuple[float, float]] = None
 
     def reset(self) -> None:
         self.validity_gate.reset()
         self._target = None
         self._baseline_rgb = None
         self._event_seq = 0
+        self._vel_hist.clear()
+        self._last_vel = None
+
+    def _fit_velocity(self, now_ts: float) -> Optional[Tuple[float, float]]:
+        """Least-squares 2D world-plane velocity fit `(vx, vy)` over recent `vel_fit_window_s`."""
+        pts = [(t, x, y) for (t, x, y) in self._vel_hist if (now_ts - t) <= self.vel_fit_window_s]
+        if len(pts) < self.vel_min_points:
+            return None
+        ts = np.asarray([p[0] - pts[0][0] for p in pts], dtype=np.float64)
+        span = float(ts[-1] - ts[0])
+        if span < 0.05:
+            return None
+        xs = np.asarray([p[1] for p in pts], dtype=np.float64)
+        ys = np.asarray([p[2] for p in pts], dtype=np.float64)
+        t_mean = float(ts.mean())
+        denom = float(np.sum((ts - t_mean) ** 2))
+        if denom < 1e-8:
+            return None
+        vx = float(np.sum((ts - t_mean) * (xs - float(xs.mean()))) / denom)
+        vy = float(np.sum((ts - t_mean) * (ys - float(ys.mean()))) / denom)
+        if not (math.isfinite(vx) and math.isfinite(vy)):
+            return None
+        return (vx, vy)
 
     def start_tracking(
         self,
@@ -274,9 +346,18 @@ class PureRGBMotionMonitor:
         val_rep = self.validity_gate.check(cam, arr, robot_mask=robot_mask, tcp_xyz=tcp_xyz, is_heartbeat=False)
         if not val_rep.valid:
             return False
+        # Anchor spatial texture gate: reject flat uniform surfaces (e.g., blank table/wall)
+        if self.min_anchor_texture_ptp > 0:
+            raw_patch = arr[v - r : v + r + 1, u - r : u + r + 1]
+            gray_patch = cv2.cvtColor(raw_patch, cv2.COLOR_RGB2GRAY)
+            blurred = cv2.medianBlur(gray_patch, 3)
+            if int(np.ptp(blurred)) < self.min_anchor_texture_ptp:
+                return False
         lab = cv2.cvtColor(arr, cv2.COLOR_RGB2LAB).astype(np.float32)
         patch = lab[v - r : v + r + 1, u - r : u + r + 1].copy()
         self._baseline_rgb = arr.copy()
+        self._vel_hist.clear()
+        self._last_vel = None
         self._target = TrackedTargetSpec(
             anchor_id=str(anchor_id),
             cam=str(cam),
@@ -341,6 +422,42 @@ class PureRGBMotionMonitor:
         if rm_bool is not None:
             orig_rm = rm_bool[v0 - r : v0 + r + 1, u0 - r : u0 + r + 1]
             if float(np.mean(orig_rm)) > self.max_origin_robot_frac:
+                # Short occlusion coasting ONLY if we already fitted a real moving target velocity
+                if self._last_vel is not None and len(self._vel_hist) >= self.vel_min_points:
+                    last_t, last_x, last_y = self._vel_hist[-1]
+                    dt_coast = float(envelope.mono_ts) - last_t
+                    vx, vy = self._last_vel
+                    spd = math.hypot(vx, vy)
+                    if 0.0 <= dt_coast <= self.occlusion_coast_max_s and spd >= self.vel_min_speed_mps:
+                        lead_dt = min(dt_coast + self.vel_lead_s, self.occlusion_coast_max_s)
+                        dx_c = vx * lead_dt
+                        dy_c = vy * lead_dt
+                        shift_norm = math.hypot(dx_c, dy_c)
+                        if shift_norm > self.vel_max_lead_m:
+                            sc = self.vel_max_lead_m / shift_norm
+                            dx_c *= sc
+                            dy_c *= sc
+                        coast_pt = np.array([last_x + dx_c, last_y + dy_c, self._target.plane_z], dtype=np.float64)
+                        old_pt = np.asarray(self._target.target_xyz, dtype=np.float64)
+                        delta_c = coast_pt - old_pt
+                        disp_c = float(np.linalg.norm(delta_c))
+                        if disp_c >= self.move_thresh_m:
+                            self._event_seq += 1
+                            return val_rep, PreemptSignal(
+                                event_id=f"preempt_{envelope.generation}_{envelope.frame_id}_{self._event_seq}",
+                                kind="target_moved",
+                                arm=self._target.arm,
+                                frame_id=envelope.frame_id,
+                                mono_ts=envelope.mono_ts,
+                                generation=envelope.generation,
+                                anchor_id=self._target.anchor_id,
+                                new_target_xyz=(round(float(coast_pt[0]), 4), round(float(coast_pt[1]), 4), round(float(coast_pt[2]), 4)),
+                                delta_xyz_m=(round(float(delta_c[0]), 4), round(float(delta_c[1]), 4), round(float(delta_c[2]), 4)),
+                                displacement_m=round(disp_c, 4),
+                                occluded=True,
+                                obstacle_provenance="pure_rgb_triangulation",
+                                confidence=0.72,
+                            )
                 return val_rep, None
 
         # Guard B (Origin Must Have Visually Changed): if the object truly moved away from
@@ -363,15 +480,11 @@ class PureRGBMotionMonitor:
         # Template match on active-variance L/a/b channels via normalized cross-correlation (<1ms CPU).
         # Redistribute weights off flat monochrome channels (e.g., white mug / black bowl where a/b std ~ 0).
         tpl = self._target.ref_lab_patch
-        res_sum = np.zeros((roi.shape[0] - tpl.shape[0] + 1, roi.shape[1] - tpl.shape[1] + 1), dtype=np.float32)
         base_weights = (0.30, 0.35, 0.35)
         active = [(i, w_i) for i, w_i in enumerate(base_weights) if float(np.std(tpl[:, :, i])) >= 1.5]
         if not active:
             active = [(0, 1.0)]
-        w_tot = sum(w_i for _, w_i in active)
-        for ch_i, wt in active:
-            m_ch = cv2.matchTemplate(roi[:, :, ch_i], tpl[:, :, ch_i], cv2.TM_CCOEFF_NORMED)
-            res_sum += float(wt / w_tot) * np.nan_to_num(m_ch, nan=0.0, posinf=0.0, neginf=0.0)
+        res_sum = _eval_zncc_map(roi, tpl, active)
 
         # Guard C (Origin Still Present): check ZNCC within +-3px of original (u0, v0);
         # if target is still sitting at origin, never jump to a lookalike distractor!
@@ -403,12 +516,42 @@ class PureRGBMotionMonitor:
             if box_rm.shape == res_search.shape:
                 res_search = np.where(box_rm <= self.max_origin_robot_frac, res_search, -1.0)
 
-        _, max_val, _, max_loc = cv2.minMaxLoc(res_search)
+        max_val, max_loc, second_val = _distinct_peak(res_search, r)
         best_u = float(x0 + max_loc[0] + r)
         best_v = float(y0 + max_loc[1] + r)
+        local_ok = (
+            max_val >= self.min_zncc
+            and (max_val - origin_zncc) >= self.min_zncc_margin
+            and (second_val < 0.0 or (max_val - second_val) >= self.min_second_peak_margin)
+        )
 
-        # Guard D (Peak Dominance): new changed-region match must exceed min_zncc AND beat origin by margin
-        if float(max_val) < self.min_zncc or (float(max_val) - origin_zncc) < self.min_zncc_margin:
+        # Guard F (Full-Frame Change-Masked Fallback): if local window lost the target after
+        # Guard A/B/C confirmed it left origin (e.g. large D01/D02 teleport > search_radius_px),
+        # fall back to full-frame change-masked ZNCC with stricter threshold + second-peak margin.
+        if not local_ok and self.enable_global_fallback and h >= (2 * r + 3) and w >= (2 * r + 3):
+            g_res = _eval_zncc_map(lab, tpl, active)
+            if self._baseline_rgb is not None and self._baseline_rgb.shape == rgb.shape:
+                g_diff = np.abs(rgb.astype(np.float32) - self._baseline_rgb.astype(np.float32)).mean(axis=2)
+                g_box_diff = cv2.blur(g_diff, (2 * r + 1, 2 * r + 1))[r : h - r, r : w - r]
+                if g_box_diff.shape == g_res.shape:
+                    g_res = np.where(g_box_diff >= self.min_spot_change_l1, g_res, -1.0)
+            if rm_bool is not None:
+                g_box_rm = cv2.blur(rm_bool.astype(np.float32), (2 * r + 1, 2 * r + 1))[r : h - r, r : w - r]
+                if g_box_rm.shape == g_res.shape:
+                    g_res = np.where(g_box_rm <= self.max_origin_robot_frac, g_res, -1.0)
+            g_max, g_loc, g_second = _distinct_peak(g_res, r)
+            if (
+                g_max >= self.global_min_zncc
+                and (g_max - origin_zncc) >= self.min_zncc_margin
+                and (g_second < 0.0 or (g_max - g_second) >= self.min_second_peak_margin)
+            ):
+                max_val = g_max
+                best_u = float(g_loc[0] + r)
+                best_v = float(g_loc[1] + r)
+                local_ok = True
+
+        # Guard D (Peak Dominance): require accepted local or global distinct peak
+        if not local_ok:
             return val_rep, None
 
         # Reject matches falling on the robot's own pixels (check full patch overlap)
@@ -421,14 +564,33 @@ class PureRGBMotionMonitor:
             if float(np.mean(rm_bool[ny0:ny1, nx0:nx1])) > self.max_origin_robot_frac:
                 return val_rep, None
 
+        disp_px = math.hypot(best_u - self._target.ref_uv[0], best_v - self._target.ref_uv[1])
         cam_model = envelope.camera_calib.get(cam)
         if cam_model is not None:
             new_pt = _ray_plane_world(cam_model, best_u, best_v, self._target.plane_z)
             if new_pt is not None:
+                # Track recent pure-RGB world observations for bounded velocity lead extrapolation
+                self._vel_hist.append((float(envelope.mono_ts), float(new_pt[0]), float(new_pt[1])))
+                vel = self._fit_velocity(float(envelope.mono_ts))
+                pred_pt = new_pt.copy()
+                if vel is not None:
+                    vx, vy = vel
+                    spd = math.hypot(vx, vy)
+                    if spd >= self.vel_min_speed_mps:
+                        self._last_vel = (vx, vy)
+                        dx_l = vx * self.vel_lead_s
+                        dy_l = vy * self.vel_lead_s
+                        lead_norm = math.hypot(dx_l, dy_l)
+                        if lead_norm > self.vel_max_lead_m:
+                            sc = self.vel_max_lead_m / lead_norm
+                            dx_l *= sc
+                            dy_l *= sc
+                        pred_pt[0] += dx_l
+                        pred_pt[1] += dy_l
                 old_pt = np.asarray(self._target.target_xyz, dtype=np.float64)
-                delta = new_pt - old_pt
+                delta = pred_pt - old_pt
                 disp = float(np.linalg.norm(delta))
-                if disp >= self.move_thresh_m:
+                if disp >= self.move_thresh_m and disp_px >= self.min_disp_px:
                     self._event_seq += 1
                     sig = PreemptSignal(
                         event_id=f"preempt_{envelope.generation}_{envelope.frame_id}_{self._event_seq}",
@@ -438,7 +600,7 @@ class PureRGBMotionMonitor:
                         mono_ts=envelope.mono_ts,
                         generation=envelope.generation,
                         anchor_id=self._target.anchor_id,
-                        new_target_xyz=(round(float(new_pt[0]), 4), round(float(new_pt[1]), 4), round(float(new_pt[2]), 4)),
+                        new_target_xyz=(round(float(pred_pt[0]), 4), round(float(pred_pt[1]), 4), round(float(pred_pt[2]), 4)),
                         delta_xyz_m=(round(float(delta[0]), 4), round(float(delta[1]), 4), round(float(delta[2]), 4)),
                         displacement_m=round(disp, 4),
                         occluded=False,

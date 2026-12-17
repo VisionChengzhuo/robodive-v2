@@ -12,13 +12,83 @@ Zero task-specific or object-specific logic; resets cleanly every episode.
 from __future__ import annotations
 
 from collections import deque
+from dataclasses import dataclass
 import math
-from typing import Any, Deque, Mapping, Optional, Sequence
+import re
+from typing import Any, Deque, Dict, Mapping, Optional, Sequence
 
 import cv2
 import numpy as np
 
 from .types import FrameEnvelope, StallVerdict
+
+_NUM_TOKEN_RE = re.compile(r"[-+]?\d+(?:\.\d+)?")
+_WS_RE = re.compile(r"\s+")
+
+
+def normalize_failure_cause(msg: str) -> str:
+    """Normalize numeric coordinates/distances out of a physical failure message into a stable key."""
+    s = _NUM_TOKEN_RE.sub("#", str(msg or "").strip().lower())
+    return _WS_RE.sub(" ", s).strip()
+
+
+@dataclass(frozen=True)
+class FailureDedupeResult:
+    """Outcome of recording a physical failure into `FailureDeduplicator`."""
+
+    cause_key: str
+    count: int
+    consecutive: int
+    collapsed_msg: str
+    advisory_note: str = ""
+
+
+class FailureDeduplicator:
+    """Object-agnostic numeric-normalized physical failure tracker & blocked-inventory (single episode)."""
+
+    def __init__(self, *, repeat_advisory_threshold: int = 3) -> None:
+        self.repeat_advisory_threshold = max(2, int(repeat_advisory_threshold))
+        self._counts: Dict[str, int] = {}
+        self._last_key: str = ""
+        self._consecutive: int = 0
+
+    def reset(self) -> None:
+        self._counts.clear()
+        self._last_key = ""
+        self._consecutive = 0
+
+    def record(self, msg: str) -> FailureDedupeResult:
+        raw = str(msg or "").strip()
+        key = normalize_failure_cause(raw)
+        if not key:
+            return FailureDedupeResult(cause_key="", count=0, consecutive=0, collapsed_msg=raw, advisory_note="")
+        cnt = self._counts.get(key, 0) + 1
+        self._counts[key] = cnt
+        if key == self._last_key:
+            self._consecutive += 1
+        else:
+            self._last_key = key
+            self._consecutive = 1
+        collapsed = f"{raw} (repeated {cnt} times)" if cnt > 1 else raw
+        advisory = (
+            f"[obs] Repeated identical physical failure ({cnt} times) — "
+            "change approach angle, clearance, or grasp strategy instead of minor coordinate tweaks."
+            if cnt >= self.repeat_advisory_threshold
+            else ""
+        )
+        return FailureDedupeResult(
+            cause_key=key,
+            count=cnt,
+            consecutive=self._consecutive,
+            collapsed_msg=collapsed,
+            advisory_note=advisory,
+        )
+
+    def blocked_inventory(self) -> tuple[str, ...]:
+        """Return normalized physical failure keys that reached `repeat_advisory_threshold`."""
+        return tuple(
+            k for k, v in self._counts.items() if v >= self.repeat_advisory_threshold
+        )
 
 
 def compute_rgb_delta_l1(
@@ -84,12 +154,18 @@ class ObjectAgnosticStallGuard:
         visual_l1_eps: float = 0.012,
         tcp_delta_eps_m: float = 0.008,
         gripper_delta_eps: float = 0.03,
+        no_effect_visual_l1_eps: float = 0.004,
+        no_effect_tcp_delta_eps_m: float = 0.004,
+        no_effect_gripper_delta_eps: float = 0.015,
         primary_cams: Sequence[str] = ("head", "agentview", "third_person"),
     ) -> None:
         self.max_streak = max(2, int(max_streak))
         self.visual_l1_eps = float(visual_l1_eps)
         self.tcp_delta_eps_m = float(tcp_delta_eps_m)
         self.gripper_delta_eps = float(gripper_delta_eps)
+        self.no_effect_visual_l1_eps = float(no_effect_visual_l1_eps)
+        self.no_effect_tcp_delta_eps_m = float(no_effect_tcp_delta_eps_m)
+        self.no_effect_gripper_delta_eps = float(no_effect_gripper_delta_eps)
         self.primary_cams = tuple(primary_cams)
         self._last_frame: Optional[FrameEnvelope] = None
         self._recent_sigs: Deque[str] = deque(maxlen=6)
@@ -168,6 +244,16 @@ class ObjectAgnosticStallGuard:
             self._recent_sigs.append(sig)
 
         stalled = self._streak >= self.max_streak
+        single_step_no_effect = (
+            vis_delta <= self.no_effect_visual_l1_eps
+            and tcp_delta <= self.no_effect_tcp_delta_eps_m
+            and grip_delta <= self.no_effect_gripper_delta_eps
+        )
+        no_effect_note = (
+            "[obs] NO EFFECT: scene and gripper unchanged after action."
+            if single_step_no_effect
+            else ""
+        )
         reason = (
             f"zero_progress_deadlock(streak={self._streak},vis_l1={vis_delta:.4f},"
             f"tcp_d={tcp_delta:.4f}m,grip_d={grip_delta:.3f})"
@@ -183,4 +269,6 @@ class ObjectAgnosticStallGuard:
             gripper_delta=round(grip_delta, 4),
             frame_id=envelope.frame_id,
             mono_ts=envelope.mono_ts,
+            no_effect=single_step_no_effect,
+            no_effect_note=no_effect_note,
         )

@@ -151,3 +151,40 @@ def build_target_detail_composite(
         coord_frame="original_image",
         crops_meta=tuple(meta_list),
     )
+
+
+def render_contact_zoom_rgb(
+    rgb: Any,
+    uv: Tuple[float, float],
+    *,
+    zoom_factor: float = 2.5,
+    out_size: int = 320,
+) -> np.ndarray | None:
+    """On-demand pure-RGB contact macro crop around projected FK TCP `(u, v)` with ZERO overlays (<1ms CPU).
+
+    Intended exclusively for recovery turns after empty-grasp / stall / blocked / `NotExecuted`
+    failures (0ms latency tax on healthy turns). Returns raw `(out_size, out_size, 3)` uint8 RGB.
+    """
+    arr = _to_rgb_uint8(rgb)
+    if arr is None or uv is None or len(uv) < 2:
+        return None
+    h, w = int(arr.shape[0]), int(arr.shape[1])
+    if h < 16 or w < 16:
+        return None
+    u = float(uv[0])
+    v = float(uv[1])
+    if not (np.isfinite(u) and np.isfinite(v)):
+        return None
+    u = max(0.0, min(float(w - 1), u))
+    v = max(0.0, min(float(h - 1), v))
+    z = max(1.2, min(5.0, float(zoom_factor)))
+    side = max(32, min(h, w, int(round(float(min(h, w)) / z))))
+    half = side // 2
+    x0 = max(0, min(w - side, int(round(u)) - half))
+    y0 = max(0, min(h - side, int(round(v)) - half))
+    crop = arr[y0 : y0 + side, x0 : x0 + side]
+    if crop.size == 0:
+        return None
+    sz = max(64, int(out_size))
+    out = cv2.resize(crop, (sz, sz), interpolation=cv2.INTER_CUBIC)
+    return np.ascontiguousarray(out, dtype=np.uint8)

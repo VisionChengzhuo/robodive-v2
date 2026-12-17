@@ -23,7 +23,9 @@ from typing import Any, Callable, Dict, Mapping, Optional, Sequence, Tuple
 import cv2
 import numpy as np
 
+from .crops import encode_rgb_jpeg_safe, render_contact_zoom_rgb
 from .motion_monitor import FrameValidityReport, PureRGBMotionMonitor, _ray_plane_world
+from .stall_guard import FailureDedupeResult, FailureDeduplicator, compute_rgb_delta_l1
 from .types import (
     ActionCandidate,
     ArmName,
@@ -179,6 +181,7 @@ class LiveSimSys1Hook:
         self._is_holding: bool = False
         self._aim_future: Any = None
         self._aim_generation: int = 0
+        self.failure_deduplicator = FailureDeduplicator()
         self._telemetry: Dict[str, int] = {
             "thing_cache_recorded": 0,
             "tracks_armed": 0,
@@ -198,6 +201,8 @@ class LiveSimSys1Hook:
             "jev_k2_fallbacks": 0,
             "pre_descend_shots": 0,
             "pre_descend_applied": 0,
+            "contact_zoom_rendered": 0,
+            "no_effect_notes": 0,
             "hook_errors": 0,
         }
 
@@ -218,6 +223,7 @@ class LiveSimSys1Hook:
             self._aim_generation = 0
             for k in self._telemetry:
                 self._telemetry[k] = 0
+        self.failure_deduplicator.reset()
         self.motion_monitor.reset()
 
     def on_generation_change(self, generation: int, *, turn_id: Optional[int] = None) -> None:
@@ -267,6 +273,96 @@ class LiveSimSys1Hook:
                     best_d = d
                     best_z = float(rec.get("top_z", c3[2]))
         return best_z
+
+    def record_physical_failure(self, msg: str) -> FailureDedupeResult:
+        """Record a normalized physical failure within the current episode (zero cross-episode state)."""
+        with self._lock:
+            return self.failure_deduplicator.record(msg)
+
+    def render_contact_zoom_for_host(
+        self,
+        host: Any,
+        *,
+        tcp_xyz: Optional[Sequence[float]] = None,
+        zoom_factor: float = 2.5,
+        out_size: int = 320,
+        as_jpeg: bool = False,
+    ) -> Tuple[Optional[str], Optional[Any]]:
+        """On-demand 2.5x pure-RGB contact macro crop around own FK TCP (ZERO overlays, <1ms CPU).
+
+        Intended ONLY for recovery turns after empty-grasp / stall / blocked / `NotExecuted`
+        (0ms latency tax on healthy turns). Returns `(cam_name, rgb_uint8_or_jpeg_bytes)`.
+        """
+        try:
+            cam, rgb, camera, _robot_mask, host_tcp = _extract_host_pure_rgb(host, self._preferred_cams)
+            if cam is None or rgb is None or camera is None or not hasattr(camera, "pixel"):
+                return None, None
+            pt = tcp_xyz if (tcp_xyz is not None and len(tcp_xyz) >= 3) else host_tcp
+            if pt is None:
+                return None, None
+            px = camera.pixel((float(pt[0]), float(pt[1]), float(pt[2])))
+            if px is None or len(px) < 2:
+                return None, None
+            crop = render_contact_zoom_rgb(
+                rgb,
+                (float(px[0]), float(px[1])),
+                zoom_factor=zoom_factor,
+                out_size=out_size,
+            )
+            if crop is None:
+                return None, None
+            with self._lock:
+                self._telemetry["contact_zoom_rendered"] += 1
+            if as_jpeg:
+                return cam, encode_rgb_jpeg_safe(crop, min_side=out_size, max_side=max(out_size, 320))
+            return cam, crop
+        except Exception:
+            with self._lock:
+                self._telemetry["hook_errors"] += 1
+            return None, None
+
+    def check_single_step_no_effect(
+        self,
+        host: Any,
+        *,
+        visual_l1_eps: float = 0.004,
+        tcp_delta_eps_m: float = 0.004,
+    ) -> Tuple[bool, str]:
+        """<0.5ms off-robot pure-RGB check for single-step `NO EFFECT` factual feedback (0 bytes on progress)."""
+        with self._lock:
+            before_env = self._cell_before_frame
+        if before_env is None or not before_env.rgb_by_cam:
+            return False, ""
+        try:
+            cam, rgb, _camera, robot_mask, tcp_xyz = _extract_host_pure_rgb(host, self._preferred_cams)
+            if cam is None or rgb is None or cam not in before_env.rgb_by_cam:
+                return False, ""
+            before_rgb = before_env.rgb_by_cam[cam]
+            if before_rgb.shape != rgb.shape:
+                return False, ""
+            m_prev = before_env.robot_masks_by_cam.get(cam)
+            excl = None
+            if m_prev is not None and robot_mask is not None and np.asarray(m_prev).shape == np.asarray(robot_mask).shape:
+                excl = np.asarray(m_prev, dtype=bool) | np.asarray(robot_mask, dtype=bool)
+            elif robot_mask is not None:
+                excl = np.asarray(robot_mask, dtype=bool)
+            vis_l1 = compute_rgb_delta_l1(before_rgb, rgb, exclude_mask=excl)
+            tcp_prev = before_env.fk_state.get("tcp_xyz")
+            tcp_delta = 0.0
+            if tcp_prev is not None and tcp_xyz is not None and len(tcp_prev) >= 3 and len(tcp_xyz) >= 3:
+                tcp_delta = math.dist(
+                    (float(tcp_prev[0]), float(tcp_prev[1]), float(tcp_prev[2])),
+                    (float(tcp_xyz[0]), float(tcp_xyz[1]), float(tcp_xyz[2])),
+                )
+            if vis_l1 <= float(visual_l1_eps) and tcp_delta <= float(tcp_delta_eps_m):
+                with self._lock:
+                    self._telemetry["no_effect_notes"] += 1
+                return True, "[obs] NO EFFECT: scene unchanged after action."
+            return False, ""
+        except Exception:
+            with self._lock:
+                self._telemetry["hook_errors"] += 1
+            return False, ""
 
     def peek_pending_preempt(self) -> Optional[PreemptSignal]:
         """Inspect latest unconsumed pure-RGB `PreemptSignal` (e.g. tail of `goto` before `gripper`)."""
