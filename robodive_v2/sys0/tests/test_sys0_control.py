@@ -55,7 +55,11 @@ from robodive_v2.sys0 import (
     euler_xyz_to_mat,
     rollback_latched_gripper_on_truncation,
 )
-from robodive_v2.sys0.hexashell_bridge import build_robodojo_sys0_engine, run_preemptible_follow_step
+from robodive_v2.sys0.hexashell_bridge import (
+    build_liberopro2_panda_sys0_engine,
+    build_robodojo_sys0_engine,
+    run_preemptible_follow_step,
+)
 
 
 def _make_single_arm_engine(
@@ -619,6 +623,30 @@ class TestHexaShellRealURDFAndRealtimeMode(unittest.TestCase):
         assert rc is not None
         self.assertTrue(rc.accepted)
         self.assertEqual(rc.action_taken, "hot_swap")
+
+    def test_real_fr3_panda_urdf_d05_trapezoidal_homotopy_detour(self) -> None:
+        eng = build_liberopro2_panda_sys0_engine()
+        p0, R0 = eng.kin_by_arm["single"].fk_tcp(eng.q_by_arm["single"])
+        from robodive_v2.sys0 import mat_to_euler_xyz
+
+        rpy0 = mat_to_euler_xyz(R0)
+        tgt = np.array([float(p0[0]) + 0.16, float(p0[1]), float(p0[2]) - 0.06], dtype=np.float64)
+        mid = 0.5 * (p0 + tgt)
+        obs_scene = PureRGBCollisionScene(
+            table_z_m=0.0,
+            table_provenance="pure_rgb_fk",
+            obstacles=(
+                SceneObstacleBox(
+                    "d05_pillar",
+                    (float(mid[0] - 0.03), float(mid[1] - 0.03), 0.0),
+                    (float(mid[0] + 0.03), float(mid[1] + 0.03), float(mid[2] + 0.04)),
+                    provenance="pure_rgb_triangulation",
+                ),
+            ),
+        )
+        plan = eng.goto("single", xyz=tgt, rpy_rad=rpy0, path="auto", scene=obs_scene, dry_run=True)
+        self.assertTrue(plan.ok, msg=f"FR3 Panda trapezoidal detour failed: {plan.reason}")
+        self.assertIn("homotopy", plan.backend)
 
 
 if __name__ == "__main__":

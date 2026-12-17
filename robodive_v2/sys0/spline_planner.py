@@ -416,6 +416,7 @@ class WholeTrajectorySplinePlanner:
         *,
         step_m: float = 0.02,
         step_rad: float = math.radians(8.0),
+        max_iters: int = 35,
     ) -> Tuple[bool, List[np.ndarray], str]:
         p_cur, R_cur = kin.fk_tcp(q_start)
         q_prev = q_start.copy()
@@ -428,7 +429,7 @@ class WholeTrajectorySplinePlanner:
                 s = float(k) / float(n_seg)
                 pk = (1.0 - s) * p_cur + s * p_tgt
                 Rk = slerp_rotmat(R_cur, R_tgt, s)
-                ok, qk, _, _ = kin.solve_lm_ik(pk, Rk, q_prev)
+                ok, qk, _, _ = kin.solve_lm_ik(pk, Rk, q_prev, max_iters=max_iters)
                 if not ok:
                     return False, [], f"ik_failed_seg_knot_{k}/{n_seg}"
                 waypoints.append(qk)
@@ -547,7 +548,7 @@ class WholeTrajectorySplinePlanner:
                         )
                     last_why = why_v
 
-        # Candidate 3: Geometric homotopy collision-free arches (high-Z & lateral bypass around RGB obstacles)
+        # Candidate 3: Geometric homotopy collision-free bypasses (trapezoidal lift-over & lateral box-bypass)
         if path in ("auto", "swing"):
             mid_p = 0.5 * (p_start + p_goal)
             mid_R = slerp_rotmat(R_start, R_goal, 0.5)
@@ -555,15 +556,49 @@ class WholeTrajectorySplinePlanner:
             horiz[2] = 0.0
             hn = float(np.linalg.norm(horiz))
             lat = np.array([-horiz[1] / hn, horiz[0] / hn, 0.0], dtype=np.float64) if hn > 1e-6 else np.array([0.0, 1.0, 0.0])
-            via_offsets = [
-                ("homotopy_arch_z", np.array([0.0, 0.0, 0.12])),
-                ("homotopy_arch_z_high", np.array([0.0, 0.0, 0.22])),
-                ("homotopy_lat_pos", lat * 0.12 + np.array([0.0, 0.0, 0.06])),
-                ("homotopy_lat_neg", -lat * 0.12 + np.array([0.0, 0.0, 0.06])),
+            top_z = max(float(p_start[2]), float(p_goal[2]))
+            via_candidates: List[Tuple[str, List[Tuple[np.ndarray, np.ndarray]]]] = [
+                # Trapezoidal lift-traverse-descend arches (clears obstacle corners cleanly!)
+                (
+                    "homotopy_trap_z_12",
+                    [
+                        (np.array([p_start[0], p_start[1], top_z + 0.12]), R_start),
+                        (np.array([p_goal[0], p_goal[1], top_z + 0.12]), R_goal),
+                        (p_goal, R_goal),
+                    ],
+                ),
+                (
+                    "homotopy_trap_z_22",
+                    [
+                        (np.array([p_start[0], p_start[1], top_z + 0.22]), R_start),
+                        (np.array([p_goal[0], p_goal[1], top_z + 0.22]), R_goal),
+                        (p_goal, R_goal),
+                    ],
+                ),
+                # Lateral box-bypass (slides clear around tall pillars in +/- lateral axis)
+                (
+                    "homotopy_lat_box_pos",
+                    [
+                        (p_start + lat * 0.14, R_start),
+                        (p_goal + lat * 0.14, R_goal),
+                        (p_goal, R_goal),
+                    ],
+                ),
+                (
+                    "homotopy_lat_box_neg",
+                    [
+                        (p_start - lat * 0.14, R_start),
+                        (p_goal - lat * 0.14, R_goal),
+                        (p_goal, R_goal),
+                    ],
+                ),
+                # Single-via smooth arches
+                ("homotopy_arch_z", [(mid_p + np.array([0.0, 0.0, 0.12]), mid_R), (p_goal, R_goal)]),
+                ("homotopy_lat_pos", [(mid_p + lat * 0.14 + np.array([0.0, 0.0, 0.06]), mid_R), (p_goal, R_goal)]),
+                ("homotopy_lat_neg", [(mid_p - lat * 0.14 + np.array([0.0, 0.0, 0.06]), mid_R), (p_goal, R_goal)]),
             ]
-            for tag, off in via_offsets:
-                via_p = mid_p + off
-                ok_a, wps_a, _ = self._plan_cartesian_via_chain(kin, qs, [(via_p, mid_R), (p_goal, R_goal)], step_m=0.025)
+            for tag, via_seq in via_candidates:
+                ok_a, wps_a, _ = self._plan_cartesian_via_chain(kin, qs, via_seq, step_m=0.03)
                 if ok_a:
                     ok_v, why_v = self._validate_trajectory(kin, wps_a, rgb_scene, other_arm_pts=other_pts)
                     if ok_v:
@@ -659,7 +694,7 @@ class WholeTrajectorySplinePlanner:
             if len(cands) >= max_candidates:
                 break
             ok_c, wps, _ = self._plan_cartesian_via_chain(
-                kin, q_start, [(mid_p + off, mid_R), (target_pos, target_rot)], step_m=0.025
+                kin, q_start, [(mid_p + off, mid_R), (target_pos, target_rot)], step_m=0.04, max_iters=25
             )
             if ok_c:
                 ok_v, _ = self._validate_trajectory(kin, wps, scene)
