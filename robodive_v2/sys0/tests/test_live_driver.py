@@ -499,6 +499,141 @@ class TestSys0LiveMotionHook(unittest.TestCase):
         self.assertIsNotNone(res_fb.left)
         self.assertIsNotNone(res_fb.right)
 
+    def test_wave5_unified_frame_id_and_generation_sync(self) -> None:
+        eng = build_liberopro2_panda_sys0_engine()
+        seen_payloads: List[dict] = []
+        hub_fid = [41]
+
+        def raw_dispatch(name: str, args: tuple, kwargs: dict) -> Any:
+            if name == "state":
+                return _MockState(at=(0.5, 0.0, 0.2), step=15)
+            if name == "image":
+                return np.zeros((16, 16, 3), dtype=np.uint8)
+            if name == "gripper":
+                return _MockGrip(holding=True)
+            return None
+
+        def on_rgb(payload: dict):
+            seen_payloads.append(dict(payload))
+            return None, None
+
+        hook = Sys0LiveMotionHook(
+            eng,
+            config=LiveMotionHookConfig(benchmark="liberopro2"),
+            on_rgb_frame_cb=on_rgb,
+            get_frame_id_fn=lambda: hub_fid[0],
+        )
+        hook.on_generation_change(7)
+        w = hook.wrap_dispatch(raw_dispatch, threading.RLock())
+        w("gripper", ("close",), {})
+        self.assertEqual(len(seen_payloads), 1)
+        self.assertEqual(seen_payloads[0]["frame_id"], 41)
+        self.assertEqual(seen_payloads[0]["generation"], 7)
+
+        # Stale generation (<7) MUST be rejected by engine.preempt_engine
+        from robodive_v2.sys0.contracts import PreemptSignal
+
+        r_stale = eng.request_preempt(
+            PreemptSignal(
+                kind="target_moved",
+                arm="single",
+                frame_id=42,
+                generation=5,
+                displacement_m=0.06,
+                confidence=0.95,
+            )
+        )
+        self.assertFalse(r_stale.accepted)
+        self.assertIn("stale_generation", r_stale.reason)
+
+        # reset_episode clears generation cleanly (zero cross-episode state)
+        hook.reset_episode()
+        hub_fid[0] = 2
+        w("gripper", ("close",), {})
+        self.assertEqual(seen_payloads[-1]["frame_id"], 2)
+        self.assertEqual(seen_payloads[-1]["generation"], 0)
+
+    def test_wave5_not_executed_zero_step_ik_hint(self) -> None:
+        from hexashell.kernel.host import CallFailed
+
+        eng = build_liberopro2_panda_sys0_engine()
+        dry_run_probes: List[Tuple[Tuple[float, float, float], dict]] = []
+
+        def raw_dispatch(name: str, args: tuple, kwargs: dict) -> Any:
+            if name == "state":
+                return _MockState(at=(0.50, 0.00, 0.25), step=40)
+            if name == "goto":
+                if kwargs.get("dry_run"):
+                    dry_run_probes.append((args[0], dict(kwargs)))
+                    ok = kwargs.get("pitch") == 65.0 or args[0][2] > 0.04
+                    return _MockMove(at=args[0], steps=0, reached=ok)
+                raise CallFailed("NotExecuted", "target unreachable at pitch 90")
+            return None
+
+        hook = Sys0LiveMotionHook(eng, config=LiveMotionHookConfig(benchmark="liberopro2"))
+        w = hook.wrap_dispatch(raw_dispatch, threading.RLock())
+        with self.assertRaises(CallFailed) as ctx:
+            w("goto", ((0.76, -0.08, 0.015),), {"pitch": 90})
+        self.assertEqual(ctx.exception.kind, "NotExecuted")
+        self.assertIn("sys0_ik_hint", ctx.exception.text)
+        self.assertIn("pitch=65", ctx.exception.text)
+        self.assertEqual(hook.stats["ik_unreachable_hints"], 1)
+        self.assertTrue(all(kw.get("dry_run") is True for _, kw in dry_run_probes))
+
+    def test_wave5_rotation_aware_proprio_stall_and_release_floor_guard(self) -> None:
+        from robodive_v2.sys0 import RotationAwareProprioStallDetector
+
+        det = RotationAwareProprioStallDetector(min_stall_ticks=3)
+        tgt = (0.60, 0.00, 0.20, 0.0, 1.57, 1.20)
+        # Pure wrist yaw rotation at constant xyz MUST NEVER trigger false proprio_stall!
+        for k in range(6):
+            st = det.observe("single", (0.60, 0.00, 0.20, 0.0, 1.57, 0.10 * k), tgt)
+            self.assertFalse(st.stalled)
+        # Truly frozen pose (both xyz and rpy stuck away from target) MUST trigger at tick 3!
+        for k in range(3):
+            st = det.observe("single", (0.60, 0.00, 0.20, 0.0, 1.57, 0.50), tgt)
+        self.assertTrue(st.stalled)
+        self.assertEqual(st.reason, "proprio_stall")
+        det.reset()
+
+        # <1ms cached-support Release Floor guard: high mid-air open guarded once, 2nd call obeys System-2!
+        eng = build_liberopro2_panda_sys0_engine()
+        pos = [0.60, 0.15, 0.28]  # 28cm above cached support z=0.02 (>18cm)
+        holding = [True]
+        open_calls = [0]
+
+        def raw_dispatch(name: str, args: tuple, kwargs: dict) -> Any:
+            if name == "state":
+                return _MockState(at=(pos[0], pos[1], pos[2]), holding=holding[0], step=30)
+            if name == "gripper":
+                open_calls[0] += 1
+                holding[0] = False
+                return _MockGrip(holding=False)
+            return None
+
+        hook = Sys0LiveMotionHook(
+            eng,
+            config=LiveMotionHookConfig(benchmark="liberopro2"),
+            get_support_surface_z_fn=lambda _xy: 0.02,
+        )
+        w = hook.wrap_dispatch(raw_dispatch, threading.RLock())
+        # 1st high-air open while holding -> safely refused (holding=True!)
+        g1 = w("gripper", ("open",), {})
+        self.assertEqual(open_calls[0], 0)
+        self.assertIs(g1.holding, True)
+        self.assertEqual(hook.stats["release_floor_guards"], 1)
+        self.assertTrue(any("sys0_release_floor" in n for n in g1.notes))
+        # 2nd explicit open at same pose -> obeys System-2 immediately (never deadlocks!)
+        g2 = w("gripper", ("open",), {})
+        self.assertEqual(open_calls[0], 1)
+        self.assertIs(g2.holding, False)
+        # Low-height open (8cm above support <= 18cm) -> executes immediately on 1st try!
+        pos[2] = 0.10
+        holding[0] = True
+        g3 = w("gripper", ("open",), {})
+        self.assertEqual(open_calls[0], 2)
+        self.assertEqual(hook.stats["release_floor_guards"], 1)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

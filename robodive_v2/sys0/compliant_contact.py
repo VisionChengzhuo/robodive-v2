@@ -350,6 +350,122 @@ class PhysicalExecutionMonitor:
         )
 
 
+@dataclass(frozen=True)
+class ProprioStallStatus:
+    stalled: bool
+    stall_streak: int
+    pos_progress_mm: float
+    rot_progress_deg: float
+    joint_progress_rad: float
+    reason: str = "progressing"
+
+
+class RotationAwareProprioStallDetector:
+    """Object-agnostic proprioceptive stall detector that respects pure wrist rotation.
+
+    Prevents false stall alarms when the TCP translates <1.5mm because the arm is executing
+    an in-place pitch/yaw/roll wrist rotation (or joint re-orientation). Cleared per episode.
+    """
+
+    def __init__(
+        self,
+        *,
+        min_pos_progress_m: float = 0.0015,
+        min_rot_progress_deg: float = 1.5,
+        min_joint_progress_rad: float = 0.025,
+        goal_pos_tol_m: float = 0.010,
+        goal_rot_tol_deg: float = 5.0,
+        min_stall_ticks: int = 4,
+    ) -> None:
+        self.min_pos_progress_m = float(min_pos_progress_m)
+        self.min_rot_progress_deg = float(min_rot_progress_deg)
+        self.min_joint_progress_rad = float(min_joint_progress_rad)
+        self.goal_pos_tol_m = float(goal_pos_tol_m)
+        self.goal_rot_tol_deg = float(goal_rot_tol_deg)
+        self.min_stall_ticks = max(2, int(min_stall_ticks))
+        self._prev_pose_by_arm: Dict[str, np.ndarray] = {}
+        self._prev_q_by_arm: Dict[str, np.ndarray] = {}
+        self._streak_by_arm: Dict[str, int] = {}
+
+    def reset(self, arm: Optional[str] = None) -> None:
+        if arm is None:
+            self._prev_pose_by_arm.clear()
+            self._prev_q_by_arm.clear()
+            self._streak_by_arm.clear()
+        else:
+            key = str(arm)
+            self._prev_pose_by_arm.pop(key, None)
+            self._prev_q_by_arm.pop(key, None)
+            self._streak_by_arm.pop(key, None)
+
+    @staticmethod
+    def _so3_angle_deg(rpy_a: Sequence[float], rpy_b: Sequence[float]) -> float:
+        Ra = euler_xyz_to_mat(rpy_a)
+        Rb = euler_xyz_to_mat(rpy_b)
+        tr = float(np.trace(Ra.T @ Rb))
+        cos_ang = max(-1.0, min(1.0, 0.5 * (tr - 1.0)))
+        return math.degrees(math.acos(cos_ang))
+
+    def observe(
+        self,
+        arm: str,
+        meas_tcp_pose: Sequence[float],
+        target_tcp_pose: Sequence[float],
+        *,
+        meas_joints: Optional[Sequence[float]] = None,
+    ) -> ProprioStallStatus:
+        key = str(arm)
+        meas = np.asarray(meas_tcp_pose, dtype=np.float64).reshape(6)
+        tgt = np.asarray(target_tcp_pose, dtype=np.float64).reshape(6)
+        q_now = None if meas_joints is None else np.asarray(meas_joints, dtype=np.float64).reshape(-1)
+
+        err_pos = float(np.linalg.norm(tgt[:3] - meas[:3]))
+        err_rot = self._so3_angle_deg(meas[3:6], tgt[3:6])
+        if err_pos <= self.goal_pos_tol_m and err_rot <= self.goal_rot_tol_deg:
+            self._prev_pose_by_arm[key] = meas.copy()
+            if q_now is not None:
+                self._prev_q_by_arm[key] = q_now.copy()
+            self._streak_by_arm[key] = 0
+            return ProprioStallStatus(False, 0, 0.0, 0.0, 0.0, "at_goal")
+
+        prev = self._prev_pose_by_arm.get(key)
+        prev_q = self._prev_q_by_arm.get(key)
+        self._prev_pose_by_arm[key] = meas.copy()
+        if q_now is not None:
+            self._prev_q_by_arm[key] = q_now.copy()
+
+        if prev is None:
+            self._streak_by_arm[key] = 0
+            return ProprioStallStatus(False, 0, 0.0, 0.0, 0.0, "initial_sample")
+
+        dp_m = float(np.linalg.norm(meas[:3] - prev[:3]))
+        drot_deg = self._so3_angle_deg(prev[3:6], meas[3:6])
+        dq_rad = 0.0
+        if q_now is not None and prev_q is not None and q_now.shape == prev_q.shape:
+            dq_rad = float(np.max(np.abs(q_now - prev_q)))
+
+        if (
+            dp_m >= self.min_pos_progress_m
+            or drot_deg >= self.min_rot_progress_deg
+            or dq_rad >= self.min_joint_progress_rad
+        ):
+            self._streak_by_arm[key] = 0
+            reason = "rotating_in_place" if dp_m < self.min_pos_progress_m else "progressing"
+            return ProprioStallStatus(False, 0, dp_m * 1000.0, drot_deg, dq_rad, reason)
+
+        streak = self._streak_by_arm.get(key, 0) + 1
+        self._streak_by_arm[key] = streak
+        stalled = streak >= self.min_stall_ticks
+        return ProprioStallStatus(
+            stalled=stalled,
+            stall_streak=streak,
+            pos_progress_mm=dp_m * 1000.0,
+            rot_progress_deg=drot_deg,
+            joint_progress_rad=dq_rad,
+            reason="proprio_stall" if stalled else "low_progress",
+        )
+
+
 def rollback_latched_gripper_on_truncation(
     pending_gripper_goals: Dict[str, float],
     last_executed_gripper_by_arm: Mapping[str, float],
