@@ -660,24 +660,28 @@ class RoboDiveV2Runtime:
         self.reset_episode()
         try:
             breakdown = self.runner.run_hexashell_episode(session, settings, Path(result_dir))
-            self._persist_integrated_metadata(Path(result_dir))
+            self._persist_integrated_metadata(self.runner.last_record_dir)
             return breakdown
         finally:
             self.close()
 
-    def _persist_integrated_metadata(self, result_dir: Path) -> None:
+    def _persist_integrated_metadata(self, episode_dir: Optional[Path]) -> None:
+        if episode_dir is None:
+            return
+        res_path = Path(episode_dir) / "result.json"
+        if not res_path.is_file():
+            return
         meta = self.config.metadata_dict()
-        for res_path in sorted(Path(result_dir).rglob("result.json")):
-            try:
-                data = json.loads(res_path.read_text(encoding="utf-8"))
-                data["robodive_v2_config"] = meta
-                if self.config.clock_mode == "realtime_hold_still_20hz":
-                    data["stress_clock_scale"] = self.config.stress_clock_scale
-                    if self.config.stress_max_steps is not None:
-                        data["stress_max_steps"] = self.config.stress_max_steps
-                res_path.write_text(json.dumps(data, indent=2, ensure_ascii=False), encoding="utf-8")
-            except Exception:
-                pass
+        try:
+            data = json.loads(res_path.read_text(encoding="utf-8"))
+            data["robodive_v2_config"] = meta
+            if self.config.clock_mode == "realtime_hold_still_20hz":
+                data["stress_clock_scale"] = self.config.stress_clock_scale
+                if self.config.stress_max_steps is not None:
+                    data["stress_max_steps"] = self.config.stress_max_steps
+            res_path.write_text(json.dumps(data, indent=2, ensure_ascii=False), encoding="utf-8")
+        except Exception:
+            pass
 
 
 # ---------------------------------------------------------------------------

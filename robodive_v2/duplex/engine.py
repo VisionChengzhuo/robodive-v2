@@ -647,6 +647,7 @@ class DuplexEpisodeRunner:
         self.sys0_motion = sys0_motion
         self._clock = clock
         self.safety = SafetyBoundaryController(config, clock=clock)
+        self.last_record_dir: Optional[Path] = None
         self.tracker = LatencyBreakdownTracker(
             mode=config.mode,
             clock_mode=config.clock_mode,
@@ -792,6 +793,7 @@ class DuplexEpisodeRunner:
                 if session.step is not None:
                     self.tracker.set_sim_steps(int(session.step))
                 breakdown = self.tracker.finalize()
+                self.last_record_dir = ep.rec.dir
                 self._write_breakdown(ep.rec.dir, breakdown)
             return breakdown
 
@@ -901,6 +903,7 @@ class DuplexEpisodeRunner:
             if session.step is not None:
                 self.tracker.set_sim_steps(int(session.step))
             breakdown = self.tracker.finalize()
+            self.last_record_dir = ep.rec.dir
             self._write_breakdown(ep.rec.dir, breakdown)
         return breakdown
 

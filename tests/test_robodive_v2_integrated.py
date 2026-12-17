@@ -511,6 +511,13 @@ def test_integrated_sys0_dry_run_and_end_to_end_episode_modes(tmp_path: Path) ->
     script_file = tmp_path / "script.py"
     script_file.write_text("robot.goto((0.30, 0.05, 0.25))\n", encoding="utf-8")
 
+    # Verify sibling episode result.json in shared parent --out dir is NEVER overwritten!
+    shared_out = tmp_path / "shared_batch_out"
+    prior_ep = shared_out / "prior_episode"
+    prior_ep.mkdir(parents=True)
+    prior_res = prior_ep / "result.json"
+    prior_res.write_text(json.dumps({"robodive_v2_config": {"mode": "prior_sentinel"}}), encoding="utf-8")
+
     for mode in ("sync_baseline", "robodive_v2"):
         icfg = IntegratedConfig(
             benchmark="liberopro2",
@@ -529,15 +536,17 @@ def test_integrated_sys0_dry_run_and_end_to_end_episode_modes(tmp_path: Path) ->
             depth=False,
             skills=False,
         )
-        out_dir = tmp_path / mode
-        bd = rt.run_episode(_MiniSession(), settings, out_dir)
+        bd = rt.run_episode(_MiniSession(), settings, shared_out)
         assert bd.mode == mode
         assert bd.sim_steps == 12
-        res_files = list(out_dir.rglob("result.json"))
-        assert len(res_files) == 1
-        data = json.loads(res_files[0].read_text(encoding="utf-8"))
+        assert rt.runner.last_record_dir is not None
+        res_path = rt.runner.last_record_dir / "result.json"
+        assert res_path.is_file()
+        data = json.loads(res_path.read_text(encoding="utf-8"))
         assert data["robodive_mode"] == mode
         assert data["clock_mode"] == "official_stepped"
         assert data["eval_tier_tag"] == "L0_REPLAY_MOCK"
         assert data["robodive_v2_config"]["mode"] == mode
         assert "overlap_saved_s" in data and "stream_ast_lead_s" in data
+        # Prior sibling episode MUST remain completely untouched!
+        assert json.loads(prior_res.read_text(encoding="utf-8"))["robodive_v2_config"]["mode"] == "prior_sentinel"
