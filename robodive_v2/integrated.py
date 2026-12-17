@@ -559,8 +559,12 @@ class Sys0ToDuplexBridge:
             )
 
         if not ops:
+            # Wave-7b Bug 1 fail-closed fix (#379): NEVER auto-pass unparseable or empty K=2 ops!
             return DuplexDryRunReport(
-                ok=True,
+                ok=False,
+                failed_op_idx=0,
+                reason_code="unparseable_k2_ops",
+                reason="K=2 standby contained no statically verifiable xyz/by motion ops for dry_run_cell",
                 est_duration_s=0.0,
                 predicted_end_fk=dict(predicted_start_fk),
                 provenance="pure_rgb_fk",

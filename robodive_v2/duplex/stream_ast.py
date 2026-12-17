@@ -1265,3 +1265,118 @@ def validate_k2_draft_ast(code: str) -> Tuple[bool, str]:
                 return False, f"hallucinated_thing_ok:{node.value.id}.ok"
     return True, "ok"
 
+
+def _eval_numeric_vec3(node: Optional[ast.AST]) -> Optional[Tuple[float, float, float]]:
+    if not isinstance(node, (ast.Tuple, ast.List)) or len(node.elts) < 3:
+        return None
+    vals: List[float] = []
+    for elt in node.elts[:3]:
+        if isinstance(elt, ast.Constant) and isinstance(elt.value, (int, float)) and not isinstance(elt.value, bool):
+            vals.append(float(elt.value))
+        elif (
+            isinstance(elt, ast.UnaryOp)
+            and isinstance(elt.op, (ast.USub, ast.UAdd))
+            and isinstance(elt.operand, ast.Constant)
+            and isinstance(elt.operand.value, (int, float))
+            and not isinstance(elt.operand.value, bool)
+        ):
+            v = float(elt.operand.value)
+            vals.append(-v if isinstance(elt.op, ast.USub) else v)
+        else:
+            return None
+    return (vals[0], vals[1], vals[2])
+
+
+def _extract_dict_kw_spec(node: Optional[ast.AST]) -> Dict[str, Any]:
+    out: Dict[str, Any] = {}
+    if isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and node.func.id == "dict":
+        for kw in node.keywords:
+            if not kw.arg:
+                continue
+            if kw.arg in ("xyz", "by"):
+                vec = _eval_numeric_vec3(kw.value)
+                if vec is not None:
+                    out[kw.arg] = vec
+            elif kw.arg in ("contact", "gentle", "dry_run") and isinstance(kw.value, ast.Constant):
+                out[kw.arg] = bool(kw.value.value)
+    elif isinstance(node, ast.Dict):
+        for k_node, v_node in zip(node.keys, node.values):
+            if isinstance(k_node, ast.Constant) and isinstance(k_node.value, str):
+                k = k_node.value
+                if k in ("xyz", "by"):
+                    vec = _eval_numeric_vec3(v_node)
+                    if vec is not None:
+                        out[k] = vec
+                elif k in ("contact", "gentle", "dry_run") and isinstance(v_node, ast.Constant):
+                    out[k] = bool(v_node.value)
+    return out
+
+
+def extract_cell_motion_ops(code: str) -> List[Dict[str, Any]]:
+    """Extract statically verifiable literal `goto` / `both` motion ops for System-0 `dry_run_cell`.
+
+    Returns a list of `{"op_kind": "goto", "arm": ..., "xyz": ..., "by": ..., "contact": ..., "gentle": ...}`
+    dicts (skips `dry_run=True` calls). If a cell only uses dynamic/opaque expressions that cannot
+    be verified statically, returns `[]` so `Sys0ToDuplexBridge.dry_run_cell` fails closed.
+    """
+    src = str(code or "").strip()
+    if not src:
+        return []
+    try:
+        tree = ast.parse(src, "<k2_ops>", "exec")
+    except SyntaxError:
+        return []
+
+    ops: List[Dict[str, Any]] = []
+    for node in ast.walk(tree):
+        if not isinstance(node, ast.Call) or not isinstance(node.func, ast.Attribute):
+            continue
+        op = node.func.attr.strip().lower()
+        if op == "goto":
+            kw_map = {kw.arg: kw.value for kw in node.keywords if kw.arg}
+            dry_node = kw_map.get("dry_run")
+            if isinstance(dry_node, ast.Constant) and bool(dry_node.value):
+                continue
+            arm: Optional[str] = None
+            xyz = _eval_numeric_vec3(kw_map.get("xyz"))
+            by = _eval_numeric_vec3(kw_map.get("by"))
+            if len(node.args) >= 2 and isinstance(node.args[0], ast.Constant) and isinstance(node.args[0].value, str):
+                arm = node.args[0].value.strip().lower()
+                if xyz is None:
+                    xyz = _eval_numeric_vec3(node.args[1])
+            elif len(node.args) >= 1 and xyz is None:
+                xyz = _eval_numeric_vec3(node.args[0])
+            if arm is None and isinstance(kw_map.get("arm"), ast.Constant) and isinstance(kw_map["arm"].value, str):
+                arm = kw_map["arm"].value.strip().lower()
+            if xyz is not None or by is not None:
+                entry: Dict[str, Any] = {
+                    "op_kind": "goto",
+                    "contact": bool(isinstance(kw_map.get("contact"), ast.Constant) and kw_map["contact"].value),
+                    "gentle": bool(isinstance(kw_map.get("gentle"), ast.Constant) and kw_map["gentle"].value),
+                }
+                if arm in ("left", "right", "single"):
+                    entry["arm"] = arm
+                if xyz is not None:
+                    entry["xyz"] = xyz
+                if by is not None:
+                    entry["by"] = by
+                ops.append(entry)
+        elif op == "both":
+            kw_map = {kw.arg: kw.value for kw in node.keywords if kw.arg}
+            for arm_k in ("left", "right"):
+                spec = _extract_dict_kw_spec(kw_map.get(arm_k))
+                if "xyz" in spec or "by" in spec:
+                    entry = {
+                        "op_kind": "goto",
+                        "arm": arm_k,
+                        "contact": bool(spec.get("contact", False)),
+                        "gentle": bool(spec.get("gentle", False)),
+                    }
+                    if "xyz" in spec:
+                        entry["xyz"] = spec["xyz"]
+                    if "by" in spec:
+                        entry["by"] = spec["by"]
+                    ops.append(entry)
+    return ops
+
+

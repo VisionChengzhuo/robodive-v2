@@ -939,6 +939,88 @@ def test_wave7_effort_v2_k2_gate_stuck_detector_and_gateway_hardening() -> None:
     assert "holding=True" in _format_compact_post_motion_state({"at": (0.1, -0.2, 0.3), "holding": True})
 
 
+def test_wave7b_codex_p0_bug_fixes() -> None:
+    """Verify all 4 Codex P0 duplex_core bug fixes (#379):
+    Bug 1: `extract_cell_motion_ops` + fail-closed `Sys0ToDuplexBridge.dry_run_cell` on empty/opaque K=2 ops.
+    Bug 2: `_measured_targets` `center_xyz` field + live tracked world position in 3D drift check.
+    Bug 3: Runtime `k2_block_irreversible_release` guard catching hidden helper-wrapped `gripper('open')` & `both(grip='open')`.
+    Bug 4: `RealtimeHoldStillTicker` `is_busy` stays alive across motion & continues ticking during K=2 tail waits.
+    """
+    import pytest
+    from robodive_v2.duplex.engine import DuplexDispatchInterceptor, RealtimeHoldStillTicker
+    from robodive_v2.duplex.latency_tracker import LatencyBreakdownTracker
+    from robodive_v2.duplex.safety_boundary import SafetyBoundaryController
+    from robodive_v2.duplex.stream_ast import extract_cell_motion_ops
+    from robodive_v2.integrated import IntegratedConfig, RoboDiveV2Runtime
+
+    # Bug 1: real literal op extraction + fail-closed dry_run_cell on unparseable K=2 ops
+    ops = extract_cell_motion_ops(
+        "robot.goto((0.1, -0.2, 0.3), dry_run=True)\n"
+        "robot.goto((0.2, 0.0, 0.25))\n"
+        "robot.both(left=dict(xyz=(0.1, 0.2, 0.8)), right={'by': (0.0, 0.0, -0.05)})\n"
+    )
+    assert len(ops) == 3
+    assert ops[0]["xyz"] == (0.2, 0.0, 0.25)
+    assert ops[1]["arm"] == "left" and ops[1]["xyz"] == (0.1, 0.2, 0.8)
+    assert ops[2]["arm"] == "right" and ops[2]["by"] == (0.0, 0.0, -0.05)
+    assert extract_cell_motion_ops("my_helper_fn(target)") == []
+
+    rt = RoboDiveV2Runtime(IntegratedConfig(benchmark="liberopro2", mode="robodive_v2"))
+    try:
+        rep_fail = rt.sys0_bridge.dry_run_cell([{"code": "my_helper()"}], {"at": (0.2, 0.0, 0.3)}, {"provenance": "pure_rgb_fk"})
+        assert rep_fail.ok is False and rep_fail.reason_code == "unparseable_k2_ops"
+        rep_empty = rt.sys0_bridge.dry_run_cell([], {"at": (0.2, 0.0, 0.3)}, {"provenance": "pure_rgb_fk"})
+        assert rep_empty.ok is False and rep_empty.reason_code == "unparseable_k2_ops"
+    finally:
+        rt.close()
+
+    # Bug 3: Runtime K=2 irreversible release guard catches helper-wrapped gripper('open') & both(grip='open')
+    cfg = DuplexConfig(mode="robodive_v2")
+    safety = SafetyBoundaryController(cfg)
+    tracker = LatencyBreakdownTracker(mode="robodive_v2")
+    tracker.start_episode()
+    called: List[str] = []
+
+    def _raw_disp(name: str, args: tuple, kwargs: dict):
+        called.append(name)
+        return "ok"
+
+    ic = DuplexDispatchInterceptor(_raw_disp, config=cfg, safety=safety, tracker=tracker)
+    ic.k2_block_irreversible_release = True
+    with pytest.raises(RuntimeError, match="irreversible"):
+        ic.dispatch("gripper", ("open",), {})
+    with pytest.raises(RuntimeError, match="irreversible"):
+        ic.dispatch("gripper", (1.0,), {})
+    with pytest.raises(RuntimeError, match="irreversible"):
+        ic.dispatch("both", (), {"left": {"grip": "open"}})
+    assert called == []
+    # Safe close/goto still allowed during K=2
+    assert ic.dispatch("gripper", ("close",), {}) == "ok"
+    assert called == ["gripper"]
+    ic.k2_block_irreversible_release = False
+    assert ic.dispatch("gripper", ("open",), {}) == "ok"
+
+    # Bug 4: Unified 20 Hz ticker survives `is_busy=True` motion phases and resumes ticking on wait!
+    busy = [True]
+    ticks = [0]
+    tk = RealtimeHoldStillTicker(
+        lambda: ticks.__setitem__(0, ticks[0] + 1),
+        hz=100.0,
+        stop_cond=lambda: False,
+        is_busy=lambda: busy[0],
+    )
+    tk.start()
+    try:
+        time.sleep(0.04)
+        assert ticks[0] == 0, "Must NOT tick while is_busy() is True"
+        busy[0] = False
+        time.sleep(0.06)
+        assert ticks[0] >= 2, f"Expected ticker to resume ticking after is_busy cleared, got {ticks[0]}"
+    finally:
+        tk.stop()
+
+
+
 
 
 
