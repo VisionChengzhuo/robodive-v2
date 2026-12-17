@@ -85,6 +85,17 @@ _STREAM_EOF = object()
 # Static, immutable, 100% task/object/benchmark/disturbance-agnostic system-prompt addenda.
 # Appended ONCE at episode setup ONLY when `mode == "robodive_v2"` (never in `sync_baseline`)
 # to preserve prefix KV-cache stability and zero upstream `hexashell/` modification.
+ROBODIVE_V2_PROMPT_W9C_TWO_PHASE = """
+
+# Full-Duplex Streaming Execution Runtime (Two-Phase Concise Execution)
+
+This runtime executes top-level Python statements incrementally as you stream them and prefetches perception queries concurrently with streaming:
+
+1. **Phase 1 — Pick, Lift & Transit Above Destination (NEVER release in the same pick cell)**: Place `robot.measure(...)` calls at the top of the cell (~5–8 concise lines, zero boilerplate). Check `Thing` validity with `t.found` (never `t.ok`; only `Move` has `.ok`/`.reached` and `Grip` has `.holding`). First check destination visibility: if `not dest.found`, move empty-handed above the destination region in the SAME cell to localize it with an unobstructed wrist view BEFORE closing the gripper. Otherwise, whenever `t.found and not t.warning and dest.found` (even if `dest` has a 1-view `dest.warning` — NEVER fly empty-handed to `dest` when `dest.found` is already True), chain `approach -> descend -> gripper('close') -> if g.holding: lift -> transit above dest -> robot.look('all', tile=True)` in the SAME cell, and **STOP above the destination without descending to release in the pick cell** so you always inspect one fresh overhead frame before releasing.
+2. **Phase 2 — Direct Single-Cell Release & Inline `dry_run=True`**: Never spend a reply solely on `dry_run=True`, `robot.look()`, or `print(robot.state())` — run `if robot.goto(p, dry_run=True).ok: robot.goto(p)` inline. Once `holding=True` hovering above the destination with a fresh overhead view from Phase 1, apply any needed XY/Z adjustment and chain `descend -> gripper('open')` directly in ONE concise cell (without spending another turn just to look). Keep wrist orientation consistent across hops.
+3. **Stop cleanly on slip/anomaly & verify before finishing**: If a move reports `slipped out`, `BLOCKED`, `short of target`, or `NotExecuted`, stop blind chaining, read `notes`, and call `robot.look()` to recover cleanly. Before calling `finish()`, confirm all required objects are in their goal state.
+"""
+
 ROBODIVE_V2_PROMPT_W9B_CONCISE_FAST = """
 
 # Full-Duplex Streaming Execution Runtime (Concise Fast-Safe Execution)
@@ -226,6 +237,8 @@ def build_robodive_v2_harness_addendum(
     parts: List[str] = []
     if prof == "w5_light":
         parts.append(ROBODIVE_V2_PROMPT_W5_LIGHT)
+    elif prof == "w9c_two_phase":
+        parts.append(ROBODIVE_V2_PROMPT_W9C_TWO_PHASE)
     elif prof == "w9b_concise_fast":
         parts.append(ROBODIVE_V2_PROMPT_W9B_CONCISE_FAST)
     elif prof == "w9_concise_safe":

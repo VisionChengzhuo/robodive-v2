@@ -1423,6 +1423,7 @@ def test_wave9_codex2_hardening_all_p0_p1() -> None:
         DuplexEpisodeRunner,
         ROBODIVE_V2_PROMPT_W9_CONCISE_SAFE,
         ROBODIVE_V2_PROMPT_W9B_CONCISE_FAST,
+        ROBODIVE_V2_PROMPT_W9C_TWO_PHASE,
         build_robodive_v2_harness_addendum,
     )
     from robodive_v2.duplex.latency_tracker import LatencyBreakdownTracker
@@ -1460,6 +1461,22 @@ def test_wave9_codex2_hardening_all_p0_p1() -> None:
         )
     )
     assert ns_w9b.prompt_profile == "w9b_concise_fast" and ns_w9b.effective_k2_double_buffer() is True
+
+    # 0c) Wave-9c `w9c_two_phase` prompt profile (#612): zero forbidden words, Phase-1 stop above dest
+    #     with fresh overhead look() + Phase-2 direct single-cell descend->open
+    add_w9c = build_robodive_v2_harness_addendum(
+        prompt_profile="w9c_two_phase", enable_compound_cell_prompt=True, two_hands=False
+    )
+    assert add_w9c == ROBODIVE_V2_PROMPT_W9C_TWO_PHASE
+    assert "not dest.found" in add_w9c and "Phase 1" in add_w9c and "Phase 2" in add_w9c
+    for forbidden in ("book", "caddy", "bowl", "basket", "pudding", "drawer", "mug", "libero", "robodojo", "target.ok"):
+        assert forbidden not in add_w9c.lower()
+    ns_w9c = config_from_args(
+        build_arg_parser().parse_args(
+            ["--bench", "liberopro2", "--task", "t0", "--seed", "1", "--out", "/tmp/x", "--prompt-profile", "w9c_two_phase"]
+        )
+    )
+    assert ns_w9c.prompt_profile == "w9c_two_phase" and ns_w9c.effective_k2_double_buffer() is True
 
     # 1) P0-A: Move.notes slip detection & unexpected holding: True->False transition (NO .dropped attr!)
     import threading
