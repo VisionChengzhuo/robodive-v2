@@ -700,7 +700,20 @@ class TestHexaShellRealURDFAndRealtimeMode(unittest.TestCase):
         self.assertEqual(o_blk.status, "aborted_stalled")
         self.assertGreater(o_blk.target_tcp_pose[2], 0.18)
 
-        # 6. VoxPoser backward-waypoint pruning drops overshoot/behind points, preserves forward + final goal
+        # 6. Pure-proprioception force-free steering & end-stop (ext_force=None, #383-1)
+        prim_pf = MinResistancePullPushPrimitive(p0, [-1.0, 0.0, 0.0], target_travel_m=0.14)
+        prim_pf.step([0.50, 0.0, 0.18, math.pi, 0.0, 0.0], ext_force=None, is_holding=True)
+        # Mechanism guides TCP along a 15-deg arc (no force sensor needed!)
+        prim_pf.step([0.46, 0.012, 0.18, math.pi, 0.0, 0.0], ext_force=None, is_holding=True)
+        prim_pf.step([0.42, 0.024, 0.18, math.pi, 0.0, 0.0], ext_force=None, is_holding=True)
+        self.assertGreater(float(prim_pf.cur_axis[1]), 0.05)
+        # Mechanical stop after >= 6cm travel with 0 progress -> end_stop_reached without force sensor
+        prim_pf.step([0.42, 0.024, 0.18, math.pi, 0.0, 0.0], ext_force=None, is_holding=True)
+        o_pf_end = prim_pf.step([0.42, 0.024, 0.18, math.pi, 0.0, 0.0], ext_force=None, is_holding=True)
+        self.assertTrue(o_pf_end.done)
+        self.assertEqual(o_pf_end.status, "end_stop_reached")
+
+        # 7. VoxPoser backward-waypoint pruning drops overshoot/behind points, preserves forward + final goal
         pruned = prune_backward_waypoints(
             cur_xyz=[0.50, 0.0, 0.20],
             waypoints=[

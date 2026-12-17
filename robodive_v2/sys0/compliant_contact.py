@@ -673,13 +673,14 @@ class MinResistancePullPushPrimitive:
     def step(
         self,
         meas_tcp_pose: Sequence[float],
-        ext_force: Sequence[float],
+        ext_force: Optional[Sequence[float]] = None,
         *,
         is_holding: bool = True,
     ) -> PrimitiveStepOutput:
         self._steps += 1
         meas = np.asarray(meas_tcp_pose, dtype=np.float64).reshape(6)
-        f_vec = np.asarray(ext_force, dtype=np.float64).reshape(3)
+        has_force = ext_force is not None
+        f_vec = np.asarray(ext_force, dtype=np.float64).reshape(3) if has_force else np.zeros(3, dtype=np.float64)
         cmd = meas.copy()
         cmd[3:6] = self.start_pose[3:6]
 
@@ -692,8 +693,10 @@ class MinResistancePullPushPrimitive:
             return PrimitiveStepOutput(cmd, True, "succeeded", f"travel_complete:{traveled*100:.1f}cm")
 
         dp_m = 0.0
+        dp_vec: Optional[np.ndarray] = None
         if self._prev_meas is not None:
             dp = meas[:3] - self._prev_meas[:3]
+            dp_vec = dp
             dp_m = float(np.linalg.norm(dp))
             if dp_m >= 0.003:
                 cos_dir = float(np.dot(dp / dp_m, self.cur_axis))
@@ -711,28 +714,56 @@ class MinResistancePullPushPrimitive:
                     self._slip_cos_streak = 0
         self._prev_meas = meas.copy()
 
-        fd = classify_contact_force_decoupled(
-            f_vec,
-            self.cur_axis,
-            is_contact_phase=True,
-            axial_limit_n=max(DEFAULT_AXIAL_CONTACT_LIMIT_N, self.axial_endstop_force_n * 1.4),
-            lateral_limit_n=self.lateral_limit_n,
-        )
-        defl_deg = self._steer_axis_minimum_resistance(f_vec)
-
-        if fd.status == "lateral_collision" and fd.lateral_force_n >= self.lateral_limit_n * 1.35:
-            cmd[:3] = meas[:3] - 0.02 * self.cur_axis + np.array([0.0, 0.0, self.retreat_lift_m])
-            return PrimitiveStepOutput(cmd, True, "aborted_lateral", f"lateral_overload={fd.lateral_force_n:.1f}N")
+        defl_deg = 0.0
+        if has_force:
+            fd = classify_contact_force_decoupled(
+                f_vec,
+                self.cur_axis,
+                is_contact_phase=True,
+                axial_limit_n=max(DEFAULT_AXIAL_CONTACT_LIMIT_N, self.axial_endstop_force_n * 1.4),
+                lateral_limit_n=self.lateral_limit_n,
+            )
+            defl_deg = self._steer_axis_minimum_resistance(f_vec)
+            if fd.status == "lateral_collision" and fd.lateral_force_n >= self.lateral_limit_n * 1.35:
+                cmd[:3] = meas[:3] - 0.02 * self.cur_axis + np.array([0.0, 0.0, self.retreat_lift_m])
+                return PrimitiveStepOutput(cmd, True, "aborted_lateral", f"lateral_overload={fd.lateral_force_n:.1f}N")
+        else:
+            fd = None
+            # Force-free pure-proprioception steering: gently align pull axis toward observed
+            # motion direction when constrained kinematics guide TCP laterally (clamped <= max_deflection_deg).
+            if dp_vec is not None and dp_m >= 0.003:
+                u_obs = dp_vec / dp_m
+                if float(np.dot(u_obs, self.cur_axis)) >= self.slip_cos_thresh:
+                    u_blend = 0.75 * self.cur_axis + 0.25 * u_obs
+                    u_blend = u_blend / max(1e-9, float(np.linalg.norm(u_blend)))
+                    cos_tot = float(np.clip(np.dot(u_blend, self.initial_axis), -1.0, 1.0))
+                    if math.acos(cos_tot) > self.max_deflection_rad:
+                        perp = u_blend - cos_tot * self.initial_axis
+                        perp_n = float(np.linalg.norm(perp))
+                        if perp_n > 1e-9:
+                            u_blend = (
+                                math.cos(self.max_deflection_rad) * self.initial_axis
+                                + math.sin(self.max_deflection_rad) * (perp / perp_n)
+                            )
+                    self.cur_axis = u_blend / max(1e-9, float(np.linalg.norm(u_blend)))
+                    defl_deg = math.degrees(
+                        math.acos(float(np.clip(np.dot(self.cur_axis, self.initial_axis), -1.0, 1.0)))
+                    )
 
         if self._steps >= 2 and dp_m < self.min_progress_m:
-            if fd.axial_force_n >= self.axial_endstop_force_n and traveled >= 0.02:
+            is_endstop = (
+                (fd is not None and fd.axial_force_n >= self.axial_endstop_force_n and traveled >= 0.02)
+                or (fd is None and traveled >= 0.06)
+            )
+            if is_endstop:
                 self._endstop_streak += 1
                 if self._endstop_streak >= 2:
+                    tag = f"axial={fd.axial_force_n:.1f}N," if fd is not None else "proprio,"
                     return PrimitiveStepOutput(
                         cmd,
                         True,
                         "end_stop_reached",
-                        f"end_stop(axial={fd.axial_force_n:.1f}N,travel={traveled*100:.1f}cm)",
+                        f"end_stop({tag}travel={traveled*100:.1f}cm)",
                     )
             else:
                 self._endstop_streak = 0

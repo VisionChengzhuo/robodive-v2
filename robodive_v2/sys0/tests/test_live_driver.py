@@ -846,12 +846,12 @@ class TestSys0LiveMotionHook(unittest.TestCase):
         )
         w = hook.wrap_dispatch(raw_dispatch, threading.RLock())
 
-        # 1. Low-altitude (z=0.14) side grasp (pitch=15) -> horizontal move with pitch=90 (|dp|=75>35)
-        # MUST first lift in-place +10cm (to z=0.24) preserving pitch=15, then move to target!
+        # 1. Low-altitude (z=0.14) side grasp (pitch=15) -> horizontal move with pitch=90 (|dp|=75>=30)
+        # MUST first lift in-place +7.5cm (to z=0.215) preserving pitch=15, then move to target!
         mv = w("goto", ((0.68, 0.12, 0.16),), {"pitch": 90, "yaw": 0})
         goto_calls = [c for c in calls if c[0] == "goto"]
         self.assertEqual(len(goto_calls), 2)
-        self.assertAlmostEqual(goto_calls[0][1][0][2], 0.24, places=3)
+        self.assertAlmostEqual(goto_calls[0][1][0][2], 0.215, places=3)
         self.assertAlmostEqual(goto_calls[0][2]["pitch"], 15.0, places=1)
         self.assertEqual(hook.stats["low_wrist_clearance_lifts"], 1)
         self.assertTrue(any("sys0_low_wrist_lift" in n for n in mv.notes))
@@ -865,11 +865,16 @@ class TestSys0LiveMotionHook(unittest.TestCase):
         self.assertEqual(len(goto_distal), 2)
         self.assertAlmostEqual(goto_distal[0][1][0][2], 0.22, places=3)
 
-        # 3. Normal top-down grasp (pitch=88 -> 90, |dp|=2<=35) -> 0 lifts, 0 step tax!
+        # 3. Normal top-down grasp (pitch=88 -> 90 AND pitch=90 -> 15 side approach) -> 0 lifts, 0 step tax!
         calls.clear()
         state_at[0] = (0.55, 0.0, 0.14)
         state_ang[0] = (88.0, 0.0, 0.0)
         w("goto", ((0.65, 0.05, 0.12),), {"pitch": 90, "yaw": 0})
+        self.assertEqual(len([c for c in calls if c[0] == "goto"]), 1)
+        calls.clear()
+        state_at[0] = (0.55, 0.0, 0.20)
+        state_ang[0] = (90.0, 0.0, 0.0)
+        w("goto", ((0.68, -0.05, 0.18),), {"pitch": 15, "yaw": -90})
         self.assertEqual(len([c for c in calls if c[0] == "goto"]), 1)
         self.assertEqual(hook.stats["low_wrist_clearance_lifts"], 2)
 
@@ -1075,6 +1080,147 @@ class TestSys0LiveMotionHook(unittest.TestCase):
             g_rd = w_rd("gripper", ("left", "close"), {})
             self.assertFalse(any("d17_backoff" in n for n in g_rd.notes))
         self.assertEqual(hook.stats["d17_backoffs"], 0)
+
+    def test_wave7b_bug11_so3_finger_flip_bug10_partial_k4_and_step_budget_pull_ramp(self) -> None:
+        from hexashell.benches.pose import rotation_of as bench_rot_of
+        from hexashell.kernel.host import CallFailed
+
+        # 1. Codex Bug 11: exact SO(3) finger_flip() preserves approach direction (col 0) at ALL pitches!
+        # Vertical (pitch=90, yaw=10, roll=0) -> yaw=-170 (Rz180)
+        f_vert = Sys0LiveMotionHook._so3_finger_flip(90.0, 10.0, 0.0)
+        self.assertIsNotNone(f_vert)
+        assert f_vert is not None
+        self.assertAlmostEqual(float(f_vert[1]), -170.0, places=3)
+        self.assertIn("Rz180", f_vert[3])
+
+        # Tilted (pitch=66, yaw=10, roll=0) -> MUST NOT change yaw (which would deviate approach by 48 deg!);
+        # instead flips roll=-180 (Rx(pi) around tool approach axis -> 0.000 deg approach deviation!).
+        f_tilt = Sys0LiveMotionHook._so3_finger_flip(66.0, 10.0, 0.0)
+        self.assertIsNotNone(f_tilt)
+        assert f_tilt is not None
+        self.assertAlmostEqual(float(f_tilt[1]), 10.0, places=3)
+        self.assertAlmostEqual(abs(float(f_tilt[2])), 180.0, places=3)
+        self.assertIn("finger_flip", f_tilt[3])
+        R_orig = bench_rot_of(66.0, 10.0, 0.0)
+        R_flip = bench_rot_of(float(f_tilt[0]), float(f_tilt[1]), float(f_tilt[2]))
+        np.testing.assert_allclose(R_orig[:, 0], R_flip[:, 0], atol=1e-9)
+        np.testing.assert_allclose(R_orig[:, 1], -R_flip[:, 1], atol=1e-9)
+
+        # Unknown pitch -> returns None (refuses to guess!)
+        self.assertIsNone(Sys0LiveMotionHook._so3_finger_flip(None, 10.0, 0.0))
+
+        # 2. Tilted empty-hand NotExecuted auto-retries via roll=±180 (NEVER yaw±180)!
+        eng = build_liberopro2_panda_sys0_engine()
+        seen_live_kw: List[dict] = []
+
+        @dataclass
+        class _StepBudgetState:
+            at: Tuple[float, float, float]
+            angles: Tuple[float, float, float]
+            holding: bool = False
+            step: int = 10
+            step_limit: int = 300
+
+        st_box = [_StepBudgetState(at=(0.55, 0.0, 0.18), angles=(66.0, 10.0, 0.0), holding=False, step_limit=300)]
+
+        def tilt_dispatch(name: str, args: tuple, kwargs: dict) -> Any:
+            if name == "state":
+                return st_box[0]
+            if name == "goto":
+                if kwargs.get("dry_run"):
+                    ok = kwargs.get("roll") is not None and abs(abs(float(kwargs["roll"])) - 180.0) < 1.0
+                    return _MockMove(at=args[0], steps=0, reached=ok)
+                if kwargs.get("roll") is not None and abs(abs(float(kwargs["roll"])) - 180.0) < 1.0:
+                    seen_live_kw.append(dict(kwargs))
+                    return _MockMove(at=args[0], steps=7, reached=True)
+                if kwargs.get("pitch") == 66.0 and not st_box[0].holding:
+                    raise CallFailed("NotExecuted", "wrist limit at tilted pitch=66")
+                seen_live_kw.append(dict(kwargs))
+                return _MockMove(at=args[0], steps=6, reached=True)
+            return None
+
+        hook = Sys0LiveMotionHook(eng, config=LiveMotionHookConfig(benchmark="liberopro2"))
+        w = hook.wrap_dispatch(tilt_dispatch, threading.RLock())
+        mv_tilt = w("goto", ((0.62, -0.05, 0.14),), {"pitch": 66.0, "yaw": 10.0})
+        self.assertTrue(mv_tilt.reached)
+        self.assertEqual(hook.stats["yaw_flip_auto_retries"], 1)
+        self.assertAlmostEqual(float(seen_live_kw[-1]["yaw"]), 10.0, places=3)
+        self.assertAlmostEqual(abs(float(seen_live_kw[-1]["roll"])), 180.0, places=3)
+
+        # 3. Tight step_limit<=350 skips 0.14m/s loaded lift slowdown, while tilted horizontal pull applies 0.09m/s!
+        seen_live_kw.clear()
+        st_box[0] = _StepBudgetState(at=(0.55, 0.0, 0.08), angles=(90.0, 0.0, 0.0), holding=True, step_limit=300)
+        w("goto", ((0.55, 0.0, 0.16),), {})
+        self.assertIsNone(seen_live_kw[-1].get("speed"))
+        self.assertEqual(hook.stats["loaded_lift_soft_ramps"], 0)
+
+        # Long step_limit=520 keeps 0.14m/s loaded lift ramp
+        st_box[0] = _StepBudgetState(at=(0.55, 0.0, 0.08), angles=(90.0, 0.0, 0.0), holding=True, step_limit=520)
+        w("goto", ((0.55, 0.0, 0.16),), {})
+        self.assertAlmostEqual(float(seen_live_kw[-1]["speed"]), 0.14, places=3)
+        self.assertEqual(hook.stats["loaded_lift_soft_ramps"], 1)
+
+        # Tilted holding horizontal pull (cur_pitch=15 deg, horiz=12cm) applies 0.09m/s compliant pull ramp!
+        st_box[0] = _StepBudgetState(at=(0.68, -0.14, 0.18), angles=(15.0, -90.0, -90.0), holding=True, step_limit=300)
+        w("goto", ((0.68, 0.02, 0.18),), {"pitch": 15.0, "yaw": -90.0, "roll": -90.0})
+        self.assertAlmostEqual(float(seen_live_kw[-1]["speed"]), 0.09, places=3)
+        self.assertEqual(hook.stats["compliant_pull_ramps"], 1)
+
+        # 4. Codex Bug 10: if K=4 Leg 1 succeeds and Leg 2 fails, MUST NOT replay BiKC stagger using stale pose!
+        q_init = {
+            "left": np.array([0.0, 0.6, 0.8, -0.6, 0.0, 0.0], dtype=np.float64),
+            "right": np.array([0.0, 0.6, 0.8, -0.6, 0.0, 0.0], dtype=np.float64),
+        }
+        eng_rd = build_robodojo_sys0_engine(q_init)
+        both_count = [0]
+        seq_gotos: List[Tuple[str, tuple, dict]] = []
+
+        @dataclass
+        class _ArmSt2:
+            at: Tuple[float, float, float]
+            joints: Tuple[float, ...]
+            holding: bool = False
+
+        @dataclass
+        class _DualSt2:
+            left: _ArmSt2
+            right: _ArmSt2
+            step: int = 5
+
+        def partial_k4_dispatch(name: str, args: tuple, kwargs: dict) -> Any:
+            if name == "state":
+                return _DualSt2(
+                    left=_ArmSt2(at=(0.25, 0.18, 1.02), joints=tuple(q_init["left"])),
+                    right=_ArmSt2(at=(0.25, -0.18, 1.02), joints=tuple(q_init["right"])),
+                )
+            if name == "both":
+                both_count[0] += 1
+                if both_count[0] == 1:
+                    raise RuntimeError("arms would come within 4 cm of each other")
+                if both_count[0] == 2:
+                    # K=4 Leg 1 (midpoint via) SUCCEEDS!
+                    return _MockMove(at=(0.35, 0.0, 1.10), steps=5, reached=True)
+                # K=4 Leg 2 FAILS!
+                raise RuntimeError("arms would come within 5 cm of each other on final leg")
+            if name == "goto":
+                seq_gotos.append((args[0], args[1], dict(kwargs)))
+                return _MockMove(at=args[1], steps=6, reached=True)
+            return None
+
+        hook_rd = Sys0LiveMotionHook(eng_rd, config=LiveMotionHookConfig(benchmark="robodojo"))
+        # Provide a deterministic K=4 plan with midpoint waypoints
+        fake_plan = type("_Plan", (), {"joint_waypoints": [q_init["left"], q_init["left"], q_init["left"]]})()
+        eng_rd.both = lambda *a, **kw: type("_OkK4", (), {"ok": True, "left_plan": fake_plan, "right_plan": fake_plan})()
+        w_rd2 = hook_rd.wrap_dispatch(partial_k4_dispatch, threading.RLock())
+        w_rd2("both", (), {"left": {"by": (0.20, 0.0, 0.0)}, "right": {"by": (0.10, 0.0, 0.0)}})
+        # BiKC stagger MUST BE SKIPPED (k4_stagger_recoveries == 0), falling straight to 2 absolute sequential gotos!
+        self.assertEqual(hook_rd.stats["k4_stagger_recoveries"], 0)
+        self.assertEqual(hook_rd.stats["k4_sequential_fallbacks"], 1)
+        self.assertEqual(len(seq_gotos), 2)
+        self.assertNotIn("by", seq_gotos[0][2])
+        self.assertNotIn("by", seq_gotos[1][2])
+        self.assertAlmostEqual(seq_gotos[0][1][0], 0.45, places=3)
+        self.assertAlmostEqual(seq_gotos[1][1][0], 0.35, places=3)
 
 
 if __name__ == "__main__":
