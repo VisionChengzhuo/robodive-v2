@@ -480,11 +480,19 @@ class Sys0LiveMotionHook:
             return False
         r_step = getattr(receipt, "obs_step", -1)
         last_end_step = self._last_motion_end_step_by_arm.get(arm_k, 0)
-        if not isinstance(r_step, int) or (strict and r_step < 0) or (r_step >= 0 and last_end_step > 0 and r_step < last_end_step):
+        if (
+            not isinstance(r_step, int)
+            or (strict and r_step < 0)
+            or (r_step >= 0 and last_end_step > 0 and r_step < last_end_step)
+            or (cur_sim_step > 0 and r_step > cur_sim_step + 1)
+        ):
             self.stats["stale_binding_receipts_dropped"] += 1
             return False
-        r_gen = int(getattr(receipt, "generation", 0) or 0)
-        if self._generation > 0 and r_gen < self._generation:
+        # Codex #3 P0-2: decouple observation validity from K=2 standby cancellation generation!
+        # Only reject malformed negative generation; valid receipts at matching (episode, arm, grasp_rev,
+        # anchor_id, goal_rev, obs_step) MUST NOT be invalidated merely because standby was cleared.
+        r_gen = getattr(receipt, "generation", 0)
+        if not isinstance(r_gen, int) or r_gen < 0:
             self.stats["stale_binding_receipts_dropped"] += 1
             return False
         # P0-2 A / P0-3 #3: prevent double-applying the SAME mid-motion shift at pre-commit while
@@ -805,7 +813,17 @@ class Sys0LiveMotionHook:
             return (False, False)
         if isinstance(grip_val, str):
             g = grip_val.strip().lower()
-            return (g in ("open", "opened"), g in ("close", "closed"))
+            if g in ("open", "opened"):
+                return (True, False)
+            if g in ("close", "closed"):
+                return (False, True)
+            try:
+                v = float(g)
+                if math.isfinite(v):
+                    return (v > 0.05, v <= 0.05)
+            except ValueError:
+                return (False, False)
+            return (False, False)
         if isinstance(grip_val, (int, float)) and math.isfinite(float(grip_val)):
             v = float(grip_val)
             return (v > 0.05, v <= 0.05)
@@ -1189,7 +1207,9 @@ class Sys0LiveMotionHook:
                         self.stats["yaw_flip_probes_ok"] += 1
                     if len(found) >= 2:
                         break
-            except Exception:
+            except Exception as exc_probe:
+                if self._is_episode_termination_exc(exc_probe):
+                    raise
                 continue
         if not found:
             return None
@@ -1635,7 +1655,15 @@ class Sys0LiveMotionHook:
             # Between segments: poll live pure-RGB monitor for dynamic target shift / sudden obstacle!
             if pending_waypoints and hotswaps_this_goto < 2 and seg_idx < self.cfg.max_segments + 1:
                 receipt = self._poll_pure_rgb_monitor(raw_dispatch, dispatch_lock, arm=arm)
-                if receipt is not None and bool(getattr(receipt, "accepted", False)):
+                if (
+                    receipt is not None
+                    and bool(getattr(receipt, "accepted", False))
+                    and self._is_receipt_valid_for_binding(
+                        receipt,
+                        arm=arm,
+                        cur_sim_step=max(seg_step_after, self._current_sim_step(None)),
+                    )
+                ):
                     action_taken = str(getattr(receipt, "action_taken", "") or "")
                     if action_taken == "hot_swap":
                         res_goal = getattr(receipt, "residual_goal", None)
@@ -2011,7 +2039,10 @@ class Sys0LiveMotionHook:
             receipt = None
             if self._consume_pending_receipt_fn is not None:
                 try:
-                    receipt = self._consume_pending_receipt_fn()
+                    try:
+                        receipt = self._consume_pending_receipt_fn(arm)
+                    except TypeError:
+                        receipt = self._consume_pending_receipt_fn()
                 except Exception:
                     receipt = None
             if receipt is None and self._on_rgb_frame_cb is not None:
@@ -2066,17 +2097,19 @@ class Sys0LiveMotionHook:
                     is_close
                     and action_taken == "hot_swap"
                     and self.cfg.enable_pre_commit_chase
-                    and res_goal is not None
-                    and len(res_goal) >= 2
                 ):
                     st_pre = st_chk
                     try:
+                        if res_goal is None or len(res_goal) < 2:
+                            raise RuntimeError("malformed_chase_residual_goal")
                         with dispatch_lock:
                             st_pre = raw_dispatch("state", (), {})
                         cur_at = self._sync_engine_state(st_pre, arm)
                         if cur_at is None:
                             raise RuntimeError("missing_live_tcp_before_chase")
                         nx, ny = float(res_goal[0]), float(res_goal[1])
+                        if not (math.isfinite(nx) and math.isfinite(ny)):
+                            raise RuntimeError("nonfinite_chase_residual_goal")
                         cx, cy, cz = float(cur_at[0]), float(cur_at[1]), float(cur_at[2])
                         pdist = math.hypot(nx - cx, ny - cy)
                         if not (
@@ -2299,6 +2332,17 @@ class Sys0LiveMotionHook:
 
         return RobotBoth(left=left_res, right=right_res, steps=steps, steps_left=steps_left)
 
+    @classmethod
+    def _is_zero_motion_arm_clash(cls, exc: BaseException) -> bool:
+        """Return True ONLY for zero-motion bimanual arm-clash `NotExecuted` rejections (Codex #3 New P0)."""
+        if cls._is_episode_termination_exc(exc):
+            return False
+        kind = getattr(exc, "kind", None)
+        if kind is not None and str(kind) != "NotExecuted":
+            return False
+        msg = str(exc).lower()
+        return ("come within" in msg) or ("each other" in msg)
+
     def _dispatch_both(
         self,
         raw_dispatch: Callable[[str, tuple, dict], Any],
@@ -2312,8 +2356,10 @@ class Sys0LiveMotionHook:
             with dispatch_lock:
                 return raw_dispatch("both", args, kwargs)
         except Exception as exc:
+            if self._is_episode_termination_exc(exc):
+                raise
             msg = str(exc).lower()
-            is_arm_clash = ("come within" in msg or "each other" in msg)
+            is_arm_clash = self._is_zero_motion_arm_clash(exc)
             left_spec = kwargs.get("left") if "left" in kwargs else (args[0] if len(args) >= 1 else None)
             right_spec = kwargs.get("right") if "right" in kwargs else (args[1] if len(args) >= 2 else None)
             if not (self.cfg.enable_bimanual_k4_recovery and is_arm_clash):
@@ -2325,7 +2371,9 @@ class Sys0LiveMotionHook:
                     try:
                         with dispatch_lock:
                             st_ik = raw_dispatch("state", (), {})
-                    except Exception:
+                    except Exception as exc_st:
+                        if self._is_episode_termination_exc(exc_st):
+                            raise
                         st_ik = None
                     hints: List[str] = []
                     for arm_name, sp in (("left", left_spec), ("right", right_spec)):
@@ -2380,8 +2428,9 @@ class Sys0LiveMotionHook:
                     st_now = raw_dispatch("state", (), {})
                 l_cur = self._sync_engine_state(st_now, "left")
                 r_cur = self._sync_engine_state(st_now, "right")
-            except Exception:
-                pass
+            except Exception as exc_st2:
+                if self._is_episode_termination_exc(exc_st2):
+                    raise
 
             k4_leg1_executed = False
             l_xyz = self._resolve_both_target_xyz(left_spec, l_cur)
@@ -2426,23 +2475,32 @@ class Sys0LiveMotionHook:
                     final_r["xyz"] = r_xyz
                     final_l.pop("by", None)
                     final_r.pop("by", None)
+                    k4_leg1_steps = 0
                     try:
                         with dispatch_lock:
-                            raw_dispatch(
+                            res_leg1 = raw_dispatch(
                                 "both",
                                 (),
                                 {"left": via_l, "right": via_r, "together": bool(kwargs.get("together", True))},
                             )
                             k4_leg1_executed = True
+                            k4_leg1_steps = int(getattr(res_leg1, "steps", 0) or 0)
                             res = raw_dispatch(
                                 "both",
                                 (),
                                 {"left": final_l, "right": final_r, "together": bool(kwargs.get("together", False))},
                             )
+                        if k4_leg1_steps > 0 and hasattr(res, "steps"):
+                            try:
+                                res.steps = int(getattr(res, "steps", 0) or 0) + k4_leg1_steps
+                            except Exception:
+                                pass
                         self.stats["k4_recoveries"] += 1
                         return res
-                    except Exception as exc:
-                        if self._is_episode_termination_exc(exc):
+                    except Exception as exc_k4:
+                        # Codex #3 New P0: NEVER swallow physical failures (Dropped/Blocked/Stop/RobotError)!
+                        # Only fall through on a proven zero-motion NotExecuted arm clash.
+                        if not self._is_zero_motion_arm_clash(exc_k4):
                             raise
 
             # Prepare absolute resolved specs so `by=` is NEVER double-applied after a partial leg (`Bug 10`).
@@ -2483,18 +2541,29 @@ class Sys0LiveMotionHook:
                     lead_spec["xyz"] = (float(p_stag[0]), float(p_stag[1]), float(p_stag[2]))
                     lead_spec.pop("by", None)
                     lead_spec.pop("grip", None)
+                    # Execute single-arm lead stagger: ANY exception (Dropped/Blocked/Stop/NotExecuted)
+                    # MUST propagate immediately — never swallow a lead drop and continue to grip='open'!
+                    mv_stag = self._run_arm_spec_sequential(raw_dispatch, dispatch_lock, lead_arm, lead_spec)
+                    stag_steps = int(getattr(mv_stag, "steps", 0) or 0)
+                    if bool(getattr(mv_stag, "blocked", False)) or self._detect_payload_drop(mv_stag):
+                        raise RuntimeError(f"bimanual_stagger_lead_aborted:{lead_arm}")
                     try:
-                        self._run_arm_spec_sequential(raw_dispatch, dispatch_lock, lead_arm, lead_spec)
                         with dispatch_lock:
                             res_stag = raw_dispatch(
                                 "both",
                                 (),
                                 {"left": fb_left, "right": fb_right, "together": bool(kwargs.get("together", False))},
                             )
+                        if stag_steps > 0 and hasattr(res_stag, "steps"):
+                            try:
+                                res_stag.steps = int(getattr(res_stag, "steps", 0) or 0) + stag_steps
+                            except Exception:
+                                pass
                         self.stats["k4_stagger_recoveries"] += 1
                         return res_stag
-                    except Exception as exc:
-                        if self._is_episode_termination_exc(exc):
+                    except Exception as exc_stag:
+                        # Codex #3 New P0: ONLY fall through to sequential fallback on zero-motion clash!
+                        if not self._is_zero_motion_arm_clash(exc_stag):
                             raise
 
             # Fail-safe sequential fallback if K=4 2-leg & BiKC stagger still clash.

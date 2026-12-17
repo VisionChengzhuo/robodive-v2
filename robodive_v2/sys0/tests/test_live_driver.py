@@ -78,9 +78,15 @@ class TestSys0LiveMotionHook(unittest.TestCase):
                     deferred_commit_lock=False,
                     action_taken="hot_swap",
                     preempt_latency_ms=0.15,
-                    arm="single",
+                    arm=str(payload["arm"]),
                     residual_goal=(0.54, 0.06, 0.30, 0.0, 0.0, 0.0),
                     reason="d01_shift_6cm",
+                    episode_uid=str(payload["episode_uid"]),
+                    grasp_rev=int(payload["grasp_rev"]),
+                    anchor_id=str(payload["anchor_id"]),
+                    goal_rev=int(payload["goal_rev"]),
+                    obs_step=int(payload["obs_step"]),
+                    generation=int(payload["generation"]),
                 )
             return None, None
 
@@ -109,8 +115,14 @@ class TestSys0LiveMotionHook(unittest.TestCase):
                 deferred_commit_lock=False,
                 action_taken="abort_replan",
                 preempt_latency_ms=0.10,
-                arm="single",
+                arm=str(payload["arm"]),
                 reason="sudden_obstacle_in_path",
+                episode_uid=str(payload["episode_uid"]),
+                grasp_rev=int(payload["grasp_rev"]),
+                anchor_id=str(payload["anchor_id"]),
+                goal_rev=int(payload["goal_rev"]),
+                obs_step=int(payload["obs_step"]),
+                generation=int(payload["generation"]),
             )
 
         hook2 = Sys0LiveMotionHook(
@@ -953,18 +965,21 @@ class TestSys0LiveMotionHook(unittest.TestCase):
         drop_flag = [False]
         seg_targets: List[Tuple[float, float, float]] = []
 
+        sim_step = [10]
+
         def raw_dispatch(name: str, args: tuple, kwargs: dict) -> Any:
             if name == "state":
-                return _MockState(at=(0.25, 0.0, 0.24), holding=False)
+                return _MockState(at=(0.25, 0.0, 0.24), holding=False, step=sim_step[0])
             if name == "image":
                 return np.zeros((32, 32, 3), dtype=np.uint8)
             if name == "goto":
                 tgt = args[0]
+                sim_step[0] += 8
                 seg_targets.append(tgt)
                 return _MockMove(at=tgt, steps=8, reached=True, dropped=drop_flag[0])
             return None
 
-        def on_rgb(_payload: dict) -> Tuple[Any, Any]:
+        def on_rgb(payload: dict) -> Tuple[Any, Any]:
             return (
                 None,
                 PreemptReceipt(
@@ -972,9 +987,15 @@ class TestSys0LiveMotionHook(unittest.TestCase):
                     deferred_commit_lock=False,
                     action_taken="hot_swap",
                     preempt_latency_ms=0.05,
-                    arm="single",
+                    arm=str(payload["arm"]),
                     residual_goal=(0.58, 0.08, 0.06, math.pi, 0.0, 0.0),
                     reason="target_moved",
+                    episode_uid=str(payload["episode_uid"]),
+                    grasp_rev=int(payload["grasp_rev"]),
+                    anchor_id=str(payload["anchor_id"]),
+                    goal_rev=int(payload["goal_rev"]),
+                    obs_step=int(payload["obs_step"]),
+                    generation=int(payload["generation"]),
                 ),
             )
 
@@ -1399,7 +1420,7 @@ class TestSys0LiveMotionHook(unittest.TestCase):
                 grasp_rev=gr_on,
                 anchor_id=anc_on,
                 goal_rev=gl_on,
-                obs_step=20,
+                obs_step=10,
             )
         )
         g_ref = w_on("gripper", ("open",), {})
@@ -1421,7 +1442,7 @@ class TestSys0LiveMotionHook(unittest.TestCase):
                 grasp_rev=gr_on,
                 anchor_id=anc_on,
                 goal_rev=gl_on,
-                obs_step=20,
+                obs_step=10,
             )
         )
         w_on("gripper", ("open",), {})
@@ -1847,6 +1868,154 @@ class TestSys0LiveMotionHook(unittest.TestCase):
         self.assertEqual(hook.stats["rekep_invariant_aborts"], 1)
         self.assertEqual(hook.consume_cell_abort_reason(), "rekep_drop_invariant:single")
         self.assertTrue(any("[sys0_invariant_abort]" in n for n in mv_thick.notes))
+
+    def test_wave9e_codex3_bimanual_drop_propagation_and_generation_decouple(self) -> None:
+        """Codex #3 New P0 & P0-2: RoboDojo bimanual recovery NEVER swallows Dropped/Blocked; standby generation bump NEVER drops valid receipt."""
+        from hexashell.kernel.host import CallFailed
+
+        # 1. RoboDojo bimanual recovery MUST immediately propagate CallFailed('Dropped') from stagger lead
+        #    and NEVER fall through to sequential left/right moves (e.g., grip='open')!
+        q_home = {
+            "left": np.array([0.0, 0.65, 0.85, -0.65, 0.0, 0.0]),
+            "right": np.array([0.0, 0.65, 0.85, -0.65, 0.0, 0.0]),
+        }
+        rd_eng = build_robodojo_sys0_engine(q_home)
+        pl0, _ = rd_eng.kin_by_arm["left"].fk_tcp(q_home["left"])
+        pr0, _ = rd_eng.kin_by_arm["right"].fk_tcp(q_home["right"])
+
+        @dataclass
+        class _DualArmSub:
+            at: Tuple[float, float, float]
+            joints: Tuple[float, ...]
+            holding: bool = True
+
+        @dataclass
+        class _DualState:
+            left: _DualArmSub
+            right: _DualArmSub
+
+        goto_log: List[Tuple[str, dict]] = []
+        both_count = [0]
+        drop_on_lead = [True]
+
+        def rd_dispatch(name: str, args: tuple, kwargs: dict) -> Any:
+            if name == "state":
+                return _DualState(
+                    left=_DualArmSub(at=tuple(float(v) for v in pl0), joints=tuple(float(v) for v in q_home["left"])),
+                    right=_DualArmSub(at=tuple(float(v) for v in pr0), joints=tuple(float(v) for v in q_home["right"])),
+                )
+            if name == "both":
+                both_count[0] += 1
+                if both_count[0] == 1:
+                    raise CallFailed("NotExecuted", "the arms would come within 5 cm of each other")
+                if both_count[0] == 2:
+                    # K=4 Leg 1 also hits zero-motion clash -> falls through to BiKC stagger!
+                    raise CallFailed("NotExecuted", "the arms would come within 5 cm of each other")
+                return _MockMove(at=(0.0, 0.0, 0.9), steps=13)
+            if name == "goto":
+                arm_c = str(args[0])
+                goto_log.append((arm_c, dict(kwargs)))
+                if drop_on_lead[0]:
+                    raise CallFailed("Dropped", "left arm dropped payload during stagger lead")
+                return _MockMove(at=args[1], steps=9)
+            return None
+
+        rd_hook = Sys0LiveMotionHook(rd_eng, config=LiveMotionHookConfig(benchmark="robodojo"))
+        w_rd = rd_hook.wrap_dispatch(rd_dispatch, threading.RLock())
+        with self.assertRaises(CallFailed) as ctx:
+            w_rd(
+                "both",
+                (),
+                {
+                    "left": {"xyz": (float(pl0[0] + 0.14), float(pl0[1] + 0.10), 0.98)},
+                    "right": {"xyz": (float(pr0[0] - 0.14), float(pr0[1] + 0.10), 0.98), "grip": "open"},
+                    "together": False,
+                },
+            )
+        self.assertEqual(ctx.exception.kind, "Dropped")
+        # Strictly stopped on lead drop: ONLY the lead stagger move ran, ZERO sequential right grip='open'!
+        self.assertEqual(len(goto_log), 1)
+        self.assertIsNone(goto_log[0][1].get("grip"))
+        self.assertEqual(rd_hook.stats["k4_sequential_fallbacks"], 0)
+
+        # 2. When BiKC stagger succeeds (9-step lead + 13-step both), reported steps == 22 (accurate cumulative accounting)!
+        drop_on_lead[0] = False
+        both_count[0] = 0
+        goto_log.clear()
+        res_ok = w_rd(
+            "both",
+            (),
+            {
+                "left": {"xyz": (float(pl0[0] + 0.14), float(pl0[1] + 0.10), 0.98)},
+                "right": {"xyz": (float(pr0[0] - 0.14), float(pr0[1] + 0.10), 0.98)},
+                "together": False,
+            },
+        )
+        self.assertEqual(rd_hook.stats["k4_stagger_recoveries"], 1)
+        self.assertEqual(res_ok.steps, 22)
+
+        # 3. Codex #3 P0-2: standby generation bump (1->2) MUST NOT invalidate a valid pending abort_replan receipt!
+        eng = build_liberopro2_panda_sys0_engine()
+        close_calls = [0]
+        pending: List[PreemptReceipt] = []
+
+        def lp_dispatch(name: str, args: tuple, kwargs: dict) -> Any:
+            if name == "state":
+                return _MockState(at=(0.50, 0.00, 0.08), holding=False, step=100)
+            if name == "gripper":
+                close_calls[0] += 1
+                return _MockGrip(holding=True)
+            return None
+
+        hook = Sys0LiveMotionHook(
+            eng,
+            config=LiveMotionHookConfig(benchmark="liberopro2"),
+            consume_pending_receipt_fn=lambda _arm: pending.pop(0) if pending else None,
+        )
+        hook.on_generation_change(1)
+        hook.set_active_anchor("single", "target_obj")
+        ep_u, _, gr_u, anc_u, gl_u, _ = hook.get_binding_tuple("single")
+        pending.append(
+            PreemptReceipt(
+                accepted=True,
+                deferred_commit_lock=False,
+                action_taken="abort_replan",
+                preempt_latency_ms=0.05,
+                arm="single",
+                episode_uid=ep_u,
+                grasp_rev=gr_u,
+                anchor_id=anc_u,
+                goal_rev=gl_u,
+                obs_step=100,
+                generation=1,
+                reason="d01_large_shift_14cm",
+            )
+        )
+        # Simulate K=2 standby invalidation bumping generation 1 -> 2 right before gripper("close")!
+        hook.on_generation_change(2)
+        w = hook.wrap_dispatch(lp_dispatch, threading.RLock())
+        g_ref = w("gripper", ("close",), {})
+        self.assertEqual(close_calls[0], 0)
+        self.assertEqual(hook.stats["pre_commit_intercepts"], 1)
+        self.assertTrue(any("d01_large_shift_14cm" in n for n in g_ref.notes))
+
+        # Negative generation & future obs_step (> cur_sim_step + 1) & float-string grip classification:
+        self.assertFalse(
+            hook._is_receipt_valid_for_binding(
+                PreemptReceipt(True, False, "abort_replan", 0.05, "single", episode_uid=ep_u, grasp_rev=gr_u, anchor_id=anc_u, goal_rev=gl_u, obs_step=100, generation=-1),
+                arm="single",
+                cur_sim_step=100,
+            )
+        )
+        self.assertFalse(
+            hook._is_receipt_valid_for_binding(
+                PreemptReceipt(True, False, "abort_replan", 0.05, "single", episode_uid=ep_u, grasp_rev=gr_u, anchor_id=anc_u, goal_rev=gl_u, obs_step=150, generation=1),
+                arm="single",
+                cur_sim_step=100,
+            )
+        )
+        self.assertEqual(Sys0LiveMotionHook._classify_grip_cmd("0.8"), (True, False))
+        self.assertEqual(Sys0LiveMotionHook._classify_grip_cmd("0.0"), (False, True))
 
 
 if __name__ == "__main__":
