@@ -245,8 +245,11 @@ class Sys0LiveMotionHook:
         kwargs: dict,
     ) -> Any:
         """Execute long-range async_cruise `goto` in preemptible segments with live pure-RGB polling."""
+        # On RoboDojo, HexaShell `motion=v2` relies on an uninterrupted trapezoidal cruise profile
+        # across the table (chopping adds ramp+settle tax with zero dynamic-teleport benefit).
         if (
             not self.cfg.enable_segmented_preempt
+            or self.cfg.benchmark == "robodojo"
             or self._on_rgb_frame_cb is None
             or (self._is_tracking_armed_fn is not None and not self._is_tracking_armed_fn())
             or bool(kwargs.get("dry_run", False))
