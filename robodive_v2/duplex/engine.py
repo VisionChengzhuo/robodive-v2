@@ -149,7 +149,7 @@ def build_robodive_v2_harness_addendum(
     parts: List[str] = []
     if prof == "w5_light":
         parts.append(ROBODIVE_V2_PROMPT_W5_LIGHT)
-    elif prof == "w5b_sweet":
+    elif prof in ("w5b_sweet", "w5b_gold"):
         parts.append(ROBODIVE_V2_PROMPT_W5B_SWEET)
     elif prof in ("arm_b", "arm_c", "w4b_fast", "w5_fast"):
         parts.append(ROBODIVE_V2_PROMPT_ARM_B)
@@ -1383,7 +1383,7 @@ class DuplexEpisodeRunner:
             holding_now = bool(cur_fk.get("holding", False))
             travel_m = estimate_cell_goto_travel_m(code_txt, start_xyz)
             if holding_now and not has_grip_close:
-                if travel_m is None or travel_m < 0.40:
+                if travel_m is None or travel_m < 0.35:
                     return
             if not has_grip_close and code_has_post_motion_barrier(code_txt):
                 if travel_m is not None and travel_m < 0.14:
@@ -1451,7 +1451,7 @@ class DuplexEpisodeRunner:
                     + (float(pa[2]) - start_xyz[2]) ** 2
                 ) ** 0.5
             if holding_now and not has_grip_close:
-                if travel_m is None or travel_m < 0.40:
+                if travel_m is None or travel_m < 0.35:
                     return
             if not has_grip_close and code_has_post_motion_barrier(code_txt):
                 if travel_m is not None and travel_m < 0.14:

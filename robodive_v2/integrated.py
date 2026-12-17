@@ -656,7 +656,9 @@ class RoboDiveV2Runtime:
             consume_pending_receipt_fn=self._consume_pending_live_receipt,
             is_tracking_armed_fn=self.live_sys1_hook.has_active_track,
             get_frame_id_fn=lambda: self.runner.current_frame_seq,
-            get_support_surface_z_fn=self.live_sys1_hook.get_nearest_cached_top_z,
+            # ER-4 (#246): disable ReleaseFloorGuard by default so elevated receptacles
+            # (drawers, stands, racks >18cm above tabletop cache) are never falsely blocked!
+            get_support_surface_z_fn=None,
         )
 
         self.runner = DuplexEpisodeRunner(
@@ -1004,7 +1006,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
     ap.add_argument(
         "--prompt-profile",
         default="w5b_sweet",
-        choices=("off", "arm_a", "arm_b", "arm_c", "w4b_safe", "w4b_fast", "w5_light", "w5_med", "w5_safe", "w5_fast", "w5b_sweet"),
+        choices=("off", "arm_a", "arm_b", "arm_c", "w4b_safe", "w4b_fast", "w5_light", "w5_med", "w5_safe", "w5_fast", "w5b_sweet", "w5b_gold"),
         help="Static RoboDive v2 streaming execution harness profile (ignored in sync_baseline)",
     )
     ap.add_argument("--enable-prompt-cache-key", action="store_true")
