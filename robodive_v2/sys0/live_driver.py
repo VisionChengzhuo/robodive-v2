@@ -77,15 +77,24 @@ class LiveMotionHookConfig:
     bimanual_stagger_frac: float = 0.35
     enable_rekep_drop_invariant_abort: bool = True
     enable_air_realign_hotswap: bool = True
-    # Wave-7 pure-FK low-altitude large wrist reorientation clearance lift (0 triggers on top-down grasps).
+    # Wave-7b pure-FK low-altitude side->top wrist reorientation clearance lift (0 triggers on top-down grasps):
+    # Fires ONLY when starting from a low tilted/side pose (cur_pitch <= 55 deg) with horizontal travel >=6cm
+    # and large wrist reorientation (|dpitch|>=30 deg or |droll|>=40 deg).
     enable_low_wrist_reorient_clearance: bool = True
     low_wrist_max_z_m: float = 0.24
+    low_wrist_max_cur_pitch_deg: float = 55.0
     low_wrist_min_horiz_m: float = 0.06
-    low_wrist_min_dpitch_deg: float = 35.0
-    low_wrist_min_droll_deg: float = 45.0
-    low_wrist_lift_dz_m: float = 0.10
+    low_wrist_min_dpitch_deg: float = 30.0
+    low_wrist_min_droll_deg: float = 40.0
+    low_wrist_lift_dz_m: float = 0.075
     low_wrist_distal_r_xy_m: float = 0.74
     low_wrist_distal_z_cap_m: float = 0.22
+    # Wave-7b pure-FK compliant horizontal pull speed cap for tilted/side-grasped articulated motion
+    # (prevents high-damping pull reaction from tripping force limit; 0 triggers on top-down carry).
+    enable_compliant_pull_ramp: bool = True
+    compliant_pull_speed_mps: float = 0.09
+    # Skip LIBERO 0.14 m/s loaded-lift slowdown when episode step_limit <= 350 (tight step budget).
+    loaded_lift_min_step_limit_libero: int = 351
     corridor_cluster_xy_m: float = 0.05
     corridor_min_repeats: int = 2
     loaded_lift_speed_mps: float = 0.14
@@ -352,6 +361,7 @@ class Sys0LiveMotionHook:
             "rekep_invariant_aborts": 0,
             "air_realign_hotswaps": 0,
             "low_wrist_clearance_lifts": 0,
+            "compliant_pull_ramps": 0,
         }
 
     def reset_episode(self) -> None:
@@ -698,21 +708,71 @@ class Sys0LiveMotionHook:
             notes_list.append(hr_note)
         return move_obj
 
+    @staticmethod
+    def _so3_finger_flip(
+        pitch_deg: Optional[float],
+        yaw_deg: Optional[float],
+        roll_deg: Optional[float],
+    ) -> Optional[Tuple[Optional[float], Optional[float], Optional[float], str]]:
+        """Compute exact SO(3) empty-gripper twin (`R @ Rx(pi)`) preserving approach axis (`Bug 11`).
+
+        - When near vertical (`|pitch| >= 89 deg`), `Rz(yaw) @ Ry(90) @ Rx(roll + 180) == Rz(yaw +/- 180) @ Ry(90) @ Rx(roll)`,
+          so `yaw +/- 180` is SO(3)-exact with `0 deg` approach-axis deviation.
+        - When tilted (`|pitch| < 89 deg`), blindly changing `yaw` shifts the approach vector by `2*(90-pitch)`;
+          only rotating `roll +/- 180` about the tool's own approach axis (`Rx(pi)`) preserves the approach vector!
+        - Returns `None` if `pitch_deg` is unknown (cannot verify SO(3) equivalence).
+        """
+        if pitch_deg is None or not math.isfinite(float(pitch_deg)):
+            return None
+        p = float(pitch_deg)
+        y = 0.0 if yaw_deg is None else float(yaw_deg)
+        r = 0.0 if roll_deg is None else float(roll_deg)
+        if not (math.isfinite(y) and math.isfinite(r)):
+            return None
+        if abs(p) >= 89.0:
+            yaw_flip = ((y + 180.0 + 180.0) % 360.0) - 180.0
+            return (p, yaw_flip, roll_deg, f"yaw={yaw_flip:.0f}(Rz180)")
+        roll_flip = ((r + 180.0 + 180.0) % 360.0) - 180.0
+        return (p, yaw_deg, roll_flip, f"roll={roll_flip:.0f}(finger_flip)")
+
     def _maybe_apply_loaded_lift_soft_ramp(
         self,
         arm: str,
         p_cur: np.ndarray,
         p_goal: np.ndarray,
         kwargs: dict,
+        *,
+        step_limit: Optional[int] = None,
+        cur_angles_deg: Optional[Tuple[float, float, float]] = None,
     ) -> dict:
-        """T5o object-agnostic soft-breakaway loaded lift ramp (zero tax on empty/horizontal moves)."""
-        if not self.cfg.enable_loaded_lift_soft_breakaway or bool(kwargs.get("dry_run", False)):
+        """T5o loaded lift soft-breakaway + Wave-7b tilted-grasp horizontal compliant pull speed ramp."""
+        if bool(kwargs.get("dry_run", False)):
             return kwargs
         ch = self.engine.dual_arm.channels.get(arm)
         if ch is None or not ch.is_holding:
             return kwargs
         dz = float(p_goal[2] - p_cur[2])
         horiz = math.hypot(float(p_goal[0] - p_cur[0]), float(p_goal[1] - p_cur[1]))
+
+        # Wave-7b pure-FK compliant horizontal pull ramp: when holding in a tilted/side grasp
+        # (cur_pitch <= 55 deg) and pulling/pushing horizontally >= 6cm, bound speed to ~0.09 m/s
+        # so high-damping articulated mechanisms stay under free-space force limits (0 triggers on top-down carry).
+        if (
+            self.cfg.enable_compliant_pull_ramp
+            and self.cfg.benchmark != "robodojo"
+            and cur_angles_deg is not None
+            and float(cur_angles_deg[0]) <= float(self.cfg.low_wrist_max_cur_pitch_deg)
+            and horiz >= 0.06
+            and abs(dz) <= 0.04
+            and kwargs.get("speed") is None
+        ):
+            out_pull = dict(kwargs)
+            out_pull["speed"] = float(self.cfg.compliant_pull_speed_mps)
+            self.stats["compliant_pull_ramps"] += 1
+            return out_pull
+
+        if not self.cfg.enable_loaded_lift_soft_breakaway:
+            return kwargs
         if not (
             self.cfg.loaded_lift_min_dz_m <= dz <= self.cfg.loaded_lift_max_dz_m
             and horiz <= self.cfg.loaded_lift_max_horiz_m
@@ -724,6 +784,9 @@ class Sys0LiveMotionHook:
                 out_kw["gentle"] = True
                 self.stats["loaded_lift_soft_ramps"] += 1
         else:
+            # Wave-7b: skip 0.14 m/s slowdown on tight step-budget episodes (step_limit <= 350)
+            if step_limit is not None and int(step_limit) < int(self.cfg.loaded_lift_min_step_limit_libero):
+                return kwargs
             if out_kw.get("speed") is None:
                 out_kw["speed"] = float(self.cfg.loaded_lift_speed_mps)
                 self.stats["loaded_lift_soft_ramps"] += 1
@@ -738,28 +801,34 @@ class Sys0LiveMotionHook:
         p_goal: np.ndarray,
         base_kwargs: Mapping[str, Any],
         p_cur: Optional[np.ndarray] = None,
+        cur_angles_deg: Optional[Tuple[float, float, float]] = None,
     ) -> Optional[str]:
         """Probe fast zero-step `dry_run=True` nearby alternatives on `NotExecuted` (<5ms).
 
-        Includes empty-hand Rz(pi) parallel-jaw symmetry (`yaw±180°`) FIRST when not holding
-        (strictly on `NotExecuted`, NEVER hijacking reachable `0°` grasps per T5n-RD1a),
-        approach-axis retract probes `[-1.5cm, -3.0cm]`, pitch sweep `[65, 45, 30, 0]`,
-        and `z+4cm` / `z-3cm` / `retract+4cm`.
+        Includes exact SO(3) empty-hand `finger_flip()` (`yaw±180°` at vertical `|pitch|>=89°`,
+        `roll±180°` about approach axis when tilted `|pitch|<89°`) FIRST when not holding
+        (strictly on `NotExecuted`, NEVER hijacking reachable grasps), approach-axis retract
+        probes `[-1.5cm, -3.0cm]`, pitch sweep `[65, 45, 30, 0]`, and `z+4cm`/`z-3cm`/`z-6cm`/`retract+4cm`.
         """
         if not self.cfg.enable_ik_unreachable_hint:
             return None
         gx, gy, gz = float(p_goal[0]), float(p_goal[1]), float(p_goal[2])
         cur_pitch = base_kwargs.get("pitch")
         cur_yaw = base_kwargs.get("yaw")
+        cur_roll = base_kwargs.get("roll")
+        eff_pitch = cur_pitch if cur_pitch is not None else (cur_angles_deg[0] if cur_angles_deg is not None else None)
+        eff_yaw = cur_yaw if cur_yaw is not None else (cur_angles_deg[1] if cur_angles_deg is not None else None)
+        eff_roll = cur_roll if cur_roll is not None else (cur_angles_deg[2] if cur_angles_deg is not None else None)
         ch = self.engine.dual_arm.channels.get(arm)
         is_holding = bool(ch.is_holding) if ch is not None else False
 
-        # Tuple: (label, xyz, pitch_override, yaw_override)
-        probes: List[Tuple[str, Tuple[float, float, float], Optional[float], Optional[float]]] = []
+        # Tuple: (label, xyz, pitch_override, yaw_override, roll_override, is_finger_flip)
+        probes: List[Tuple[str, Tuple[float, float, float], Optional[float], Optional[float], Optional[float], bool]] = []
         if not is_holding:
-            yaw_base = 0.0 if cur_yaw is None else float(cur_yaw)
-            yaw_flip = ((yaw_base + 180.0 + 180.0) % 360.0) - 180.0
-            probes.append((f"yaw={yaw_flip:.0f}(Rz180)", (gx, gy, gz), None if cur_pitch is None else float(cur_pitch), yaw_flip))
+            flip = self._so3_finger_flip(eff_pitch, eff_yaw, eff_roll)
+            if flip is not None:
+                fp, fy, fr, flbl = flip
+                probes.append((flbl, (gx, gy, gz), fp, fy, fr, True))
         # RoboCodeX approach-axis retract probes [-1.5cm, -3.0cm] along -u
         if p_cur is not None and len(p_cur) >= 3:
             d_vec = p_goal[:3] - np.asarray(p_cur[:3], dtype=np.float64)
@@ -774,24 +843,26 @@ class Sys0LiveMotionHook:
                             (float(pb[0]), float(pb[1]), float(pb[2])),
                             None if cur_pitch is None else float(cur_pitch),
                             None,
+                            None,
+                            False,
                         )
                     )
         probes.extend(
             [
-                ("pitch=65", (gx, gy, gz), 65.0, None),
-                ("pitch=45", (gx, gy, gz), 45.0, None),
-                ("pitch=30", (gx, gy, gz), 30.0, None),
-                ("pitch=0", (gx, gy, gz), 0.0, None),
-                ("z+4cm", (gx, gy, gz + 0.04), None if cur_pitch is None else float(cur_pitch), None),
-                ("z-3cm", (gx, gy, gz - 0.03), None if cur_pitch is None else float(cur_pitch), None),
-                ("z-6cm", (gx, gy, gz - 0.06), None if cur_pitch is None else float(cur_pitch), None),
-                ("retract+4cm", (gx * 0.88, gy * 0.88, gz + 0.04), 65.0, None),
+                ("pitch=65", (gx, gy, gz), 65.0, None, None, False),
+                ("pitch=45", (gx, gy, gz), 45.0, None, None, False),
+                ("pitch=30", (gx, gy, gz), 30.0, None, None, False),
+                ("pitch=0", (gx, gy, gz), 0.0, None, None, False),
+                ("z+4cm", (gx, gy, gz + 0.04), None if cur_pitch is None else float(cur_pitch), None, None, False),
+                ("z-3cm", (gx, gy, gz - 0.03), None if cur_pitch is None else float(cur_pitch), None, None, False),
+                ("z-6cm", (gx, gy, gz - 0.06), None if cur_pitch is None else float(cur_pitch), None, None, False),
+                ("retract+4cm", (gx * 0.88, gy * 0.88, gz + 0.04), 65.0, None, None, False),
             ]
         )
         found: List[str] = []
-        for label, probe_xyz, probe_pitch, probe_yaw in probes:
+        for label, probe_xyz, probe_pitch, probe_yaw, probe_roll, is_flip in probes:
             if (
-                probe_yaw is None
+                not is_flip
                 and cur_pitch is not None
                 and probe_pitch is not None
                 and abs(float(cur_pitch) - probe_pitch) < 5.0
@@ -810,13 +881,15 @@ class Sys0LiveMotionHook:
                 kw["pitch"] = probe_pitch
             if probe_yaw is not None:
                 kw["yaw"] = probe_yaw
+            if probe_roll is not None:
+                kw["roll"] = probe_roll
             try:
                 with dispatch_lock:
                     probe_args = (arm, probe_xyz) if self.cfg.benchmark == "robodojo" else (probe_xyz,)
                     res = raw_dispatch("goto", probe_args, kw)
                 if bool(getattr(res, "reached", False)):
                     found.append(label)
-                    if probe_yaw is not None:
+                    if is_flip:
                         self.stats["yaw_flip_probes_ok"] += 1
                     if len(found) >= 2:
                         break
@@ -846,8 +919,10 @@ class Sys0LiveMotionHook:
         want_segment = self._should_segment_goto() and self.cfg.benchmark != "robodojo"
         cur_at: Optional[Tuple[float, float, float]] = None
         cur_angles_deg: Optional[Tuple[float, float, float]] = None
+        ep_step_limit: Optional[int] = None
         if (
             self.cfg.enable_loaded_lift_soft_breakaway
+            or self.cfg.enable_compliant_pull_ramp
             or want_segment
             or (self.cfg.enable_low_wrist_reorient_clearance and self.cfg.benchmark != "robodojo")
         ):
@@ -856,6 +931,9 @@ class Sys0LiveMotionHook:
                     st0 = raw_dispatch("state", (), {})
                 cur_at = self._sync_engine_state(st0, arm)
                 cur_angles_deg = self._extract_arm_angles_deg(st0, arm)
+                sl = getattr(st0, "step_limit", None)
+                if isinstance(sl, (int, float)) and sl > 0:
+                    ep_step_limit = int(sl)
             except Exception:
                 cur_at = None
                 cur_angles_deg = None
@@ -876,14 +954,20 @@ class Sys0LiveMotionHook:
                 p_goal = p_goal + np.asarray([float(by[0]), float(by[1]), float(by[2])], dtype=np.float64)
             if np.all(np.isfinite(p_goal)):
                 p_goal_est = p_goal
-                eff_kwargs = self._maybe_apply_loaded_lift_soft_ramp(arm, p_cur, p_goal, kwargs)
+                eff_kwargs = self._maybe_apply_loaded_lift_soft_ramp(
+                    arm,
+                    p_cur,
+                    p_goal,
+                    kwargs,
+                    step_limit=ep_step_limit,
+                    cur_angles_deg=cur_angles_deg,
+                )
                 kw = dict(eff_kwargs)
 
-        # Wave-7 Pure-FK Low-Altitude Large Wrist Reorientation Clearance Lift (0 triggers on top-down grasps):
-        # When TCP is low (<=24cm) and a single non-contact goto combines horizontal travel (>=6cm) with
-        # large wrist reorientation (|dpitch|>35deg or |droll|>45deg), lift vertically in-place first
-        # (preserving current wrist angles; distal r_xy>0.74m capped at z<=0.22m to prevent elbow lock)
-        # before rotating wrist and traversing horizontally.
+        # Wave-7b Pure-FK Low-Altitude Side->Top Wrist Reorientation Clearance Lift (0 triggers on top-down grasps):
+        # Fires ONLY when starting from a low tilted/side pose (z<=24cm, cur_pitch<=55deg) and a single
+        # non-contact goto combines horizontal travel (>=6cm) with large wrist reorientation
+        # (|dpitch|>=30deg or |droll|>=40deg). Never fires when already top-down (cur_pitch~90deg)!
         low_wrist_lift_steps = 0
         low_wrist_lift_note: Optional[str] = None
         if (
@@ -904,10 +988,11 @@ class Sys0LiveMotionHook:
             horiz_pre = float(math.hypot(float(p_goal_est[0] - p_cur_est[0]), float(p_goal_est[1] - p_cur_est[1])))
             if (
                 float(p_cur_est[2]) <= float(self.cfg.low_wrist_max_z_m)
+                and float(cur_p) <= float(self.cfg.low_wrist_max_cur_pitch_deg)
                 and horiz_pre >= float(self.cfg.low_wrist_min_horiz_m)
                 and (
-                    dp_deg > float(self.cfg.low_wrist_min_dpitch_deg)
-                    or dr_deg > float(self.cfg.low_wrist_min_droll_deg)
+                    dp_deg >= float(self.cfg.low_wrist_min_dpitch_deg)
+                    or dr_deg >= float(self.cfg.low_wrist_min_droll_deg)
                 )
             ):
                 z_lift = float(p_cur_est[2]) + float(self.cfg.low_wrist_lift_dz_m)
@@ -988,8 +1073,9 @@ class Sys0LiveMotionHook:
                     and hasattr(exc, "text")
                 ):
                     exc_low = str(getattr(exc, "text", "")).lower()
-                    # Wave-7: empty-hand NotExecuted transparent same-turn Rz(pi) yaw+/-180 auto-retry
-                    # (never hijacks reachable 0-deg grasps, strictly disabled while holding).
+                    # Wave-7b (`Bug 11`): empty-hand NotExecuted transparent same-turn SO(3) `finger_flip()`
+                    # auto-retry: uses `yaw±180°` ONLY when vertical (`|pitch|>=89°`) and `roll±180°` about
+                    # tool approach axis when tilted (`|pitch|<89°`); skips if pitch unknown or holding.
                     ch_cur = self.engine.dual_arm.channels.get(arm)
                     is_holding_now = bool(ch_cur.is_holding) if ch_cur is not None else False
                     if (
@@ -997,48 +1083,60 @@ class Sys0LiveMotionHook:
                         and (not is_holding_now)
                         and ("stretched almost straight now" not in exc_low)
                     ):
-                        yaw_base = 0.0 if kw.get("yaw") is None else float(kw.get("yaw"))
-                        yaw_flip = ((yaw_base + 180.0 + 180.0) % 360.0) - 180.0
-                        try:
-                            kw_dry = dict(kw)
-                            kw_dry.pop("xyz", None)
-                            kw_dry.pop("by", None)
-                            kw_dry.pop("arm", None)
-                            kw_dry["dry_run"] = True
-                            kw_dry["yaw"] = yaw_flip
-                            probe_args = (
-                                (arm, (float(p_goal_est[0]), float(p_goal_est[1]), float(p_goal_est[2])))
-                                if self.cfg.benchmark == "robodojo"
-                                else ((float(p_goal_est[0]), float(p_goal_est[1]), float(p_goal_est[2])),)
-                            )
-                            with dispatch_lock:
-                                dry_res = raw_dispatch("goto", probe_args, kw_dry)
-                            if bool(getattr(dry_res, "reached", False)):
-                                kw_live = dict(eff_kwargs)
-                                kw_live["yaw"] = yaw_flip
-                                with dispatch_lock:
-                                    mv_flip = raw_dispatch("goto", eff_args, kw_live)
-                                self.stats["yaw_flip_auto_retries"] += 1
-                                if low_wrist_lift_steps > 0 and hasattr(mv_flip, "steps"):
-                                    try:
-                                        mv_flip.steps = int(getattr(mv_flip, "steps", 0) or 0) + low_wrist_lift_steps
-                                    except Exception:
-                                        pass
-                                if hasattr(mv_flip, "notes") and isinstance(mv_flip.notes, list):
-                                    if low_wrist_lift_note:
-                                        mv_flip.notes.append(low_wrist_lift_note)
-                                    mv_flip.notes.append(
-                                        f"[sys0_yaw_flip_retry] auto-recovered empty-hand NotExecuted via yaw={yaw_flip:.0f} (Rz180)"
-                                    )
-                                return self._annotate_corridor_guard(
-                                    arm,
-                                    mv_flip,
-                                    target_xyz=p_goal_est,
-                                    pitch_deg=kw_live.get("pitch"),
-                                    yaw_deg=yaw_flip,
+                        eff_p = kw.get("pitch") if kw.get("pitch") is not None else (cur_angles_deg[0] if cur_angles_deg is not None else None)
+                        eff_y = kw.get("yaw") if kw.get("yaw") is not None else (cur_angles_deg[1] if cur_angles_deg is not None else None)
+                        eff_r = kw.get("roll") if kw.get("roll") is not None else (cur_angles_deg[2] if cur_angles_deg is not None else None)
+                        flip_res = self._so3_finger_flip(eff_p, eff_y, eff_r)
+                        if flip_res is not None:
+                            fp, fy, fr, flbl = flip_res
+                            try:
+                                kw_dry = dict(kw)
+                                kw_dry.pop("xyz", None)
+                                kw_dry.pop("by", None)
+                                kw_dry.pop("arm", None)
+                                kw_dry["dry_run"] = True
+                                if fp is not None:
+                                    kw_dry["pitch"] = fp
+                                if fy is not None:
+                                    kw_dry["yaw"] = fy
+                                if fr is not None:
+                                    kw_dry["roll"] = fr
+                                probe_args = (
+                                    (arm, (float(p_goal_est[0]), float(p_goal_est[1]), float(p_goal_est[2])))
+                                    if self.cfg.benchmark == "robodojo"
+                                    else ((float(p_goal_est[0]), float(p_goal_est[1]), float(p_goal_est[2])),)
                                 )
-                        except Exception:
-                            pass
+                                with dispatch_lock:
+                                    dry_res = raw_dispatch("goto", probe_args, kw_dry)
+                                if bool(getattr(dry_res, "reached", False)):
+                                    kw_live = dict(eff_kwargs)
+                                    if fy is not None:
+                                        kw_live["yaw"] = fy
+                                    if fr is not None:
+                                        kw_live["roll"] = fr
+                                    with dispatch_lock:
+                                        mv_flip = raw_dispatch("goto", eff_args, kw_live)
+                                    self.stats["yaw_flip_auto_retries"] += 1
+                                    if low_wrist_lift_steps > 0 and hasattr(mv_flip, "steps"):
+                                        try:
+                                            mv_flip.steps = int(getattr(mv_flip, "steps", 0) or 0) + low_wrist_lift_steps
+                                        except Exception:
+                                            pass
+                                    if hasattr(mv_flip, "notes") and isinstance(mv_flip.notes, list):
+                                        if low_wrist_lift_note:
+                                            mv_flip.notes.append(low_wrist_lift_note)
+                                        mv_flip.notes.append(
+                                            f"[sys0_yaw_flip_retry] auto-recovered empty-hand NotExecuted via {flbl}"
+                                        )
+                                    return self._annotate_corridor_guard(
+                                        arm,
+                                        mv_flip,
+                                        target_xyz=p_goal_est,
+                                        pitch_deg=kw_live.get("pitch"),
+                                        yaw_deg=kw_live.get("yaw"),
+                                    )
+                            except Exception:
+                                pass
                     if "stretched almost straight now" in exc_low:
                         self.stats["ik_unreachable_hints"] += 1
                         hint = (
@@ -1054,6 +1152,7 @@ class Sys0LiveMotionHook:
                             p_goal=p_goal_est,
                             base_kwargs=kw,
                             p_cur=p_cur_est,
+                            cur_angles_deg=cur_angles_deg,
                         )
                     extra_lines: List[str] = []
                     if hint:
@@ -1591,6 +1690,7 @@ class Sys0LiveMotionHook:
                             continue
                         if arm_name in msg or ("left" not in msg and "right" not in msg):
                             cur_a = self._sync_engine_state(st_ik, arm_name) if st_ik is not None else None
+                            cur_ang_a = self._extract_arm_angles_deg(st_ik, arm_name) if st_ik is not None else None
                             tgt_a = self._resolve_both_target_xyz(sp, cur_a)
                             h = None
                             if tgt_a is not None:
@@ -1601,6 +1701,7 @@ class Sys0LiveMotionHook:
                                     p_goal=np.asarray(tgt_a, dtype=np.float64),
                                     base_kwargs=sp,
                                     p_cur=np.asarray(cur_a, dtype=np.float64) if cur_a is not None else None,
+                                    cur_angles_deg=cur_ang_a,
                                 )
                                 if h:
                                     hints.append(f"({arm_name}) {h}")
@@ -1639,6 +1740,7 @@ class Sys0LiveMotionHook:
             except Exception:
                 pass
 
+            k4_leg1_executed = False
             l_xyz = self._resolve_both_target_xyz(left_spec, l_cur)
             r_xyz = self._resolve_both_target_xyz(right_spec, r_cur)
             if (
@@ -1688,6 +1790,7 @@ class Sys0LiveMotionHook:
                                 (),
                                 {"left": via_l, "right": via_r, "together": bool(kwargs.get("together", True))},
                             )
+                            k4_leg1_executed = True
                             res = raw_dispatch(
                                 "both",
                                 (),
@@ -1698,20 +1801,21 @@ class Sys0LiveMotionHook:
                     except Exception:
                         pass
 
-            # Prepare absolute resolved specs so `by=` is never double-applied after a partial leg.
+            # Prepare absolute resolved specs so `by=` is NEVER double-applied after a partial leg (`Bug 10`).
             fb_left = dict(left_spec)
             fb_right = dict(right_spec)
-            if l_xyz is not None and "xyz" not in fb_left:
+            if l_xyz is not None:
                 fb_left["xyz"] = l_xyz
                 fb_left.pop("by", None)
-            if r_xyz is not None and "xyz" not in fb_right:
+            if r_xyz is not None:
                 fb_right["xyz"] = r_xyz
                 fb_right.pop("by", None)
 
             # Wave-7 BiKC 35% time-phase stagger BEFORE full sequential fallback:
-            # advance the leading arm (longer travel) 35% first with grip stripped, then run `both()`.
+            # Skip if K=4 Leg 1 already moved the arms (`Bug 10`: never replay stale pre-Leg-1 stagger!).
             if (
-                self.cfg.enable_bimanual_stagger_recovery
+                not k4_leg1_executed
+                and self.cfg.enable_bimanual_stagger_recovery
                 and l_cur is not None
                 and r_cur is not None
                 and l_xyz is not None
