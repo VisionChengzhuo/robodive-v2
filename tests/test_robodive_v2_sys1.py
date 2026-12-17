@@ -1601,7 +1601,48 @@ def test_wave8_live_hook_checkpoint_tracker_carry_receptacle_and_async_silent_fi
     assert sig_carry is not None and sig_carry.anchor_id == "thing_2_plate"
     assert hook.telemetry_snapshot()["carry_receptacle_preempts"] == 1
 
-    # 4. Episode reset clears remote tracker memory (zero cross-episode leakage)
+    # 4. Episode reset clears ONLY this worker's UUID-namespaced track IDs (multi-worker shared-sidecar isolation!)
+    #    Two concurrent workers with identical `thing_1_obj` anchor IDs sharing one tracker MUST NOT collide or wipe each other.
+    reset_calls = []
+    live_tracks = {}
+
+    def _iso_init(track_id, rgb, *, init_uv=None, **kw):
+        live_tracks[track_id] = True
+        cx = int(round(init_uv[0])) if init_uv else 80
+        cy = int(round(init_uv[1])) if init_uv else 120
+        return _mk_circle(cx, cy), 0.96, 0.95
+
+    def _iso_step(track_id, rgb, *, frame_idx=1, **kw):
+        assert track_id in live_tracks, f"track {track_id} was wiped by another worker!"
+        return _mk_circle(state["cx"], state["cy"]), 0.95, 0.92
+
+    def _iso_reset(track_id):
+        reset_calls.append(track_id)
+        if track_id is None:
+            live_tracks.clear()
+        else:
+            live_tracks.pop(track_id, None)
+
+    shared_tracker = LocalCallableCheckpointTracker(_iso_init, _iso_step, _iso_reset)
+    hook_a = LiveSimSys1Hook(PureRGBMotionMonitor(), None, checkpoint_tracker=shared_tracker, enable_checkpoint_mask_tracker=True)
+    hook_b = LiveSimSys1Hook(PureRGBMotionMonitor(), None, checkpoint_tracker=shared_tracker, enable_checkpoint_mask_tracker=True)
+    for h_i in (hook_a, hook_b):
+        h_i.on_after_dispatch("measure", ("obj",), {}, SimpleNamespace(id=1, label="obj", found=True, center_xyz=p_obj, top=0.05), host=host, sim_step=1)
+        h_i.on_before_dispatch("goto", ((p_obj[0], p_obj[1], 0.12),), {}, host=host)
+    assert len(live_tracks) == 2
+    tid_a = hook_a._ckpt_track_meta["track_id"]
+    tid_b = hook_b._ckpt_track_meta["track_id"]
+    assert tid_a != tid_b and tid_a.endswith(":approach_thing_1_obj") and tid_b.endswith(":approach_thing_1_obj")
+    # Resetting worker A clears ONLY tid_a (never `reset_track(None)`), leaving worker B intact!
+    hook_a.reset_episode()
+    assert None not in reset_calls and tid_a in reset_calls and tid_b not in reset_calls
+    assert tid_a not in live_tracks and tid_b in live_tracks
+    state["cx"] = 230
+    obs_b, sig_b = hook_b.step_checkpoint_tracker_for_host(host, sim_step=9, generation=1)
+    assert obs_b is not None and obs_b.ok is True and sig_b is not None
+    hook_b.reset_episode()
+    assert len(live_tracks) == 0
+
     hook.reset_episode()
     assert state["resets"] >= 1 and hook.has_active_track() is False
     assert hook.telemetry_snapshot()["ckpt_tracker_inits"] == 0

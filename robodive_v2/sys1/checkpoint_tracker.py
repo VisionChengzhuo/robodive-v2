@@ -502,9 +502,14 @@ class Sam3TrackerHTTPClient:
                 reason=str(exc)[:120],
             )
 
-    def reset_track(self, track_id: Optional[str] = None) -> None:
+    def reset_track(self, track_id: Optional[str] = None, *, prefix: Optional[str] = None) -> None:
         try:
-            payload: Dict[str, Any] = {"track_id": str(track_id)} if track_id is not None else {"all": True}
+            if prefix:
+                payload: Dict[str, Any] = {"prefix": str(prefix)}
+            elif track_id is not None:
+                payload = {"track_id": str(track_id)}
+            else:
+                payload = {"all": True}
             self._request_json("POST", "/track/reset", payload)
         except Exception:
             pass

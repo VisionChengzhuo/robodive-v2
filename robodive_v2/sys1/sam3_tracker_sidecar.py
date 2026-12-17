@@ -98,6 +98,7 @@ class Sam3TrackerEngine:
         max_non_cond_mem: int = 6,
         max_obj_ptrs_keep: int = 16,
         occlusion_logit_thresh: float = 0.0,
+        stale_track_ttl_s: float = 600.0,
     ) -> None:
         import torch
         import torch.nn as nn
@@ -117,6 +118,7 @@ class Sam3TrackerEngine:
         self.max_non_cond_mem = max(1, int(max_non_cond_mem))
         self.max_obj_ptrs_keep = max(self.max_non_cond_mem, int(max_obj_ptrs_keep))
         self.occlusion_logit_thresh = float(occlusion_logit_thresh)
+        self.stale_track_ttl_s = max(30.0, float(stale_track_ttl_s))
         self.cache_cap = max(0, int(cache_images))
 
         model = build_sam3_image_model(
@@ -257,6 +259,11 @@ class Sam3TrackerEngine:
         )
         return (up[0, 0] > 0.0).cpu().numpy()
 
+    def _evict_stale_tracks_locked(self, now_ts: float) -> None:
+        cutoff = now_ts - self.stale_track_ttl_s
+        for tid in [k for k, st in self._tracks.items() if st.last_ts < cutoff]:
+            self._tracks.pop(tid, None)
+
     def init_track(
         self,
         track_id: str,
@@ -331,7 +338,9 @@ class Sam3TrackerEngine:
 
             st.output_dict["cond_frame_outputs"][0] = self._compact_mem_entry(out, keep_spatial_mem=True)
             st.next_frame_idx = 1
-            st.last_ts = time.monotonic()
+            now_ts = time.monotonic()
+            st.last_ts = now_ts
+            self._evict_stale_tracks_locked(now_ts)
             self._tracks[tid] = st
 
             mask_bool = self._decode_pred_mask(out["pred_masks"], h, w)
@@ -424,8 +433,14 @@ class Sam3TrackerEngine:
                 resp["mask_rle"] = mask_to_rle(mask_bool)
             return resp
 
-    def reset_track(self, track_id: Optional[str] = None) -> Dict[str, Any]:
+    def reset_track(self, track_id: Optional[str] = None, *, prefix: Optional[str] = None) -> Dict[str, Any]:
         with self._lock:
+            if prefix:
+                pfx = str(prefix)
+                matched = [k for k in self._tracks if k.startswith(pfx)]
+                for k in matched:
+                    self._tracks.pop(k, None)
+                return {"ok": True, "cleared": len(matched)}
             if track_id is None:
                 n = len(self._tracks)
                 self._tracks.clear()
@@ -525,8 +540,11 @@ def create_tracker_http_server(
                     self._send_json(HTTPStatus.OK, resp)
                     return
                 if path == "/track/reset":
-                    tid = None if body.get("all") else body.get("track_id")
-                    resp = engine.reset_track(None if tid is None else str(tid))
+                    if body.get("prefix"):
+                        resp = engine.reset_track(prefix=str(body["prefix"]))
+                    else:
+                        tid = None if body.get("all") else body.get("track_id")
+                        resp = engine.reset_track(None if tid is None else str(tid))
                     self._send_json(HTTPStatus.OK, resp)
                     return
                 self._send_json(HTTPStatus.NOT_FOUND, {"ok": False, "error": f"unknown POST {path}"})
