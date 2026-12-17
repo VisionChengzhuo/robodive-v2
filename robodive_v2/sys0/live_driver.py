@@ -44,12 +44,19 @@ class LiveMotionHookConfig:
     benchmark: str = "liberopro2"  # "liberopro2" | "robodojo"
     enable_segmented_preempt: bool = True
     enable_pre_commit_gate: bool = True
+    enable_pre_commit_chase: bool = True
     enable_d17_grasp_backoff: bool = True
     enable_bimanual_k4_recovery: bool = True
-    # Only segment long-range async_cruise moves >= 10cm (zero overhead on short/contact moves)
-    segment_min_trigger_m: float = 0.10
-    segment_length_m: float = 0.08
-    max_segments: int = 4
+    # Only segment very long horizontal async_cruise traverses >= 22cm (max 2 segments = at most 1
+    # midpoint settle stop!) so normal 10–21cm moves and vertical descents incur ZERO extra step tax!
+    segment_min_trigger_m: float = 0.22
+    segment_min_horiz_m: float = 0.035
+    segment_length_m: float = 0.14
+    max_segments: int = 2
+    # Vertical clearance lift during one-shot pre-close/pre-open chase (m)
+    chase_clearance_lift_m: float = 0.05
+    chase_min_disp_m: float = 0.025
+    chase_max_disp_m: float = 0.12
     # Cameras polled for pure-RGB mid-motion monitoring (never depth!)
     monitor_cams_liberopro2: Tuple[str, ...] = ("agentview",)
     monitor_cams_robodojo: Tuple[str, ...] = ("head",)
@@ -65,11 +72,15 @@ class Sys0LiveMotionHook:
         config: Optional[LiveMotionHookConfig] = None,
         on_rgb_frame_cb: Optional[Callable[[Dict[str, Any]], Tuple[Any, Optional[Any]]]] = None,
         is_commit_locked_fn: Optional[Callable[[], bool]] = None,
+        consume_pending_receipt_fn: Optional[Callable[[], Optional[Any]]] = None,
+        is_tracking_armed_fn: Optional[Callable[[], bool]] = None,
     ) -> None:
         self.engine = engine
         self.cfg = config if config is not None else LiveMotionHookConfig()
         self._on_rgb_frame_cb = on_rgb_frame_cb
         self._is_commit_locked_fn = is_commit_locked_fn
+        self._consume_pending_receipt_fn = consume_pending_receipt_fn
+        self._is_tracking_armed_fn = is_tracking_armed_fn
         self._frame_seq: int = 0
         self._lock = threading.Lock()
         self.stats: Dict[str, int] = {
@@ -77,6 +88,7 @@ class Sys0LiveMotionHook:
             "midmotion_rgb_polls": 0,
             "midmotion_hot_swaps": 0,
             "midmotion_aborts": 0,
+            "pre_commit_chase_swaps": 0,
             "pre_commit_intercepts": 0,
             "d17_backoffs": 0,
             "k4_recoveries": 0,
@@ -236,6 +248,7 @@ class Sys0LiveMotionHook:
         if (
             not self.cfg.enable_segmented_preempt
             or self._on_rgb_frame_cb is None
+            or (self._is_tracking_armed_fn is not None and not self._is_tracking_armed_fn())
             or bool(kwargs.get("dry_run", False))
             or bool(kwargs.get("contact", False))
             or bool(kwargs.get("gentle", False))
@@ -265,7 +278,13 @@ class Sys0LiveMotionHook:
             p_goal = p_goal + np.asarray([float(by[0]), float(by[1]), float(by[2])], dtype=np.float64)
 
         dist_m = float(np.linalg.norm(p_goal - p_cur))
-        if dist_m < self.cfg.segment_min_trigger_m or not np.all(np.isfinite(p_goal)):
+        horiz_m = float(math.hypot(float(p_goal[0] - p_cur[0]), float(p_goal[1] - p_cur[1])))
+        # Never split normal <22cm moves or pure vertical descents/lifts (avoids redundant settle stops!)
+        if (
+            dist_m < self.cfg.segment_min_trigger_m
+            or horiz_m < self.cfg.segment_min_horiz_m
+            or not np.all(np.isfinite(p_goal))
+        ):
             with dispatch_lock:
                 return raw_dispatch("goto", args, kwargs)
 
@@ -370,12 +389,86 @@ class Sys0LiveMotionHook:
             isinstance(opening, (int, float)) and float(opening) <= 0.05
         )
 
-        # Pre-Close / Pre-Open visual check BEFORE entering commit_lock
-        if self.cfg.enable_pre_commit_gate and self._on_rgb_frame_cb is not None:
-            receipt = self._poll_pure_rgb_monitor(raw_dispatch, dispatch_lock, arm=arm)
+        # Pre-Close / Pre-Open visual check BEFORE entering commit_lock:
+        # 1) First consume any fresh pending receipt caught by post-goto monitoring (so D01 right at
+        #    end of descent is never lost on a redundant still-frame poll!).
+        # 2) Otherwise poll one fresh pure-RGB frame right before committing.
+        chase_note = ""
+        if self.cfg.enable_pre_commit_gate and (
+            self._consume_pending_receipt_fn is not None or self._on_rgb_frame_cb is not None
+        ):
+            receipt = None
+            if self._consume_pending_receipt_fn is not None:
+                try:
+                    receipt = self._consume_pending_receipt_fn()
+                except Exception:
+                    receipt = None
+            if receipt is None and self._on_rgb_frame_cb is not None:
+                receipt = self._poll_pure_rgb_monitor(raw_dispatch, dispatch_lock, arm=arm)
+
             if receipt is not None and bool(getattr(receipt, "accepted", False)):
                 action_taken = str(getattr(receipt, "action_taken", "") or "")
-                if action_taken == "abort_replan":
+                res_goal = getattr(receipt, "residual_goal", None)
+
+                # Wave-2 One-Shot Pre-Close / Pre-Open Chase (D01 / D02 2.5–12cm shift):
+                # Re-align directly over the displaced target BEFORE closing/opening in the SAME call!
+                if (
+                    action_taken == "hot_swap"
+                    and self.cfg.enable_pre_commit_chase
+                    and res_goal is not None
+                    and len(res_goal) >= 2
+                ):
+                    try:
+                        with dispatch_lock:
+                            st_pre = raw_dispatch("state", (), {})
+                        cur_at = self._sync_engine_state(st_pre, arm)
+                        if cur_at is not None:
+                            nx, ny = float(res_goal[0]), float(res_goal[1])
+                            cx, cy, cz = float(cur_at[0]), float(cur_at[1]), float(cur_at[2])
+                            pdist = math.hypot(nx - cx, ny - cy)
+                            if (
+                                math.isfinite(pdist)
+                                and self.cfg.chase_min_disp_m <= pdist <= self.cfg.chase_max_disp_m
+                            ):
+                                z_clear = cz + float(self.cfg.chase_clearance_lift_m)
+                                self._call_goto_segment(
+                                    raw_dispatch,
+                                    dispatch_lock,
+                                    arm=arm,
+                                    seg_xyz=(cx, cy, z_clear),
+                                    base_kwargs={},
+                                )
+                                self._call_goto_segment(
+                                    raw_dispatch,
+                                    dispatch_lock,
+                                    arm=arm,
+                                    seg_xyz=(nx, ny, z_clear),
+                                    base_kwargs={},
+                                )
+                                self._call_goto_segment(
+                                    raw_dispatch,
+                                    dispatch_lock,
+                                    arm=arm,
+                                    seg_xyz=(nx, ny, cz),
+                                    base_kwargs={},
+                                )
+                                self.stats["pre_commit_chase_swaps"] += 1
+                                chase_note = (
+                                    f"[sys0_pre_commit_chase] shifted {pdist*100:.1f}cm to "
+                                    f"({nx:.3f}, {ny:.3f}, {cz:.3f}) before gripper({opening!r})"
+                                )
+                    except Exception:
+                        # Fail safe: abort close cleanly instead of closing on empty air
+                        self.stats["pre_commit_intercepts"] += 1
+                        with dispatch_lock:
+                            out = raw_dispatch("wait", (1,), {})
+                        if hasattr(out, "notes") and isinstance(out.notes, list):
+                            out.notes.append(
+                                f"[sys0_pre_commit_gate] chase unreachable before gripper({opening!r}); replan needed"
+                            )
+                        return out
+
+                elif action_taken == "abort_replan":
                     self.stats["pre_commit_intercepts"] += 1
                     # Return live state note cleanly instead of executing an irreversible miss/drop
                     with dispatch_lock:
@@ -388,6 +481,8 @@ class Sys0LiveMotionHook:
 
         with dispatch_lock:
             res = raw_dispatch("gripper", args, kwargs)
+        if chase_note and hasattr(res, "notes") and isinstance(res.notes, list):
+            res.notes.append(chase_note)
 
         # D17 consecutive grasp-failure backoff tracking
         if is_close and self.cfg.enable_d17_grasp_backoff:
