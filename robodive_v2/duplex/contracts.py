@@ -134,6 +134,7 @@ class DuplexConfig:
     enable_hysteresis_vision_window: bool = False
     prompt_profile: PromptProfile = "w5b_sweet"
     effort_routing_mode: EffortRoutingMode = "fixed"
+    effort_late_turn_frac: float = 0.50
     enable_prompt_cache_key: bool = False
     preserve_reasoning_output: bool = False
 

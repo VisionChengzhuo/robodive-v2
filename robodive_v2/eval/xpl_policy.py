@@ -74,6 +74,7 @@ def build_robodojo_integrated_config(cfg: Mapping[str, Any] | None = None) -> In
         eff_mode_raw = "fixed"
     if eff_mode_raw not in ("fixed", "adaptive_safe", "adaptive_fast", "adaptive_v2_safe"):
         raise ValueError(f"Invalid ROBODIVE_EFFORT_ROUTING_MODE={eff_mode_raw!r}")
+    late_turn_frac = float(_env_or_cfg(raw, "late_turn_frac", 0.50))
     enable_compound = _as_bool(_env_or_cfg(raw, "enable_compound_cell_prompt", True), True) and (
         prompt_profile != "off"
     )
@@ -102,6 +103,7 @@ def build_robodojo_integrated_config(cfg: Mapping[str, Any] | None = None) -> In
         enable_hysteresis_vision_window=enable_hysteresis,
         prompt_profile=prompt_profile,  # type: ignore[arg-type]
         effort_routing_mode=eff_mode_raw,  # type: ignore[arg-type]
+        effort_late_turn_frac=late_turn_frac,
         enable_prompt_cache_key=enable_cache_key,
         preserve_reasoning_output=preserve_reasoning,
         enable_sys1_jev_verify=_as_bool(_env_or_cfg(raw, "enable_sys1_jev_verify", False), False),

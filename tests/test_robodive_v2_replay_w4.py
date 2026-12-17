@@ -1052,6 +1052,68 @@ def test_wave8_phase2_opt_in_ablation_switches() -> None:
     for forbidden in ("book", "caddy", "bowl", "drawer", "libero", "robodojo", "target.ok"):
         assert forbidden not in add.lower()
 
+    # Phase-2 `--late-turn-frac`, `--enable-checkpoint-tracker`, `--checkpoint-tracker-url`,
+    # `--enable-carry-receptacle-tracking`: default OFF/0.50, strictly ignored in sync_baseline,
+    # and cleanly wired into `LiveSimSys1Hook` & `RoboDiveV2Runtime` in `robodive_v2`.
+    from robodive_v2.integrated import RoboDiveV2Runtime
+
+    assert a_def.effort_late_turn_frac == 0.50
+    assert a_def.enable_checkpoint_mask_tracker is False
+    assert a_def.checkpoint_tracker_url is None
+    assert a_def.enable_carry_receptacle_tracking is False
+
+    a_p2 = config_from_args(
+        ap.parse_args(
+            [
+                "--bench", "liberopro2", "--task", "t0", "--seed", "1", "--out", "/tmp/x",
+                "--late-turn-frac", "0.80",
+                "--enable-checkpoint-tracker",
+                "--checkpoint-tracker-url", "http://127.0.0.1:18771",
+                "--enable-carry-receptacle-tracking",
+            ]
+        )
+    )
+    assert a_p2.effort_late_turn_frac == 0.80
+    assert a_p2.to_duplex_config().effort_late_turn_frac == 0.80
+    assert a_p2.enable_checkpoint_mask_tracker is True
+    assert a_p2.checkpoint_tracker_url == "http://127.0.0.1:18771"
+    assert a_p2.enable_carry_receptacle_tracking is True
+
+    rt_p2 = RoboDiveV2Runtime(a_p2)
+    try:
+        assert rt_p2.live_sys1_hook.enable_checkpoint_mask_tracker is True
+        assert rt_p2.live_sys1_hook.enable_carry_receptacle_tracking is True
+        assert rt_p2.live_sys1_hook.checkpoint_tracker is not None
+        assert rt_p2.live_sys1_hook.checkpoint_tracker.base_url == "http://127.0.0.1:18771"
+        assert rt_p2.live_sys1_hook.checkpoint_tracker.timeout_s >= 0.5
+    finally:
+        rt_p2.close()
+
+    a_p2_sync = config_from_args(
+        ap.parse_args(
+            [
+                "--bench", "liberopro2", "--task", "t0", "--seed", "1", "--out", "/tmp/x",
+                "--mode", "sync_baseline",
+                "--enable-checkpoint-tracker",
+                "--checkpoint-tracker-url", "http://127.0.0.1:18771",
+                "--enable-carry-receptacle-tracking",
+            ]
+        )
+    )
+    rt_sync = RoboDiveV2Runtime(a_p2_sync)
+    try:
+        assert rt_sync.live_sys1_hook.enable_checkpoint_mask_tracker is False
+        assert rt_sync.live_sys1_hook.enable_carry_receptacle_tracking is False
+        assert rt_sync.live_sys1_hook.checkpoint_tracker is None
+        sw = a_p2_sync.metadata_dict()["switches"]
+        assert sw["checkpoint_mask_tracker"] is False and sw["carry_receptacle_tracking"] is False
+    finally:
+        rt_sync.close()
+
+    rd_ltf = build_robodojo_integrated_config({"robodive_late_turn_frac": "0.80"})
+    assert rd_ltf.effort_late_turn_frac == 0.80
+
+
 
 
 

@@ -126,12 +126,16 @@ class IntegratedConfig:
     enable_hysteresis_vision_window: bool = False
     prompt_profile: PromptProfile = "w5b_sweet"
     effort_routing_mode: EffortRoutingMode = "fixed"
+    effort_late_turn_frac: float = 0.50
     enable_prompt_cache_key: bool = False
     preserve_reasoning_output: bool = False
 
     # Independent System-1 / Perception ablation switches (advanced JEV OFF by default!)
     enable_sys1_jev_verify: bool = False
     enable_sys1_motion_monitor: bool = True
+    enable_checkpoint_mask_tracker: bool = False
+    checkpoint_tracker_url: Optional[str] = None
+    enable_carry_receptacle_tracking: bool = False
     enable_t3j_triangulation: bool = False
     enable_episode_thing_cache: bool = True
     enable_active_look_from: bool = False
@@ -181,6 +185,7 @@ class IntegratedConfig:
             enable_hysteresis_vision_window=is_v2 and self.enable_hysteresis_vision_window,
             prompt_profile=self.prompt_profile if is_v2 else "off",
             effort_routing_mode=self.effort_routing_mode if is_v2 else "fixed",
+            effort_late_turn_frac=float(self.effort_late_turn_frac),
             enable_prompt_cache_key=bool(self.enable_prompt_cache_key),
             preserve_reasoning_output=bool(self.preserve_reasoning_output),
             pinned_model=self.pinned_model,
@@ -259,6 +264,9 @@ class IntegratedConfig:
                 "hysteresis_vision_window": self.enable_hysteresis_vision_window,
                 "prompt_profile": self.prompt_profile if self.mode == "robodive_v2" else "off",
                 "effort_routing_mode": self.effort_routing_mode if self.mode == "robodive_v2" else "fixed",
+                "effort_late_turn_frac": float(self.effort_late_turn_frac),
+                "checkpoint_mask_tracker": bool(self.enable_checkpoint_mask_tracker and self.mode == "robodive_v2"),
+                "carry_receptacle_tracking": bool(self.enable_carry_receptacle_tracking and self.mode == "robodive_v2"),
                 "prompt_cache_key": bool(self.enable_prompt_cache_key),
                 "preserve_reasoning_output": bool(self.preserve_reasoning_output),
                 "sys1_jev_verify": self.enable_sys1_jev_verify,
@@ -643,6 +651,14 @@ class RoboDiveV2Runtime:
 
         self._last_live_receipt: Optional[DuplexPreemptReceipt] = None
         self._pending_pre_commit_receipt: Optional[Tuple[DuplexPreemptReceipt, float]] = None
+        self._ckpt_tracker: Any = None
+        if config.mode == "robodive_v2" and config.enable_checkpoint_mask_tracker and config.checkpoint_tracker_url:
+            from .sys1.checkpoint_tracker import Sam3TrackerHTTPClient
+
+            self._ckpt_tracker = Sam3TrackerHTTPClient(
+                base_url=str(config.checkpoint_tracker_url),
+                timeout_s=0.60,
+            )
         self.live_sys1_hook = LiveSimSys1Hook(
             self.motion_monitor,
             self.perception,
@@ -650,6 +666,9 @@ class RoboDiveV2Runtime:
             on_preempt=self._on_live_preempt,
             benchmark=config.benchmark,
             enable_motion_monitor=(config.mode == "robodive_v2" and config.enable_sys1_motion_monitor),
+            checkpoint_tracker=self._ckpt_tracker,
+            enable_checkpoint_mask_tracker=(config.mode == "robodive_v2" and config.enable_checkpoint_mask_tracker),
+            enable_carry_receptacle_tracking=(config.mode == "robodive_v2" and config.enable_carry_receptacle_tracking),
         )
 
         self.live_sys0_hook = Sys0LiveMotionHook(
@@ -872,6 +891,11 @@ class RoboDiveV2Runtime:
         self.perception.close()
         self.sys1_verifier.close()
         self.runner.double_buffer.close()
+        if self._ckpt_tracker is not None and hasattr(self._ckpt_tracker, "close"):
+            try:
+                self._ckpt_tracker.close()
+            except Exception:
+                pass
 
     def process_rgb_frame(
         self,
@@ -1045,6 +1069,10 @@ def build_arg_parser() -> argparse.ArgumentParser:
         choices=("off", "fixed", "adaptive_safe", "adaptive_fast", "adaptive_v2_safe"),
         help="rev 439 downward-only adaptive reasoning effort router (off/fixed = 100%% same-effort ablation; adaptive_v2_safe = cache-aware monotonic 2-tier; strictly fixed in sync_baseline)",
     )
+    ap.add_argument("--late-turn-frac", type=float, default=0.50, help="Fraction of max_turns where effort_router enters late-turn urgency (default 0.50; Phase-2 ablation e.g. 0.80)")
+    ap.add_argument("--enable-checkpoint-tracker", action="store_true", help="Phase-2 opt-in Sam3TrackerBase checkpoint mask tracker sidecar (default OFF)")
+    ap.add_argument("--checkpoint-tracker-url", default=None, help="Loopback URL for Sam3TrackerBase sidecar (e.g. http://127.0.0.1:18550)")
+    ap.add_argument("--enable-carry-receptacle-tracking", action="store_true", help="Phase-2 opt-in carry-phase receptacle shift tracking (default OFF)")
     ap.add_argument("--enable-prompt-cache-key", action="store_true")
     ap.add_argument(
         "--preserve-reasoning-output",
@@ -1080,6 +1108,10 @@ def config_from_args(args: argparse.Namespace) -> IntegratedConfig:
         enable_hysteresis_vision_window=bool(args.enable_hysteresis_window) and (not args.disable_hysteresis_window),
         prompt_profile=args.prompt_profile,
         effort_routing_mode=norm_eff_mode,
+        effort_late_turn_frac=float(args.late_turn_frac),
+        enable_checkpoint_mask_tracker=bool(args.enable_checkpoint_tracker),
+        checkpoint_tracker_url=(str(args.checkpoint_tracker_url).strip() if args.checkpoint_tracker_url else None),
+        enable_carry_receptacle_tracking=bool(args.enable_carry_receptacle_tracking),
         enable_prompt_cache_key=bool(args.enable_prompt_cache_key),
         preserve_reasoning_output=bool(args.preserve_reasoning_output),
         enable_sys1_jev_verify=bool(args.enable_jev),

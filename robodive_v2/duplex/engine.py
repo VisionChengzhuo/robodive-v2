@@ -2468,7 +2468,8 @@ class DuplexEpisodeRunner:
                     if (isinstance(step_now, int) and isinstance(step_lim, int) and step_lim > 0)
                     else None
                 )
-                late_turn_thresh = max(8, int(getattr(s, "max_turns", 20) * 0.5))
+                late_frac = max(0.35, min(0.95, float(getattr(self.cfg, "effort_late_turn_frac", 0.50))))
+                late_turn_thresh = max(8, int(getattr(s, "max_turns", 20) * late_frac))
                 low_budget_urg = bool(
                     (rem_steps is not None and rem_steps < 90) or (ep.turns >= late_turn_thresh)
                 )
