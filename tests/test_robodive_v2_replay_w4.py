@@ -1162,6 +1162,43 @@ def test_wave8_phase2_opt_in_ablation_switches() -> None:
     ok_xh_k2, eff_xh_k2, _ = r_xh.should_spawn_k2(12.0, holding_now=True, stream_done=False)
     assert ok_xh_k2 and eff_xh_k2 == "medium"
 
+    # Wave-8b Fix-A (#482/#483): PureVarSnapshotTracker + read-only variable/vector K=2 op resolution
+    # (strictly fail-closed on unknown vars / arbitrary function calls!)
+    from robodive_v2.duplex.stream_ast import PureVarSnapshotTracker, extract_cell_motion_ops
+    vt = PureVarSnapshotTracker()
+    vt.update_from_code(
+        "t = robot.measure('handle')\n"
+        "xy = (-0.25, 0.10)\n"
+        "z = 0.84\n"
+        "p_left = (*xy, z + 0.04)\n",
+        measured_targets={"a1": {"query": "handle", "center_xyz": (0.12, -0.08, 0.80)}},
+    )
+    ops_var = extract_cell_motion_ops(
+        "p_above = (t.center[0], t.center[1], t.center[2] + 0.10)\n"
+        "robot.goto('left', p_left)\n"
+        "robot.both(left=dict(xyz=p_above), right={'by': (0.0, 0.0, -0.05)})\n",
+        env_snapshot=vt.snapshot(),
+    )
+    assert len(ops_var) == 3
+    assert ops_var[0]["arm"] == "left" and abs(ops_var[0]["xyz"][2] - 0.88) < 1e-6
+    assert ops_var[1]["arm"] == "left" and abs(ops_var[1]["xyz"][2] - 0.90) < 1e-6
+    assert ops_var[2]["arm"] == "right" and ops_var[2]["by"] == (0.0, 0.0, -0.05)
+    # Strictly fail-closed on arbitrary function call or unknown variable!
+    assert extract_cell_motion_ops("robot.goto('left', mystery_fn(p_left))", env_snapshot=vt.snapshot()) == []
+    assert extract_cell_motion_ops("robot.goto('left', unknown_var)", env_snapshot=vt.snapshot()) == []
+
+    # Wave-8b Fix-B (#482/#483): xhigh long-episode backoff_stage decays after 2 clean cruise turns
+    # and raises permanent lock threshold to 6 (does NOT lock after 3 sporadic bumps!).
+    clean_xh = EffortRoutingContext(turn_index=3, measured_thing_count=2, holding_now=True)
+    bump_xh = EffortRoutingContext(turn_index=4, measured_thing_count=2, prev_hard_anomaly=True)
+    for _ in range(4):
+        assert r_xh.select_effort(bump_xh).effort == "xhigh"
+        # Wait out cooldown + re-enter cruise + 2 clean cruise turns to decay backoff_stage!
+        for _ in range(8):
+            r_xh.select_effort(clean_xh)
+    assert r_xh.select_effort(clean_xh).effort == "medium"
+
+
 
 
 

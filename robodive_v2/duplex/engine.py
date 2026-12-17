@@ -74,6 +74,7 @@ from .stream_ast import (
     encode_point_query,
     estimate_cell_goto_travel_m,
     estimate_cell_terminal_fk,
+    PureVarSnapshotTracker,
     extract_cell_motion_ops,
 )
 from .streaming_gateway import StreamingGatewayAdapter, StreamingReply
@@ -1342,6 +1343,7 @@ class DuplexEpisodeRunner:
         adapter = StreamingGatewayAdapter(None, config=self.cfg, clock=self._clock)
         frame_hub = LatestFrameHub(clock=self._clock)
         self._active_frame_hub = frame_hub
+        var_tracker = PureVarSnapshotTracker()
         disturbance_seen_in_turn = [False]
         inflight_ctx: Dict[str, Any] = {
             "call_id": "call_inflight_k2",
@@ -1351,6 +1353,7 @@ class DuplexEpisodeRunner:
             "consecutive_k2_swaps": 0,
             "get_partial_stdout": lambda: "",
             "active_executor": None,
+            "var_tracker": var_tracker,
         }
 
         def _get_tracked_3d_snapshot() -> Dict[str, Tuple[float, float, float]]:
@@ -1596,7 +1599,7 @@ class DuplexEpisodeRunner:
                         except Exception:
                             code_str = ""
                         break
-                parsed_ops = extract_cell_motion_ops(code_str)
+                parsed_ops = extract_cell_motion_ops(code_str, env_snapshot=var_tracker.snapshot())
                 return code_str, rep, parsed_ops
 
             honest_progress = 0.25 if interceptor.motion_in_flight else (0.15 if interceptor.saw_motion_in_cell else 0.10)
@@ -2449,6 +2452,13 @@ class DuplexEpisodeRunner:
                             turn_had_unlocalized_or_rough = True
                         turn_stdout_parts.append(text)
                         turn_code_len += len(k2_code or "")
+                        vt_k2 = inflight_ctx.get("var_tracker")
+                        if vt_k2 is not None and k2_code and not outcome.error:
+                            mt_raw2 = getattr(self.live_sys1_hook, "_measured_targets", None) if self.live_sys1_hook is not None else None
+                            vt_k2.update_from_code(
+                                k2_code,
+                                measured_targets=(mt_raw2 if isinstance(mt_raw2, Mapping) else None),
+                            )
                         turn_call_names.extend(str(c_rec.get("name") or "") for c_rec in outcome.calls)
                         ep.rec.cell(
                             cid,
@@ -2814,7 +2824,15 @@ class DuplexEpisodeRunner:
                         if _stdout_has_unlocalized_or_rough(text):
                             turn_had_unlocalized_or_rough = True
                         turn_stdout_parts.append(text)
-                        turn_code_len += len(ex.json_extractor.full_code or "")
+                        cell_full_code = ex.json_extractor.full_code or ""
+                        turn_code_len += len(cell_full_code)
+                        vt_ep = inflight_ctx.get("var_tracker")
+                        if vt_ep is not None and cell_full_code and not outcome.error:
+                            mt_raw = getattr(self.live_sys1_hook, "_measured_targets", None) if self.live_sys1_hook is not None else None
+                            vt_ep.update_from_code(
+                                cell_full_code,
+                                measured_targets=(mt_raw if isinstance(mt_raw, Mapping) else None),
+                            )
                         turn_call_names.extend(str(c.get("name") or "") for c in outcome.calls)
                         ep.rec.cell(
                             ex.cell_id,

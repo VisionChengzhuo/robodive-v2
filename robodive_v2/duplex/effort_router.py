@@ -295,11 +295,12 @@ class AdaptiveEffortRouter:
         self._short_code_streak = 0
         if self._phase == RouterPhase.CRUISE_DOWN:
             self._backoff_stage += 1
-        if lock_episode or self._backoff_stage >= 3:
+        max_stage = 6 if self.base_effort == "xhigh" else 3
+        if lock_episode or self._backoff_stage >= max_stage:
             self._phase = RouterPhase.LOCKED_BASE
         else:
             self._phase = RouterPhase.BASE_WARM
-            self._cooldown_left = 2 * self._backoff_stage  # 0 -> 2 -> 4 -> LOCKED_BASE
+            self._cooldown_left = min(4, 2 * self._backoff_stage)  # bounded cooldown
         return EffortDecision(effort=self.base_effort, reason=reason, escalated=True)
 
     def select_effort(self, ctx: EffortRoutingContext) -> EffortDecision:
@@ -426,8 +427,14 @@ class AdaptiveEffortRouter:
                     escalated=False,
                 )
 
-            # Monotonic dwell in CRUISE_DOWN (zero periodic ping-pong!)
+            # Monotonic dwell in CRUISE_DOWN (zero periodic ping-pong!);
+            # Wave-8b Fix-B (#482/#483): decay `_backoff_stage` after 2 consecutive clean cruise turns
+            # so long 20-30 turn episodes recover cleanly from sporadic early bumps instead of locking!
             if self._phase == RouterPhase.CRUISE_DOWN:
+                self._clean_streak += 1
+                if self._clean_streak >= 2 and self._backoff_stage > 0:
+                    self._backoff_stage = max(0, self._backoff_stage - 1)
+                    self._clean_streak = 0
                 return EffortDecision(effort=self.cruise_effort, reason="cruise_dwell_medium", escalated=False)
 
             if self._cooldown_left > 0:

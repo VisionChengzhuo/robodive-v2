@@ -16,7 +16,7 @@ from __future__ import annotations
 import ast
 from dataclasses import dataclass, field
 import re
-from typing import Callable, List, Literal, Optional, Sequence, Set, Tuple
+from typing import Any, Callable, Dict, List, Literal, Mapping, Optional, Sequence, Set, Tuple
 
 from .contracts import SafetyTier, mono_now
 
@@ -1266,35 +1266,290 @@ def validate_k2_draft_ast(code: str) -> Tuple[bool, str]:
     return True, "ok"
 
 
-def _eval_numeric_vec3(node: Optional[ast.AST]) -> Optional[Tuple[float, float, float]]:
-    if not isinstance(node, (ast.Tuple, ast.List)) or len(node.elts) < 3:
+_SAFE_ATTR_ALLOWLIST = frozenset({"center", "top", "xyz", "at", "center_xyz"})
+
+
+def _is_finite_num(v: Any) -> bool:
+    return isinstance(v, (int, float)) and not isinstance(v, bool) and (v == v) and abs(float(v)) != float("inf")
+
+
+def _to_vec_tuple(v: Any) -> Optional[Tuple[float, ...]]:
+    if isinstance(v, (tuple, list)) and 1 <= len(v) <= 6 and all(_is_finite_num(x) for x in v):
+        return tuple(float(x) for x in v)
+    return None
+
+
+def _eval_safe_expr(node: Optional[ast.AST], env: Mapping[str, Any], *, depth: int = 0) -> Any:
+    """Strictly side-effect-free pure-data AST evaluator (fail-closed -> returns None).
+
+    Allows ONLY finite numbers/strings/bools, read-only `env` lookups, tuple/list/dict/np.array
+    constructors, `(*xy, z)` starred unpacking, safe scalar/vector arithmetic (`+`, `-`, `*`, `/`),
+    constant subscripting, and allowlisted pure-geometry attribute access (`.center`/`.top`/`.xyz`/`.at`).
+    ANY arbitrary function call, unknown variable, or non-finite value returns `None`.
+    """
+    if node is None or depth > 12:
         return None
-    vals: List[float] = []
-    for elt in node.elts[:3]:
-        if isinstance(elt, ast.Constant) and isinstance(elt.value, (int, float)) and not isinstance(elt.value, bool):
-            vals.append(float(elt.value))
-        elif (
-            isinstance(elt, ast.UnaryOp)
-            and isinstance(elt.op, (ast.USub, ast.UAdd))
-            and isinstance(elt.operand, ast.Constant)
-            and isinstance(elt.operand.value, (int, float))
-            and not isinstance(elt.operand.value, bool)
-        ):
-            v = float(elt.operand.value)
-            vals.append(-v if isinstance(elt.op, ast.USub) else v)
-        else:
+    if isinstance(node, ast.Constant):
+        v = node.value
+        if isinstance(v, (bool, str)):
+            return v
+        if _is_finite_num(v):
+            return float(v)
+        return None
+    if isinstance(node, ast.Name):
+        return env.get(node.id)
+    if isinstance(node, ast.UnaryOp) and isinstance(node.op, (ast.USub, ast.UAdd)):
+        val = _eval_safe_expr(node.operand, env, depth=depth + 1)
+        if _is_finite_num(val):
+            return -float(val) if isinstance(node.op, ast.USub) else float(val)
+        vt = _to_vec_tuple(val)
+        if vt is not None:
+            return tuple(-x for x in vt) if isinstance(node.op, ast.USub) else vt
+        return None
+    if isinstance(node, ast.BinOp) and isinstance(node.op, (ast.Add, ast.Sub, ast.Mult, ast.Div)):
+        lv = _eval_safe_expr(node.left, env, depth=depth + 1)
+        rv = _eval_safe_expr(node.right, env, depth=depth + 1)
+        if lv is None or rv is None:
             return None
-    return (vals[0], vals[1], vals[2])
+        if _is_finite_num(lv) and _is_finite_num(rv):
+            a, b = float(lv), float(rv)
+            if isinstance(node.op, ast.Add):
+                out = a + b
+            elif isinstance(node.op, ast.Sub):
+                out = a - b
+            elif isinstance(node.op, ast.Mult):
+                out = a * b
+            else:
+                if abs(b) < 1e-12:
+                    return None
+                out = a / b
+            return out if _is_finite_num(out) else None
+        lvec, rvec = _to_vec_tuple(lv), _to_vec_tuple(rv)
+        if lvec is not None and rvec is not None and len(lvec) == len(rvec):
+            res: List[float] = []
+            for a, b in zip(lvec, rvec):
+                if isinstance(node.op, ast.Add):
+                    c = a + b
+                elif isinstance(node.op, ast.Sub):
+                    c = a - b
+                elif isinstance(node.op, ast.Mult):
+                    c = a * b
+                else:
+                    if abs(b) < 1e-12:
+                        return None
+                    c = a / b
+                if not _is_finite_num(c):
+                    return None
+                res.append(c)
+            return tuple(res)
+        if lvec is not None and _is_finite_num(rv) and isinstance(node.op, (ast.Mult, ast.Div, ast.Add, ast.Sub)):
+            b = float(rv)
+            if isinstance(node.op, ast.Div) and abs(b) < 1e-12:
+                return None
+            out_v = tuple(
+                (a + b) if isinstance(node.op, ast.Add) else
+                (a - b) if isinstance(node.op, ast.Sub) else
+                (a * b) if isinstance(node.op, ast.Mult) else (a / b)
+                for a in lvec
+            )
+            return out_v if all(_is_finite_num(x) for x in out_v) else None
+        if _is_finite_num(lv) and rvec is not None and isinstance(node.op, (ast.Mult, ast.Add)):
+            a = float(lv)
+            out_v = tuple((a + b) if isinstance(node.op, ast.Add) else (a * b) for b in rvec)
+            return out_v if all(_is_finite_num(x) for x in out_v) else None
+        return None
+    if isinstance(node, (ast.Tuple, ast.List)):
+        items: List[Any] = []
+        for elt in node.elts:
+            if isinstance(elt, ast.Starred):
+                sv = _eval_safe_expr(elt.value, env, depth=depth + 1)
+                if not isinstance(sv, (tuple, list)):
+                    return None
+                items.extend(sv)
+            else:
+                ev = _eval_safe_expr(elt, env, depth=depth + 1)
+                if ev is None:
+                    return None
+                items.append(ev)
+        return tuple(items)
+    if isinstance(node, ast.Dict):
+        out_d: Dict[str, Any] = {}
+        for k_n, v_n in zip(node.keys, node.values):
+            kv = _eval_safe_expr(k_n, env, depth=depth + 1)
+            vv = _eval_safe_expr(v_n, env, depth=depth + 1)
+            if not isinstance(kv, str) or vv is None:
+                return None
+            out_d[kv] = vv
+        return out_d
+    if isinstance(node, ast.Subscript):
+        base = _eval_safe_expr(node.value, env, depth=depth + 1)
+        if base is None:
+            return None
+        sl = node.slice
+        if isinstance(sl, ast.Slice):
+            lo = _eval_safe_expr(sl.lower, env, depth=depth + 1) if sl.lower is not None else None
+            hi = _eval_safe_expr(sl.upper, env, depth=depth + 1) if sl.upper is not None else None
+            st = _eval_safe_expr(sl.step, env, depth=depth + 1) if sl.step is not None else None
+            if (sl.lower is not None and not _is_finite_num(lo)) or (sl.upper is not None and not _is_finite_num(hi)) or (sl.step is not None and not _is_finite_num(st)):
+                return None
+            if isinstance(base, (tuple, list)):
+                return tuple(base[slice(int(lo) if lo is not None else None, int(hi) if hi is not None else None, int(st) if st is not None else None)])
+            return None
+        idx = _eval_safe_expr(sl, env, depth=depth + 1)
+        if isinstance(base, (tuple, list)) and _is_finite_num(idx):
+            i = int(idx)
+            if -len(base) <= i < len(base):
+                return base[i]
+            return None
+        if isinstance(base, Mapping) and isinstance(idx, str):
+            return base.get(idx)
+        return None
+    if isinstance(node, ast.Attribute):
+        if node.attr not in _SAFE_ATTR_ALLOWLIST:
+            return None
+        base = _eval_safe_expr(node.value, env, depth=depth + 1)
+        if isinstance(base, Mapping):
+            val = base.get(node.attr)
+            if val is None and node.attr in ("center", "xyz", "at"):
+                val = base.get("center_xyz") or base.get("center") or base.get("xyz")
+            return val
+        return None
+    if isinstance(node, ast.Call):
+        fn = node.func
+        if isinstance(fn, ast.Name) and fn.id in ("tuple", "list") and len(node.args) == 1 and not node.keywords:
+            v = _eval_safe_expr(node.args[0], env, depth=depth + 1)
+            return tuple(v) if isinstance(v, (tuple, list)) else None
+        if isinstance(fn, ast.Name) and fn.id == "dict" and not node.args:
+            out_d2: Dict[str, Any] = {}
+            for kw in node.keywords:
+                if not kw.arg:
+                    return None
+                vv = _eval_safe_expr(kw.value, env, depth=depth + 1)
+                if vv is not None:
+                    out_d2[kw.arg] = vv
+            return out_d2
+        if (
+            isinstance(fn, ast.Attribute)
+            and fn.attr in ("array", "asarray")
+            and isinstance(fn.value, ast.Name)
+            and fn.value.id in ("np", "numpy")
+            and len(node.args) >= 1
+        ):
+            v = _eval_safe_expr(node.args[0], env, depth=depth + 1)
+            return tuple(v) if isinstance(v, (tuple, list)) else None
+        return None
+    return None
 
 
-def _extract_dict_kw_spec(node: Optional[ast.AST]) -> Dict[str, Any]:
+def _eval_numeric_vec3(
+    node: Optional[ast.AST], env: Optional[Mapping[str, Any]] = None
+) -> Optional[Tuple[float, float, float]]:
+    val = _eval_safe_expr(node, env or {})
+    if isinstance(val, (tuple, list)) and len(val) >= 3 and all(_is_finite_num(x) for x in val[:3]):
+        return (float(val[0]), float(val[1]), float(val[2]))
+    return None
+
+
+def _bind_safe_target(target: ast.AST, value: Any, env: Dict[str, Any]) -> None:
+    if isinstance(target, ast.Name):
+        if value is None:
+            env.pop(target.id, None)
+        else:
+            env[target.id] = value
+    elif isinstance(target, (ast.Tuple, ast.List)):
+        if isinstance(value, (tuple, list)) and len(value) == len(target.elts):
+            for t_elt, v_elt in zip(target.elts, value):
+                _bind_safe_target(t_elt, v_elt, env)
+        else:
+            for t_elt in target.elts:
+                if isinstance(t_elt, ast.Name):
+                    env.pop(t_elt.id, None)
+
+
+def _apply_safe_assignments_from_stmts(
+    stmts: Sequence[ast.stmt],
+    env: Dict[str, Any],
+    *,
+    measured_targets: Optional[Mapping[str, Mapping[str, Any]]] = None,
+) -> None:
+    for st in stmts:
+        if isinstance(st, ast.Assign):
+            val: Any = None
+            # Map `t = robot.measure("query")` to live pure-RGB measured target dict if known
+            if (
+                measured_targets
+                and isinstance(st.value, ast.Call)
+                and isinstance(st.value.func, ast.Attribute)
+                and st.value.func.attr in ("measure", "find")
+                and st.value.args
+                and isinstance(st.value.args[0], ast.Constant)
+                and isinstance(st.value.args[0].value, str)
+            ):
+                q = st.value.args[0].value.strip().lower()
+                for _aid, rec in measured_targets.items():
+                    rq = str(rec.get("query") or "").strip().lower()
+                    if rq == q:
+                        cxyz = rec.get("center_xyz") or rec.get("center")
+                        if isinstance(cxyz, (list, tuple)) and len(cxyz) >= 3:
+                            ct = (float(cxyz[0]), float(cxyz[1]), float(cxyz[2]))
+                            txyz = rec.get("top_xyz") or rec.get("top")
+                            tt = (
+                                (float(txyz[0]), float(txyz[1]), float(txyz[2]))
+                                if isinstance(txyz, (list, tuple)) and len(txyz) >= 3
+                                else ct
+                            )
+                            val = {"center": ct, "center_xyz": ct, "top": tt, "xyz": ct}
+                            break
+            if val is None:
+                val = _eval_safe_expr(st.value, env)
+            for tgt in st.targets:
+                _bind_safe_target(tgt, val, env)
+        elif isinstance(st, ast.AnnAssign) and st.value is not None:
+            val = _eval_safe_expr(st.value, env)
+            _bind_safe_target(st.target, val, env)
+
+
+class PureVarSnapshotTracker:
+    """Single-episode read-only pure-data variable snapshot tracker for K=2 dry-run resolution.
+
+    Tracks ONLY pure scalar/vector/dict/measured-target assignments from executed cells via AST
+    (zero `eval`/`exec`, zero subprocess IPC, strictly reset at episode start).
+    """
+
+    def __init__(self) -> None:
+        self._env: Dict[str, Any] = {}
+
+    def reset(self) -> None:
+        self._env.clear()
+
+    def snapshot(self) -> Dict[str, Any]:
+        return dict(self._env)
+
+    def update_from_code(
+        self,
+        code: str,
+        *,
+        measured_targets: Optional[Mapping[str, Mapping[str, Any]]] = None,
+    ) -> None:
+        src = str(code or "").strip()
+        if not src:
+            return
+        try:
+            tree = ast.parse(src, "<var_snap>", "exec")
+        except SyntaxError:
+            return
+        _apply_safe_assignments_from_stmts(tree.body, self._env, measured_targets=measured_targets)
+
+
+def _extract_dict_kw_spec(node: Optional[ast.AST], env: Optional[Mapping[str, Any]] = None) -> Dict[str, Any]:
+    e = env or {}
     out: Dict[str, Any] = {}
     if isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and node.func.id == "dict":
         for kw in node.keywords:
             if not kw.arg:
                 continue
             if kw.arg in ("xyz", "by"):
-                vec = _eval_numeric_vec3(kw.value)
+                vec = _eval_numeric_vec3(kw.value, e)
                 if vec is not None:
                     out[kw.arg] = vec
             elif kw.arg in ("contact", "gentle", "dry_run") and isinstance(kw.value, ast.Constant):
@@ -1304,17 +1559,33 @@ def _extract_dict_kw_spec(node: Optional[ast.AST]) -> Dict[str, Any]:
             if isinstance(k_node, ast.Constant) and isinstance(k_node.value, str):
                 k = k_node.value
                 if k in ("xyz", "by"):
-                    vec = _eval_numeric_vec3(v_node)
+                    vec = _eval_numeric_vec3(v_node, e)
                     if vec is not None:
                         out[k] = vec
                 elif k in ("contact", "gentle", "dry_run") and isinstance(v_node, ast.Constant):
                     out[k] = bool(v_node.value)
+    else:
+        val = _eval_safe_expr(node, e)
+        if isinstance(val, Mapping):
+            for k in ("xyz", "by"):
+                vt = _to_vec_tuple(val.get(k))
+                if vt is not None and len(vt) >= 3:
+                    out[k] = (vt[0], vt[1], vt[2])
+            for k in ("contact", "gentle", "dry_run"):
+                if isinstance(val.get(k), bool):
+                    out[k] = bool(val[k])
     return out
 
 
-def extract_cell_motion_ops(code: str) -> List[Dict[str, Any]]:
-    """Extract statically verifiable literal `goto` / `both` motion ops for System-0 `dry_run_cell`.
+def extract_cell_motion_ops(
+    code: str,
+    *,
+    env_snapshot: Optional[Mapping[str, Any]] = None,
+) -> List[Dict[str, Any]]:
+    """Extract statically verifiable `goto` / `both` motion ops for System-0 `dry_run_cell`.
 
+    Supports both literal coordinates and read-only pure-data variable/arithmetic resolution via
+    `env_snapshot` + in-cell top-level assignments (strictly fail-closed on unknown vars / calls).
     Returns a list of `{"op_kind": "goto", "arm": ..., "xyz": ..., "by": ..., "contact": ..., "gentle": ...}`
     dicts (skips `dry_run=True` calls). If a cell only uses dynamic/opaque expressions that cannot
     be verified statically, returns `[]` so `Sys0ToDuplexBridge.dry_run_cell` fails closed.
@@ -1327,6 +1598,9 @@ def extract_cell_motion_ops(code: str) -> List[Dict[str, Any]]:
     except SyntaxError:
         return []
 
+    local_env: Dict[str, Any] = dict(env_snapshot) if env_snapshot else {}
+    _apply_safe_assignments_from_stmts(tree.body, local_env)
+
     ops: List[Dict[str, Any]] = []
     for node in ast.walk(tree):
         if not isinstance(node, ast.Call) or not isinstance(node.func, ast.Attribute):
@@ -1338,16 +1612,20 @@ def extract_cell_motion_ops(code: str) -> List[Dict[str, Any]]:
             if isinstance(dry_node, ast.Constant) and bool(dry_node.value):
                 continue
             arm: Optional[str] = None
-            xyz = _eval_numeric_vec3(kw_map.get("xyz"))
-            by = _eval_numeric_vec3(kw_map.get("by"))
-            if len(node.args) >= 2 and isinstance(node.args[0], ast.Constant) and isinstance(node.args[0].value, str):
-                arm = node.args[0].value.strip().lower()
-                if xyz is None:
-                    xyz = _eval_numeric_vec3(node.args[1])
+            xyz = _eval_numeric_vec3(kw_map.get("xyz"), local_env)
+            by = _eval_numeric_vec3(kw_map.get("by"), local_env)
+            if len(node.args) >= 2:
+                a0 = _eval_safe_expr(node.args[0], local_env)
+                if isinstance(a0, str):
+                    arm = a0.strip().lower()
+                    if xyz is None:
+                        xyz = _eval_numeric_vec3(node.args[1], local_env)
             elif len(node.args) >= 1 and xyz is None:
-                xyz = _eval_numeric_vec3(node.args[0])
-            if arm is None and isinstance(kw_map.get("arm"), ast.Constant) and isinstance(kw_map["arm"].value, str):
-                arm = kw_map["arm"].value.strip().lower()
+                xyz = _eval_numeric_vec3(node.args[0], local_env)
+            if arm is None and "arm" in kw_map:
+                a_kw = _eval_safe_expr(kw_map.get("arm"), local_env)
+                if isinstance(a_kw, str):
+                    arm = a_kw.strip().lower()
             if xyz is not None or by is not None:
                 entry: Dict[str, Any] = {
                     "op_kind": "goto",
@@ -1363,8 +1641,12 @@ def extract_cell_motion_ops(code: str) -> List[Dict[str, Any]]:
                 ops.append(entry)
         elif op == "both":
             kw_map = {kw.arg: kw.value for kw in node.keywords if kw.arg}
+            arm_nodes: Dict[str, Optional[ast.AST]] = {
+                "left": kw_map.get("left") if "left" in kw_map else (node.args[0] if len(node.args) >= 1 else None),
+                "right": kw_map.get("right") if "right" in kw_map else (node.args[1] if len(node.args) >= 2 else None),
+            }
             for arm_k in ("left", "right"):
-                spec = _extract_dict_kw_spec(kw_map.get(arm_k))
+                spec = _extract_dict_kw_spec(arm_nodes.get(arm_k), local_env)
                 if "xyz" in spec or "by" in spec:
                     entry = {
                         "op_kind": "goto",
