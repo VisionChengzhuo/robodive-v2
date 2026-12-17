@@ -594,3 +594,170 @@ class CompliantSeatedPlacePrimitive:
         if self._steps >= self.max_steps:
             return PrimitiveStepOutput(cmd, True, "max_steps", "step_budget_exhausted")
         return PrimitiveStepOutput(cmd, False, "running")
+
+
+class MinResistancePullPushPrimitive:
+    """Closed-loop object-agnostic articulated pull/push primitive with lateral unloading & anti-windup.
+
+    Targets constrained linear/hinged trajectories (e.g. high-damping slides/doors):
+    - Uses `classify_contact_force_decoupled` to deflect pull/push direction along minimum lateral
+      resistance (clamped to `max_deflection_deg` from `initial_axis`);
+    - Advances in bounded low-speed segments anchored to measured TCP (anti-windup);
+    - Detects slip/handle release via `is_holding=False` or displacement-direction cosine `< 0.50`;
+    - Early-exits cleanly on mechanical end-stops (`axial_endstop_force_n` + stalled progress) or
+      returns a safe retreat-lift waypoint on blockage so step budgets are never exhausted.
+    """
+
+    def __init__(
+        self,
+        start_pose: Sequence[float],
+        initial_axis: Sequence[float],
+        *,
+        target_travel_m: float = 0.14,
+        segment_step_m: float = 0.035,
+        lateral_gain_rad_per_n: float = 0.015,
+        max_deflection_deg: float = 25.0,
+        axial_endstop_force_n: float = 22.0,
+        lateral_limit_n: float = DEFAULT_LATERAL_COLLISION_LIMIT_N,
+        slip_cos_thresh: float = 0.50,
+        min_progress_m: float = 0.002,
+        anti_windup_ticks: int = 3,
+        retreat_lift_m: float = 0.025,
+        max_steps: int = 60,
+    ) -> None:
+        self.start_pose = np.asarray(start_pose, dtype=np.float64).reshape(6).copy()
+        u0 = np.asarray(initial_axis, dtype=np.float64).reshape(3)
+        self.initial_axis = u0 / max(1e-9, float(np.linalg.norm(u0)))
+        self.cur_axis = self.initial_axis.copy()
+        self.target_travel_m = max(0.01, float(target_travel_m))
+        self.segment_step_m = max(0.005, float(segment_step_m))
+        self.lateral_gain_rad_per_n = max(0.0, float(lateral_gain_rad_per_n))
+        self.max_deflection_rad = math.radians(max(1.0, float(max_deflection_deg)))
+        self.axial_endstop_force_n = float(axial_endstop_force_n)
+        self.lateral_limit_n = float(lateral_limit_n)
+        self.slip_cos_thresh = float(slip_cos_thresh)
+        self.min_progress_m = float(min_progress_m)
+        self.anti_windup_ticks = max(2, int(anti_windup_ticks))
+        self.retreat_lift_m = float(retreat_lift_m)
+        self.max_steps = max(1, int(max_steps))
+
+        self._steps = 0
+        self._prev_meas: Optional[np.ndarray] = None
+        self._stall_streak = 0
+        self._endstop_streak = 0
+        self._slip_cos_streak = 0
+
+    def _steer_axis_minimum_resistance(self, ext_force: np.ndarray) -> float:
+        """Steer `self.cur_axis` gently in the direction of lateral force to unload rail binding."""
+        u = self.cur_axis
+        f_lat_vec = ext_force - float(np.dot(ext_force, u)) * u
+        f_lat_norm = float(np.linalg.norm(f_lat_vec))
+        if f_lat_norm < 1.5 or self.lateral_gain_rad_per_n <= 0.0:
+            return 0.0
+        step_ang = min(math.radians(6.0), self.lateral_gain_rad_per_n * f_lat_norm)
+        u_cand = u + step_ang * (f_lat_vec / f_lat_norm)
+        u_cand = u_cand / max(1e-9, float(np.linalg.norm(u_cand)))
+        cos_tot = float(np.clip(np.dot(u_cand, self.initial_axis), -1.0, 1.0))
+        tot_ang = math.acos(cos_tot)
+        if tot_ang > self.max_deflection_rad:
+            perp = u_cand - cos_tot * self.initial_axis
+            perp_n = float(np.linalg.norm(perp))
+            if perp_n > 1e-9:
+                u_cand = (
+                    math.cos(self.max_deflection_rad) * self.initial_axis
+                    + math.sin(self.max_deflection_rad) * (perp / perp_n)
+                )
+        self.cur_axis = u_cand / max(1e-9, float(np.linalg.norm(u_cand)))
+        return math.degrees(math.acos(float(np.clip(np.dot(self.cur_axis, self.initial_axis), -1.0, 1.0))))
+
+    def step(
+        self,
+        meas_tcp_pose: Sequence[float],
+        ext_force: Sequence[float],
+        *,
+        is_holding: bool = True,
+    ) -> PrimitiveStepOutput:
+        self._steps += 1
+        meas = np.asarray(meas_tcp_pose, dtype=np.float64).reshape(6)
+        f_vec = np.asarray(ext_force, dtype=np.float64).reshape(3)
+        cmd = meas.copy()
+        cmd[3:6] = self.start_pose[3:6]
+
+        if not is_holding:
+            cmd[:3] = meas[:3] - 0.04 * self.cur_axis + np.array([0.0, 0.0, self.retreat_lift_m])
+            return PrimitiveStepOutput(cmd, True, "aborted_slip", "grip_lost_during_pull_push")
+
+        traveled = float(np.dot(meas[:3] - self.start_pose[:3], self.initial_axis))
+        if traveled >= self.target_travel_m - 1e-3:
+            return PrimitiveStepOutput(cmd, True, "succeeded", f"travel_complete:{traveled*100:.1f}cm")
+
+        dp_m = 0.0
+        if self._prev_meas is not None:
+            dp = meas[:3] - self._prev_meas[:3]
+            dp_m = float(np.linalg.norm(dp))
+            if dp_m >= 0.003:
+                cos_dir = float(np.dot(dp / dp_m, self.cur_axis))
+                if cos_dir < self.slip_cos_thresh:
+                    self._slip_cos_streak += 1
+                    if self._slip_cos_streak >= 2:
+                        cmd[:3] = meas[:3] - 0.04 * self.cur_axis + np.array([0.0, 0.0, self.retreat_lift_m])
+                        return PrimitiveStepOutput(
+                            cmd,
+                            True,
+                            "aborted_slip",
+                            f"direction_slip_cos={cos_dir:.2f}<{self.slip_cos_thresh:.2f}",
+                        )
+                else:
+                    self._slip_cos_streak = 0
+        self._prev_meas = meas.copy()
+
+        fd = classify_contact_force_decoupled(
+            f_vec,
+            self.cur_axis,
+            is_contact_phase=True,
+            axial_limit_n=max(DEFAULT_AXIAL_CONTACT_LIMIT_N, self.axial_endstop_force_n * 1.4),
+            lateral_limit_n=self.lateral_limit_n,
+        )
+        defl_deg = self._steer_axis_minimum_resistance(f_vec)
+
+        if fd.status == "lateral_collision" and fd.lateral_force_n >= self.lateral_limit_n * 1.35:
+            cmd[:3] = meas[:3] - 0.02 * self.cur_axis + np.array([0.0, 0.0, self.retreat_lift_m])
+            return PrimitiveStepOutput(cmd, True, "aborted_lateral", f"lateral_overload={fd.lateral_force_n:.1f}N")
+
+        if self._steps >= 2 and dp_m < self.min_progress_m:
+            if fd.axial_force_n >= self.axial_endstop_force_n and traveled >= 0.02:
+                self._endstop_streak += 1
+                if self._endstop_streak >= 2:
+                    return PrimitiveStepOutput(
+                        cmd,
+                        True,
+                        "end_stop_reached",
+                        f"end_stop(axial={fd.axial_force_n:.1f}N,travel={traveled*100:.1f}cm)",
+                    )
+            else:
+                self._endstop_streak = 0
+            self._stall_streak += 1
+            if self._stall_streak >= self.anti_windup_ticks:
+                cmd[:3] = meas[:3] - 0.02 * self.cur_axis + np.array([0.0, 0.0, self.retreat_lift_m])
+                return PrimitiveStepOutput(
+                    cmd,
+                    True,
+                    "aborted_stalled",
+                    f"anti_windup_stall(ticks={self._stall_streak},defl={defl_deg:.1f}deg)",
+                )
+        else:
+            self._stall_streak = 0
+            self._endstop_streak = 0
+
+        if self._steps >= self.max_steps:
+            return PrimitiveStepOutput(cmd, True, "max_steps", f"travel={traveled*100:.1f}cm")
+
+        remaining = max(0.0, self.target_travel_m - traveled)
+        step_dist = min(self.segment_step_m, remaining)
+        cmd[:3] = meas[:3] + step_dist * self.cur_axis
+        return PrimitiveStepOutput(
+            cmd,
+            False,
+            "running",
+            f"travel={traveled*100:.1f}cm,defl={defl_deg:.1f}deg",
+        )

@@ -36,7 +36,7 @@ import numpy as np
 
 from .contracts import PreemptReceipt, PreemptSignal
 from .engine import Sys0ControlEngine
-from .otg import euler_xyz_to_mat, mat_to_euler_xyz
+from .otg import euler_xyz_to_mat, mat_to_euler_xyz, prune_backward_waypoints
 
 
 @dataclass(frozen=True)
@@ -70,6 +70,22 @@ class LiveMotionHookConfig:
     blocked_inventory_ang_bucket_rad: float = 0.10
     enable_wrist_headroom_hint: bool = True
     wrist_headroom_warn_rad: float = 0.65
+    # Wave-7: empty-hand NotExecuted same-turn yaw+/-180 auto-retry, BiKC 35% time-phase stagger
+    # before sequential fallback, ReKep dropped path-invariant abort, and RoboLive altitude-hold air re-align.
+    enable_empty_yaw_flip_retry: bool = True
+    enable_bimanual_stagger_recovery: bool = True
+    bimanual_stagger_frac: float = 0.35
+    enable_rekep_drop_invariant_abort: bool = True
+    enable_air_realign_hotswap: bool = True
+    # Wave-7 pure-FK low-altitude large wrist reorientation clearance lift (0 triggers on top-down grasps).
+    enable_low_wrist_reorient_clearance: bool = True
+    low_wrist_max_z_m: float = 0.24
+    low_wrist_min_horiz_m: float = 0.06
+    low_wrist_min_dpitch_deg: float = 35.0
+    low_wrist_min_droll_deg: float = 45.0
+    low_wrist_lift_dz_m: float = 0.10
+    low_wrist_distal_r_xy_m: float = 0.74
+    low_wrist_distal_z_cap_m: float = 0.22
     corridor_cluster_xy_m: float = 0.05
     corridor_min_repeats: int = 2
     loaded_lift_speed_mps: float = 0.14
@@ -284,6 +300,7 @@ class Sys0LiveMotionHook:
         is_tracking_armed_fn: Optional[Callable[[], bool]] = None,
         get_frame_id_fn: Optional[Callable[[], int]] = None,
         get_support_surface_z_fn: Optional[Callable[[Tuple[float, float]], Optional[float]]] = None,
+        is_dynamic_motion_detected_fn: Optional[Callable[[], bool]] = None,
     ) -> None:
         self.engine = engine
         self.cfg = config if config is not None else LiveMotionHookConfig()
@@ -293,6 +310,8 @@ class Sys0LiveMotionHook:
         self._is_tracking_armed_fn = is_tracking_armed_fn
         self._get_frame_id_fn = get_frame_id_fn
         self._get_support_surface_z_fn = get_support_surface_z_fn
+        self._is_dynamic_motion_detected_fn = is_dynamic_motion_detected_fn
+        self._pending_cell_abort_reason: Optional[str] = None
         self._frame_seq: int = 0
         self._generation: int = 0
         self._lock = threading.Lock()
@@ -300,6 +319,7 @@ class Sys0LiveMotionHook:
         # within 3.5cm of an already-guarded pose, obey System-2 immediately (never loop/deadlock!).
         self._last_pre_close_xy_by_arm: Dict[str, Tuple[float, float]] = {}
         self._last_release_floor_xy_by_arm: Dict[str, Tuple[float, float]] = {}
+        self._last_safe_tcp_by_arm: Dict[str, Tuple[float, float, float]] = {}
         self.corridor_tracker = RepeatedCorridorObstructionTracker(
             cluster_xy_m=self.cfg.corridor_cluster_xy_m,
             min_repeats=self.cfg.corridor_min_repeats,
@@ -327,6 +347,11 @@ class Sys0LiveMotionHook:
             "blocked_inventory_notes": 0,
             "wrist_headroom_notes": 0,
             "yaw_flip_probes_ok": 0,
+            "yaw_flip_auto_retries": 0,
+            "k4_stagger_recoveries": 0,
+            "rekep_invariant_aborts": 0,
+            "air_realign_hotswaps": 0,
+            "low_wrist_clearance_lifts": 0,
         }
 
     def reset_episode(self) -> None:
@@ -334,13 +359,33 @@ class Sys0LiveMotionHook:
         with self._lock:
             self._frame_seq = 0
             self._generation = 0
+            self._pending_cell_abort_reason = None
             self._last_pre_close_xy_by_arm.clear()
             self._last_release_floor_xy_by_arm.clear()
+            self._last_safe_tcp_by_arm.clear()
             self.corridor_tracker.reset()
             self.blocked_inventory.reset()
             self.engine.preempt_engine.reset()
             for k in self.stats:
                 self.stats[k] = 0
+
+    def consume_cell_abort_reason(self) -> Optional[str]:
+        """Pop any latched ReKep path-invariant abort reason for `@duplex-core` cell cancellation."""
+        with self._lock:
+            reason = self._pending_cell_abort_reason
+            self._pending_cell_abort_reason = None
+            return reason
+
+    def _should_segment_goto(self) -> bool:
+        """Enable 1-midpoint dynamic preemption ONLY when explicitly enabled or Sys1 flags dynamic motion."""
+        if self.cfg.enable_segmented_preempt:
+            return True
+        if self._is_dynamic_motion_detected_fn is not None:
+            try:
+                return bool(self._is_dynamic_motion_detected_fn())
+            except Exception:
+                return False
+        return False
 
     def on_generation_change(self, generation: int) -> None:
         """Synchronize Sys0 preemption epoch with Duplex / Sys1 monotonic generation."""
@@ -390,13 +435,46 @@ class Sys0LiveMotionHook:
         return None
 
     @staticmethod
+    def _extract_arm_angles_deg(state_obj: Any, arm: str) -> Optional[Tuple[float, float, float]]:
+        """Extract current `(pitch_deg, yaw_deg, roll_deg)` from HexaShell LIBERO or RoboDojo State."""
+        if state_obj is None:
+            return None
+        if isinstance(state_obj, Mapping):
+            sub = state_obj.get(arm, state_obj)
+            ang = sub.get("angles") if isinstance(sub, Mapping) else None
+        else:
+            sub = getattr(state_obj, arm, None) if arm in ("left", "right") else None
+            target = sub if sub is not None else state_obj
+            ang = getattr(target, "angles", None)
+        if ang is not None and len(ang) >= 3:
+            p, y, r = float(ang[0]), float(ang[1]), float(ang[2])
+            if math.isfinite(p) and math.isfinite(y) and math.isfinite(r):
+                return (p, y, r)
+        return None
+
+    @staticmethod
     def _extract_holding(state_obj: Any, arm: str) -> Optional[bool]:
         if state_obj is None:
             return None
         sub = getattr(state_obj, arm, None) if arm in ("left", "right") else None
         target = sub if sub is not None else state_obj
         h = getattr(target, "holding", None)
-        return None if h is None else bool(h)
+        if h is True:
+            return True
+        if h is False:
+            # Thin-object holding guard: if fingers were commanded closed (goal<=0.05) and stayed
+            # partially separated (0.01 <= gripper < 0.90), treat as holding thin handle/utensil!
+            goal = getattr(target, "goal", None)
+            grip = getattr(target, "gripper", None)
+            if (
+                isinstance(goal, (int, float))
+                and isinstance(grip, (int, float))
+                and float(goal) <= 0.05
+                and 0.01 <= float(grip) < 0.90
+            ):
+                return True
+            return False
+        return None
 
     @staticmethod
     def _extract_step(state_obj: Any) -> int:
@@ -571,6 +649,15 @@ class Sys0LiveMotionHook:
     ) -> Any:
         if move_obj is None:
             return move_obj
+        notes_list = move_obj.notes if (hasattr(move_obj, "notes") and isinstance(move_obj.notes, list)) else None
+        if self.cfg.enable_rekep_drop_invariant_abort and bool(getattr(move_obj, "dropped", False)):
+            with self._lock:
+                self._pending_cell_abort_reason = f"rekep_drop_invariant:{arm}"
+            self.stats["rekep_invariant_aborts"] += 1
+            if notes_list is not None:
+                notes_list.append(
+                    "[sys0_invariant_abort] object dropped during motion; aborting current cell for immediate recovery"
+                )
         blocked = bool(getattr(move_obj, "blocked", False))
         reached = getattr(move_obj, "reached", True)
         err_mm = float(getattr(move_obj, "err_mm", 0.0) or 0.0)
@@ -579,9 +666,16 @@ class Sys0LiveMotionHook:
         if not is_obstructed:
             # Healthy move: reset stagnation streak in <0.01ms with 0 bytes added!
             self.blocked_inventory.record_progress(arm)
+            at_ok = getattr(move_obj, "at", None)
+            if at_ok is not None and len(at_ok) >= 3:
+                try:
+                    sx, sy, sz = float(at_ok[0]), float(at_ok[1]), float(at_ok[2])
+                    if math.isfinite(sx) and math.isfinite(sy) and math.isfinite(sz):
+                        self._last_safe_tcp_by_arm[str(arm)] = (sx, sy, sz)
+                except Exception:
+                    pass
             return move_obj
 
-        notes_list = move_obj.notes if (hasattr(move_obj, "notes") and isinstance(move_obj.notes, list)) else None
         if self.cfg.enable_corridor_obstruction_guard:
             note = self.corridor_tracker.observe_move(arm, move_obj, target_xyz=target_xyz)
             if note and notes_list is not None:
@@ -643,11 +737,14 @@ class Sys0LiveMotionHook:
         arm: str,
         p_goal: np.ndarray,
         base_kwargs: Mapping[str, Any],
+        p_cur: Optional[np.ndarray] = None,
     ) -> Optional[str]:
-        """Probe up to 5 zero-step `dry_run=True` nearby alternatives on `NotExecuted` (<5ms).
+        """Probe fast zero-step `dry_run=True` nearby alternatives on `NotExecuted` (<5ms).
 
         Includes empty-hand Rz(pi) parallel-jaw symmetry (`yaw±180°`) FIRST when not holding
-        (strictly on `NotExecuted`, NEVER hijacking reachable `0°` grasps per T5n-RD1a).
+        (strictly on `NotExecuted`, NEVER hijacking reachable `0°` grasps per T5n-RD1a),
+        approach-axis retract probes `[-1.5cm, -3.0cm]`, pitch sweep `[65, 45, 30, 0]`,
+        and `z+4cm` / `z-3cm` / `retract+4cm`.
         """
         if not self.cfg.enable_ik_unreachable_hint:
             return None
@@ -663,11 +760,31 @@ class Sys0LiveMotionHook:
             yaw_base = 0.0 if cur_yaw is None else float(cur_yaw)
             yaw_flip = ((yaw_base + 180.0 + 180.0) % 360.0) - 180.0
             probes.append((f"yaw={yaw_flip:.0f}(Rz180)", (gx, gy, gz), None if cur_pitch is None else float(cur_pitch), yaw_flip))
+        # RoboCodeX approach-axis retract probes [-1.5cm, -3.0cm] along -u
+        if p_cur is not None and len(p_cur) >= 3:
+            d_vec = p_goal[:3] - np.asarray(p_cur[:3], dtype=np.float64)
+            d_norm = float(np.linalg.norm(d_vec))
+            if math.isfinite(d_norm) and d_norm >= 0.04:
+                u_app = d_vec / d_norm
+                for back_m, lbl in ((0.015, "approach-1.5cm"), (0.030, "approach-3.0cm")):
+                    pb = p_goal[:3] - back_m * u_app
+                    probes.append(
+                        (
+                            lbl,
+                            (float(pb[0]), float(pb[1]), float(pb[2])),
+                            None if cur_pitch is None else float(cur_pitch),
+                            None,
+                        )
+                    )
         probes.extend(
             [
                 ("pitch=65", (gx, gy, gz), 65.0, None),
                 ("pitch=45", (gx, gy, gz), 45.0, None),
+                ("pitch=30", (gx, gy, gz), 30.0, None),
+                ("pitch=0", (gx, gy, gz), 0.0, None),
                 ("z+4cm", (gx, gy, gz + 0.04), None if cur_pitch is None else float(cur_pitch), None),
+                ("z-3cm", (gx, gy, gz - 0.03), None if cur_pitch is None else float(cur_pitch), None),
+                ("z-6cm", (gx, gy, gz - 0.06), None if cur_pitch is None else float(cur_pitch), None),
                 ("retract+4cm", (gx * 0.88, gy * 0.88, gz + 0.04), 65.0, None),
             ]
         )
@@ -679,7 +796,9 @@ class Sys0LiveMotionHook:
                 and probe_pitch is not None
                 and abs(float(cur_pitch) - probe_pitch) < 5.0
                 and "z+" not in label
+                and "z-" not in label
                 and "retract" not in label
+                and "approach-" not in label
             ):
                 continue
             kw = dict(base_kwargs)
@@ -724,21 +843,30 @@ class Sys0LiveMotionHook:
                 return raw_dispatch("goto", args, kwargs)
 
         arm, xyz, by, kw = self._parse_goto_signature(args, kwargs)
+        want_segment = self._should_segment_goto() and self.cfg.benchmark != "robodojo"
         cur_at: Optional[Tuple[float, float, float]] = None
-        if self.cfg.enable_loaded_lift_soft_breakaway or (
-            self.cfg.enable_segmented_preempt and self.cfg.benchmark != "robodojo"
+        cur_angles_deg: Optional[Tuple[float, float, float]] = None
+        if (
+            self.cfg.enable_loaded_lift_soft_breakaway
+            or want_segment
+            or (self.cfg.enable_low_wrist_reorient_clearance and self.cfg.benchmark != "robodojo")
         ):
             try:
                 with dispatch_lock:
                     st0 = raw_dispatch("state", (), {})
                 cur_at = self._sync_engine_state(st0, arm)
+                cur_angles_deg = self._extract_arm_angles_deg(st0, arm)
             except Exception:
                 cur_at = None
+                cur_angles_deg = None
 
+        p_cur_est: Optional[np.ndarray] = None
         p_goal_est: Optional[np.ndarray] = None
         eff_kwargs = kwargs
+        eff_args = args
         if cur_at is not None:
             p_cur = np.asarray(cur_at, dtype=np.float64)
+            p_cur_est = p_cur
             p_goal = (
                 np.asarray([float(xyz[0]), float(xyz[1]), float(xyz[2])], dtype=np.float64)
                 if xyz is not None
@@ -751,21 +879,108 @@ class Sys0LiveMotionHook:
                 eff_kwargs = self._maybe_apply_loaded_lift_soft_ramp(arm, p_cur, p_goal, kwargs)
                 kw = dict(eff_kwargs)
 
-        # On RoboDojo, HexaShell `motion=v2` relies on an uninterrupted trapezoidal cruise profile
-        # across the table (chopping adds ramp+settle tax with zero dynamic-teleport benefit).
+        # Wave-7 Pure-FK Low-Altitude Large Wrist Reorientation Clearance Lift (0 triggers on top-down grasps):
+        # When TCP is low (<=24cm) and a single non-contact goto combines horizontal travel (>=6cm) with
+        # large wrist reorientation (|dpitch|>35deg or |droll|>45deg), lift vertically in-place first
+        # (preserving current wrist angles; distal r_xy>0.74m capped at z<=0.22m to prevent elbow lock)
+        # before rotating wrist and traversing horizontally.
+        low_wrist_lift_steps = 0
+        low_wrist_lift_note: Optional[str] = None
         if (
-            not self.cfg.enable_segmented_preempt
-            or self.cfg.benchmark == "robodojo"
-            or self._on_rgb_frame_cb is None
-            or (self._is_tracking_armed_fn is not None and not self._is_tracking_armed_fn())
-            or bool(eff_kwargs.get("contact", False))
-            or bool(eff_kwargs.get("gentle", False))
-            or cur_at is None
-            or p_goal_est is None
+            self.cfg.enable_low_wrist_reorient_clearance
+            and self.cfg.benchmark != "robodojo"
+            and cur_at is not None
+            and cur_angles_deg is not None
+            and p_cur_est is not None
+            and p_goal_est is not None
+            and not bool(eff_kwargs.get("contact", False))
+            and not bool(eff_kwargs.get("gentle", False))
         ):
+            cur_p, cur_y, cur_r = cur_angles_deg
+            tgt_p = float(kw["pitch"]) if kw.get("pitch") is not None else cur_p
+            tgt_r = float(kw["roll"]) if kw.get("roll") is not None else cur_r
+            dp_deg = abs(((tgt_p - cur_p + 180.0) % 360.0) - 180.0)
+            dr_deg = abs(((tgt_r - cur_r + 180.0) % 360.0) - 180.0)
+            horiz_pre = float(math.hypot(float(p_goal_est[0] - p_cur_est[0]), float(p_goal_est[1] - p_cur_est[1])))
+            if (
+                float(p_cur_est[2]) <= float(self.cfg.low_wrist_max_z_m)
+                and horiz_pre >= float(self.cfg.low_wrist_min_horiz_m)
+                and (
+                    dp_deg > float(self.cfg.low_wrist_min_dpitch_deg)
+                    or dr_deg > float(self.cfg.low_wrist_min_droll_deg)
+                )
+            ):
+                z_lift = float(p_cur_est[2]) + float(self.cfg.low_wrist_lift_dz_m)
+                r_xy = float(math.hypot(float(p_cur_est[0]), float(p_cur_est[1])))
+                if r_xy > float(self.cfg.low_wrist_distal_r_xy_m):
+                    z_lift = min(z_lift, float(self.cfg.low_wrist_distal_z_cap_m))
+                if z_lift > float(p_cur_est[2]) + 0.02:
+                    try:
+                        lift_kw = {
+                            "pitch": cur_p,
+                            "yaw": cur_y,
+                            "roll": cur_r,
+                        }
+                        mv_lift = self._call_goto_segment(
+                            raw_dispatch,
+                            dispatch_lock,
+                            arm=arm,
+                            seg_xyz=(float(p_cur_est[0]), float(p_cur_est[1]), z_lift),
+                            base_kwargs=lift_kw,
+                            grip_override=None,
+                        )
+                        low_wrist_lift_steps = int(getattr(mv_lift, "steps", 0) or 0)
+                        at_l = getattr(mv_lift, "at", None)
+                        if at_l is not None and len(at_l) >= 3:
+                            cur_at = (float(at_l[0]), float(at_l[1]), float(at_l[2]))
+                            p_cur_est = np.asarray(cur_at, dtype=np.float64)
+                        else:
+                            cur_at = (float(p_cur_est[0]), float(p_cur_est[1]), z_lift)
+                            p_cur_est = np.asarray(cur_at, dtype=np.float64)
+                        # If original call used relative `by=`, resolve to absolute `p_goal_est` so lift doesn't shift target!
+                        if by is not None:
+                            eff_kwargs = dict(eff_kwargs)
+                            eff_kwargs.pop("by", None)
+                            eff_kwargs.pop("xyz", None)
+                            eff_args = ((float(p_goal_est[0]), float(p_goal_est[1]), float(p_goal_est[2])),)
+                            kw = dict(eff_kwargs)
+                        self.stats["low_wrist_clearance_lifts"] += 1
+                        low_wrist_lift_note = (
+                            f"[sys0_low_wrist_lift] lifted to z={z_lift:.3f}m before large wrist reorient "
+                            f"(|Δpitch|={dp_deg:.0f}°, |Δroll|={dr_deg:.0f}°)"
+                        )
+                    except Exception:
+                        pass
+
+        dist_m = (
+            float(np.linalg.norm(p_goal_est - p_cur_est))
+            if (p_cur_est is not None and p_goal_est is not None)
+            else 0.0
+        )
+        horiz_m = (
+            float(math.hypot(float(p_goal_est[0] - p_cur_est[0]), float(p_goal_est[1] - p_cur_est[1])))
+            if (p_cur_est is not None and p_goal_est is not None)
+            else 0.0
+        )
+
+        # Unified non-segmented gate: ensures short (<22cm) or vertical moves NEVER bypass
+        # NotExecuted recovery (`yaw_flip_auto_retry` / zero-step IK hints / `blocked_inventory`).
+        do_segmented = (
+            want_segment
+            and self._on_rgb_frame_cb is not None
+            and not (self._is_tracking_armed_fn is not None and not self._is_tracking_armed_fn())
+            and not bool(eff_kwargs.get("contact", False))
+            and not bool(eff_kwargs.get("gentle", False))
+            and cur_at is not None
+            and p_goal_est is not None
+            and dist_m >= self.cfg.segment_min_trigger_m
+            and horiz_m >= self.cfg.segment_min_horiz_m
+        )
+
+        if not do_segmented:
             try:
                 with dispatch_lock:
-                    mv = raw_dispatch("goto", args, eff_kwargs)
+                    mv = raw_dispatch("goto", eff_args, eff_kwargs)
             except Exception as exc:
                 if (
                     p_goal_est is not None
@@ -773,6 +988,57 @@ class Sys0LiveMotionHook:
                     and hasattr(exc, "text")
                 ):
                     exc_low = str(getattr(exc, "text", "")).lower()
+                    # Wave-7: empty-hand NotExecuted transparent same-turn Rz(pi) yaw+/-180 auto-retry
+                    # (never hijacks reachable 0-deg grasps, strictly disabled while holding).
+                    ch_cur = self.engine.dual_arm.channels.get(arm)
+                    is_holding_now = bool(ch_cur.is_holding) if ch_cur is not None else False
+                    if (
+                        self.cfg.enable_empty_yaw_flip_retry
+                        and (not is_holding_now)
+                        and ("stretched almost straight now" not in exc_low)
+                    ):
+                        yaw_base = 0.0 if kw.get("yaw") is None else float(kw.get("yaw"))
+                        yaw_flip = ((yaw_base + 180.0 + 180.0) % 360.0) - 180.0
+                        try:
+                            kw_dry = dict(kw)
+                            kw_dry.pop("xyz", None)
+                            kw_dry.pop("by", None)
+                            kw_dry.pop("arm", None)
+                            kw_dry["dry_run"] = True
+                            kw_dry["yaw"] = yaw_flip
+                            probe_args = (
+                                (arm, (float(p_goal_est[0]), float(p_goal_est[1]), float(p_goal_est[2])))
+                                if self.cfg.benchmark == "robodojo"
+                                else ((float(p_goal_est[0]), float(p_goal_est[1]), float(p_goal_est[2])),)
+                            )
+                            with dispatch_lock:
+                                dry_res = raw_dispatch("goto", probe_args, kw_dry)
+                            if bool(getattr(dry_res, "reached", False)):
+                                kw_live = dict(eff_kwargs)
+                                kw_live["yaw"] = yaw_flip
+                                with dispatch_lock:
+                                    mv_flip = raw_dispatch("goto", eff_args, kw_live)
+                                self.stats["yaw_flip_auto_retries"] += 1
+                                if low_wrist_lift_steps > 0 and hasattr(mv_flip, "steps"):
+                                    try:
+                                        mv_flip.steps = int(getattr(mv_flip, "steps", 0) or 0) + low_wrist_lift_steps
+                                    except Exception:
+                                        pass
+                                if hasattr(mv_flip, "notes") and isinstance(mv_flip.notes, list):
+                                    if low_wrist_lift_note:
+                                        mv_flip.notes.append(low_wrist_lift_note)
+                                    mv_flip.notes.append(
+                                        f"[sys0_yaw_flip_retry] auto-recovered empty-hand NotExecuted via yaw={yaw_flip:.0f} (Rz180)"
+                                    )
+                                return self._annotate_corridor_guard(
+                                    arm,
+                                    mv_flip,
+                                    target_xyz=p_goal_est,
+                                    pitch_deg=kw_live.get("pitch"),
+                                    yaw_deg=yaw_flip,
+                                )
+                        except Exception:
+                            pass
                     if "stretched almost straight now" in exc_low:
                         self.stats["ik_unreachable_hints"] += 1
                         hint = (
@@ -787,10 +1053,17 @@ class Sys0LiveMotionHook:
                             arm=arm,
                             p_goal=p_goal_est,
                             base_kwargs=kw,
+                            p_cur=p_cur_est,
                         )
                     extra_lines: List[str] = []
                     if hint:
                         extra_lines.append(hint)
+                    elif str(arm) in self._last_safe_tcp_by_arm:
+                        ls = self._last_safe_tcp_by_arm[str(arm)]
+                        extra_lines.append(
+                            f"[sys0_last_safe_tcp] retreat to last known safe pose ({ls[0]:.3f}, {ls[1]:.3f}, {ls[2]:.3f}) "
+                            "instead of burning steps on home()"
+                        )
                     if self.cfg.enable_blocked_inventory:
                         inv_note = self.blocked_inventory.record_failure(
                             arm,
@@ -812,6 +1085,13 @@ class Sys0LiveMotionHook:
                         exc.text = new_text
                         exc.args = (new_text,)
                 raise
+            if low_wrist_lift_steps > 0 and hasattr(mv, "steps"):
+                try:
+                    mv.steps = int(getattr(mv, "steps", 0) or 0) + low_wrist_lift_steps
+                except Exception:
+                    pass
+            if low_wrist_lift_note and hasattr(mv, "notes") and isinstance(mv.notes, list):
+                mv.notes.append(low_wrist_lift_note)
             return self._annotate_corridor_guard(
                 arm,
                 mv,
@@ -822,14 +1102,6 @@ class Sys0LiveMotionHook:
 
         p_cur = np.asarray(cur_at, dtype=np.float64)
         p_goal = p_goal_est.copy()
-        dist_m = float(np.linalg.norm(p_goal - p_cur))
-        horiz_m = float(math.hypot(float(p_goal[0] - p_cur[0]), float(p_goal[1] - p_cur[1])))
-        # Never split normal <22cm moves or pure vertical descents/lifts (avoids redundant settle stops!)
-        if dist_m < self.cfg.segment_min_trigger_m or horiz_m < self.cfg.segment_min_horiz_m:
-            with dispatch_lock:
-                mv = raw_dispatch("goto", args, eff_kwargs)
-            return self._annotate_corridor_guard(arm, mv, target_xyz=p_goal)
-
         n_segs = min(self.cfg.max_segments, max(2, int(math.ceil(dist_m / max(0.03, self.cfg.segment_length_m)))))
         self.stats["segmented_gotos"] += 1
 
@@ -841,14 +1113,18 @@ class Sys0LiveMotionHook:
             ch.shared_state.hot_swap(goal6, phase_name="live_goto_cruise", respect_commit_lock=False)
 
         orig_grip = kw.get("grip")
-        total_steps = 0
-        accumulated_notes: List[str] = []
+        total_steps = low_wrist_lift_steps
+        accumulated_notes: List[str] = [low_wrist_lift_note] if low_wrist_lift_note else []
         last_move = None
-        for seg_idx in range(n_segs):
-            # Recompute smooth linear interpolation from current live position to (possibly hot-swapped) goal
-            rem_segs = n_segs - seg_idx
-            frac = 1.0 / float(rem_segs)
-            seg_pt = p_cur + frac * (p_goal - p_cur)
+        pending_waypoints: List[np.ndarray] = [
+            p_cur + (float(i + 1) / float(n_segs)) * (p_goal - p_cur)
+            for i in range(n_segs)
+        ]
+        seg_idx = 0
+        hotswaps_this_goto = 0
+        while pending_waypoints:
+            seg_pt = pending_waypoints.pop(0)
+            is_last_seg = len(pending_waypoints) == 0
             seg_xyz = (float(seg_pt[0]), float(seg_pt[1]), float(seg_pt[2]))
             # Send grip only on first segment (open on approach) or last segment (close)
             grip_arg = None
@@ -856,7 +1132,7 @@ class Sys0LiveMotionHook:
                 is_open_cmd = (isinstance(orig_grip, str) and orig_grip.lower() == "open") or (
                     isinstance(orig_grip, (int, float)) and float(orig_grip) > 0.5
                 )
-                if (is_open_cmd and seg_idx == 0) or ((not is_open_cmd) and seg_idx == n_segs - 1):
+                if (is_open_cmd and seg_idx == 0) or ((not is_open_cmd) and is_last_seg):
                     grip_arg = orig_grip
 
             last_move = self._call_goto_segment(
@@ -877,22 +1153,48 @@ class Sys0LiveMotionHook:
                 break
 
             # Between segments: poll live pure-RGB monitor for dynamic target shift / sudden obstacle!
-            if seg_idx < n_segs - 1:
+            if pending_waypoints and hotswaps_this_goto < 2 and seg_idx < self.cfg.max_segments + 1:
                 receipt = self._poll_pure_rgb_monitor(raw_dispatch, dispatch_lock, arm=arm)
                 if receipt is not None and bool(getattr(receipt, "accepted", False)):
                     action_taken = str(getattr(receipt, "action_taken", "") or "")
                     if action_taken == "hot_swap":
                         res_goal = getattr(receipt, "residual_goal", None)
                         if res_goal is not None and len(res_goal) >= 3:
-                            p_goal = np.asarray([float(res_goal[0]), float(res_goal[1]), float(res_goal[2])], dtype=np.float64)
-                            self.stats["midmotion_hot_swaps"] += 1
-                            accumulated_notes.append(
-                                f"[sys0_preempt] mid-flight hot_swap chase -> ({p_goal[0]:.3f}, {p_goal[1]:.3f}, {p_goal[2]:.3f})"
-                            )
+                            new_goal = np.asarray([float(res_goal[0]), float(res_goal[1]), float(res_goal[2])], dtype=np.float64)
+                            if float(np.linalg.norm(new_goal - p_goal)) >= 0.01:
+                                p_goal = new_goal
+                                hotswaps_this_goto += 1
+                                self.stats["midmotion_hot_swaps"] += 1
+                                horiz_err = float(math.hypot(float(p_goal[0] - p_cur[0]), float(p_goal[1] - p_cur[1])))
+                                # Wave-7 RoboLive altitude-hold air re-alignment + VoxPoser backward-waypoint pruning
+                                if (
+                                    self.cfg.enable_air_realign_hotswap
+                                    and float(p_cur[2]) > float(p_goal[2]) + 0.03
+                                    and horiz_err >= 0.015
+                                ):
+                                    z_hold = max(float(p_cur[2]), float(p_goal[2]) + 0.04)
+                                    wp_hold = np.array([float(p_goal[0]), float(p_goal[1]), z_hold], dtype=np.float64)
+                                    pruned = prune_backward_waypoints(p_cur, [wp_hold, p_goal], goal_xyz=p_goal)
+                                    pending_waypoints = pruned
+                                    self.stats["air_realign_hotswaps"] += 1
+                                    accumulated_notes.append(
+                                        f"[sys0_preempt] altitude-hold air re-align (z={z_hold:.3f}) -> "
+                                        f"({p_goal[0]:.3f}, {p_goal[1]:.3f}, {p_goal[2]:.3f})"
+                                    )
+                                else:
+                                    rem_n = max(1, len(pending_waypoints))
+                                    raw_wps = [
+                                        p_cur + (float(k + 1) / float(rem_n)) * (p_goal - p_cur)
+                                        for k in range(rem_n)
+                                    ]
+                                    pending_waypoints = prune_backward_waypoints(p_cur, raw_wps, goal_xyz=p_goal)
+                                    accumulated_notes.append(
+                                        f"[sys0_preempt] mid-flight hot_swap chase -> ({p_goal[0]:.3f}, {p_goal[1]:.3f}, {p_goal[2]:.3f})"
+                                    )
                     elif action_taken == "abort_replan":
                         self.stats["midmotion_aborts"] += 1
                         accumulated_notes.append(
-                            f"[sys0_preempt] aborted remaining {n_segs - 1 - seg_idx} segment(s) for replan: "
+                            f"[sys0_preempt] aborted remaining {len(pending_waypoints)} segment(s) for replan: "
                             f"{getattr(receipt, 'reason', 'disturbance')}"
                         )
                         if hasattr(last_move, "reached"):
@@ -901,6 +1203,7 @@ class Sys0LiveMotionHook:
                             except Exception:
                                 pass
                         break
+            seg_idx += 1
 
         if last_move is not None:
             if hasattr(last_move, "steps"):
@@ -910,7 +1213,13 @@ class Sys0LiveMotionHook:
                     pass
             if accumulated_notes and hasattr(last_move, "notes") and isinstance(last_move.notes, list):
                 last_move.notes.extend(accumulated_notes)
-        return self._annotate_corridor_guard(arm, last_move, target_xyz=p_goal)
+        return self._annotate_corridor_guard(
+            arm,
+            last_move,
+            target_xyz=p_goal,
+            pitch_deg=kw.get("pitch"),
+            yaw_deg=kw.get("yaw"),
+        )
 
     def _make_refused_grip(
         self,
@@ -1172,7 +1481,7 @@ class Sys0LiveMotionHook:
                     if inv_g and hasattr(res, "notes") and isinstance(res.notes, list):
                         res.notes.append(inv_g)
                         self.stats["blocked_inventory_notes"] += 1
-                if self.cfg.enable_d17_grasp_backoff:
+                if self.cfg.enable_d17_grasp_backoff and self.cfg.benchmark != "robodojo":
                     wait_steps, retract_z = self.engine.preempt_engine.record_grasp_outcome(arm, succeeded=False)
                     if wait_steps >= 24:
                         self.stats["d17_backoffs"] += 1
@@ -1203,6 +1512,24 @@ class Sys0LiveMotionHook:
         if not (math.isfinite(px) and math.isfinite(py) and math.isfinite(pz)):
             return None
         return (px, py, pz)
+
+    @staticmethod
+    def _spec_target_rpy(
+        spec: Mapping[str, Any],
+        fallback_rpy: Sequence[float],
+    ) -> Tuple[float, float, float]:
+        """Resolve target orientation `(roll, pitch, yaw)` in radians from a HexaShell `both()` arm spec."""
+        r0 = float(fallback_rpy[0]) if len(fallback_rpy) >= 1 else 0.0
+        p0 = float(fallback_rpy[1]) if len(fallback_rpy) >= 2 else 0.0
+        y0 = float(fallback_rpy[2]) if len(fallback_rpy) >= 3 else 0.0
+        r = math.radians(float(spec["roll"])) if spec.get("roll") is not None else r0
+        p = math.radians(float(spec["pitch"])) if spec.get("pitch") is not None else p0
+        y = math.radians(float(spec["yaw"])) if spec.get("yaw") is not None else y0
+        return (
+            r if math.isfinite(r) else r0,
+            p if math.isfinite(p) else p0,
+            y if math.isfinite(y) else y0,
+        )
 
     @staticmethod
     def _run_arm_spec_sequential(
@@ -1273,6 +1600,7 @@ class Sys0LiveMotionHook:
                                     arm=arm_name,
                                     p_goal=np.asarray(tgt_a, dtype=np.float64),
                                     base_kwargs=sp,
+                                    p_cur=np.asarray(cur_a, dtype=np.float64) if cur_a is not None else None,
                                 )
                                 if h:
                                     hints.append(f"({arm_name}) {h}")
@@ -1319,8 +1647,10 @@ class Sys0LiveMotionHook:
                 and "left" in self.engine.kin_by_arm
                 and "right" in self.engine.kin_by_arm
             ):
-                l_rpy = self.engine.dual_arm.get_channel("left").actual_tcp[3:6]
-                r_rpy = self.engine.dual_arm.get_channel("right").actual_tcp[3:6]
+                l_rpy_fb = self.engine.dual_arm.get_channel("left").actual_tcp[3:6]
+                r_rpy_fb = self.engine.dual_arm.get_channel("right").actual_tcp[3:6]
+                l_rpy = self._spec_target_rpy(left_spec, l_rpy_fb)
+                r_rpy = self._spec_target_rpy(right_spec, r_rpy_fb)
                 k4 = self.engine.both(
                     (l_xyz[0], l_xyz[1], l_xyz[2], float(l_rpy[0]), float(l_rpy[1]), float(l_rpy[2])),
                     (r_xyz[0], r_xyz[1], r_xyz[2], float(r_rpy[0]), float(r_rpy[1]), float(r_rpy[2])),
@@ -1368,8 +1698,7 @@ class Sys0LiveMotionHook:
                     except Exception:
                         pass
 
-            # Fail-safe sequential fallback if K=4 2-leg still clashes (e.g. target endpoints <8cm apart).
-            # Use absolute resolved xyz specs when available so `by=` is never double-applied after a via leg.
+            # Prepare absolute resolved specs so `by=` is never double-applied after a partial leg.
             fb_left = dict(left_spec)
             fb_right = dict(right_spec)
             if l_xyz is not None and "xyz" not in fb_left:
@@ -1378,6 +1707,48 @@ class Sys0LiveMotionHook:
             if r_xyz is not None and "xyz" not in fb_right:
                 fb_right["xyz"] = r_xyz
                 fb_right.pop("by", None)
+
+            # Wave-7 BiKC 35% time-phase stagger BEFORE full sequential fallback:
+            # advance the leading arm (longer travel) 35% first with grip stripped, then run `both()`.
+            if (
+                self.cfg.enable_bimanual_stagger_recovery
+                and l_cur is not None
+                and r_cur is not None
+                and l_xyz is not None
+                and r_xyz is not None
+                and set(left_spec.keys()) != {"grip"}
+                and set(right_spec.keys()) != {"grip"}
+            ):
+                p_lc = np.asarray(l_cur, dtype=np.float64)
+                p_rc = np.asarray(r_cur, dtype=np.float64)
+                p_lt = np.asarray(l_xyz, dtype=np.float64)
+                p_rt = np.asarray(r_xyz, dtype=np.float64)
+                d_l = float(np.linalg.norm(p_lt - p_lc))
+                d_r = float(np.linalg.norm(p_rt - p_rc))
+                if max(d_l, d_r) >= 0.06:
+                    lead_arm = "left" if d_l >= d_r else "right"
+                    p_lead_c = p_lc if lead_arm == "left" else p_rc
+                    p_lead_t = p_lt if lead_arm == "left" else p_rt
+                    lead_spec = dict(fb_left if lead_arm == "left" else fb_right)
+                    frac = float(np.clip(self.cfg.bimanual_stagger_frac, 0.20, 0.55))
+                    p_stag = p_lead_c + frac * (p_lead_t - p_lead_c)
+                    lead_spec["xyz"] = (float(p_stag[0]), float(p_stag[1]), float(p_stag[2]))
+                    lead_spec.pop("by", None)
+                    lead_spec.pop("grip", None)
+                    try:
+                        self._run_arm_spec_sequential(raw_dispatch, dispatch_lock, lead_arm, lead_spec)
+                        with dispatch_lock:
+                            res_stag = raw_dispatch(
+                                "both",
+                                (),
+                                {"left": fb_left, "right": fb_right, "together": bool(kwargs.get("together", False))},
+                            )
+                        self.stats["k4_stagger_recoveries"] += 1
+                        return res_stag
+                    except Exception:
+                        pass
+
+            # Fail-safe sequential fallback if K=4 2-leg & BiKC stagger still clash.
             res_l = self._run_arm_spec_sequential(raw_dispatch, dispatch_lock, "left", fb_left)
             res_r = self._run_arm_spec_sequential(raw_dispatch, dispatch_lock, "right", fb_right)
             self.stats["k4_sequential_fallbacks"] += 1

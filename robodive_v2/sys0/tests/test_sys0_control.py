@@ -288,10 +288,10 @@ class TestDynamicPreemptionAndOTG(unittest.TestCase):
 
     def test_d17_backoff_d20_jump_reanchor_and_d14_spline_reanchor(self) -> None:
         pe = MidMotionPreemptEngine()
-        # D17 escalating backoff window then reset on success
-        self.assertEqual(pe.record_grasp_outcome("single", succeeded=False), (12, 0.04))
-        self.assertEqual(pe.record_grasp_outcome("single", succeeded=False), (24, 0.04))
-        self.assertEqual(pe.record_grasp_outcome("single", succeeded=False), (40, 0.04))
+        # D17 escalating backoff window (>=8cm lift clears transient grasp inhibition) then reset on success
+        self.assertEqual(pe.record_grasp_outcome("single", succeeded=False), (12, 0.08))
+        self.assertEqual(pe.record_grasp_outcome("single", succeeded=False), (24, 0.08))
+        self.assertEqual(pe.record_grasp_outcome("single", succeeded=False), (40, 0.08))
         self.assertEqual(pe.record_grasp_outcome("single", succeeded=True), (0, 0.0))
 
         # D20 contact-free jump re-anchors; high external force does NOT re-anchor
@@ -647,6 +647,103 @@ class TestHexaShellRealURDFAndRealtimeMode(unittest.TestCase):
         plan = eng.goto("single", xyz=tgt, rpy_rad=rpy0, path="auto", scene=obs_scene, dry_run=True)
         self.assertTrue(plan.ok, msg=f"FR3 Panda trapezoidal detour failed: {plan.reason}")
         self.assertIn("homotopy", plan.backend)
+
+    def test_wave7_min_resistance_pull_push_and_backward_waypoint_pruning(self) -> None:
+        from robodive_v2.sys0 import MinResistancePullPushPrimitive, prune_backward_waypoints
+
+        # 1. Normal low-speed pull reaches succeeded
+        p0 = [0.50, 0.0, 0.18, math.pi, 0.0, 0.0]
+        prim = MinResistancePullPushPrimitive(p0, [-1.0, 0.0, 0.0], target_travel_m=0.10, segment_step_m=0.035)
+        o1 = prim.step([0.48, 0.0, 0.18, math.pi, 0.0, 0.0], [3.0, 0.0, 0.0], is_holding=True)
+        self.assertFalse(o1.done)
+        self.assertEqual(o1.status, "running")
+        o2 = prim.step([0.40, 0.0, 0.18, math.pi, 0.0, 0.0], [3.0, 0.0, 0.0], is_holding=True)
+        self.assertTrue(o2.done)
+        self.assertEqual(o2.status, "succeeded")
+
+        # 2. Lateral unloading deflects axis smoothly and clamps <= 25 deg
+        prim_lat = MinResistancePullPushPrimitive(p0, [-1.0, 0.0, 0.0], target_travel_m=0.14, max_deflection_deg=25.0)
+        for k in range(10):
+            out = prim_lat.step([0.50 - 0.008 * k, 0.0, 0.18, math.pi, 0.0, 0.0], [2.0, 6.0, 0.0], is_holding=True)
+            self.assertFalse(out.done)
+        defl = math.degrees(math.acos(float(np.clip(np.dot(prim_lat.cur_axis, prim_lat.initial_axis), -1.0, 1.0))))
+        self.assertGreater(defl, 5.0)
+        self.assertLessEqual(defl, 25.05)
+
+        # 3. Slip detection: grip lost (is_holding=False) & direction cosine < 0.50
+        prim_slip = MinResistancePullPushPrimitive(p0, [-1.0, 0.0, 0.0], target_travel_m=0.12)
+        o_drop = prim_slip.step([0.49, 0.0, 0.18, math.pi, 0.0, 0.0], [0.5, 0.0, 0.0], is_holding=False)
+        self.assertTrue(o_drop.done)
+        self.assertEqual(o_drop.status, "aborted_slip")
+        self.assertGreater(o_drop.target_tcp_pose[2], 0.18)
+
+        prim_cos = MinResistancePullPushPrimitive(p0, [-1.0, 0.0, 0.0], target_travel_m=0.12)
+        prim_cos.step([0.49, 0.0, 0.18, math.pi, 0.0, 0.0], [1.0, 0.0, 0.0], is_holding=True)
+        prim_cos.step([0.49, 0.02, 0.18, math.pi, 0.0, 0.0], [1.0, 0.0, 0.0], is_holding=True)
+        o_cos = prim_cos.step([0.49, 0.04, 0.18, math.pi, 0.0, 0.0], [1.0, 0.0, 0.0], is_holding=True)
+        self.assertTrue(o_cos.done)
+        self.assertEqual(o_cos.status, "aborted_slip")
+
+        # 4. Mechanical end-stop early exit (>= 22N axial + stalled after >= 2cm travel)
+        prim_end = MinResistancePullPushPrimitive(p0, [-1.0, 0.0, 0.0], target_travel_m=0.14)
+        prim_end.step([0.46, 0.0, 0.18, math.pi, 0.0, 0.0], [24.0, 0.0, 0.0], is_holding=True)
+        prim_end.step([0.46, 0.0, 0.18, math.pi, 0.0, 0.0], [24.0, 0.0, 0.0], is_holding=True)
+        o_end = prim_end.step([0.46, 0.0, 0.18, math.pi, 0.0, 0.0], [24.0, 0.0, 0.0], is_holding=True)
+        self.assertTrue(o_end.done)
+        self.assertEqual(o_end.status, "end_stop_reached")
+
+        # 5. Anti-windup blockage stall returns retreat-lift waypoint
+        prim_blk = MinResistancePullPushPrimitive(p0, [-1.0, 0.0, 0.0], target_travel_m=0.14, anti_windup_ticks=3)
+        for _ in range(4):
+            o_blk = prim_blk.step([0.50, 0.0, 0.18, math.pi, 0.0, 0.0], [5.0, 0.0, 0.0], is_holding=True)
+        self.assertTrue(o_blk.done)
+        self.assertEqual(o_blk.status, "aborted_stalled")
+        self.assertGreater(o_blk.target_tcp_pose[2], 0.18)
+
+        # 6. VoxPoser backward-waypoint pruning drops overshoot/behind points, preserves forward + final goal
+        pruned = prune_backward_waypoints(
+            cur_xyz=[0.50, 0.0, 0.20],
+            waypoints=[
+                [0.45, 0.0, 0.20],  # behind current wrt goal +X -> pruned!
+                [0.58, 0.0, 0.20],  # forward -> kept
+                [0.65, 0.0, 0.20],  # final goal -> kept
+            ],
+        )
+        self.assertEqual(len(pruned), 2)
+        self.assertAlmostEqual(float(pruned[0][0]), 0.58, places=4)
+        self.assertAlmostEqual(float(pruned[1][0]), 0.65, places=4)
+
+    def test_wave7_bimanual_non_worsening_escape_and_x5a_joint5_limit(self) -> None:
+        # 1. ORA non-worsening escape pass-through when starting already closer than 8cm
+        kin_l = AnalyticCartesianArmKinematics(base_pos=(0.0, 0.30, 0.0))
+        kin_r = AnalyticCartesianArmKinematics(base_pos=(0.0, -0.30, 0.0))
+        planner = WholeTrajectorySplinePlanner({"left": kin_l, "right": kin_r}, min_arm_clearance_m=0.08)
+        # Start TCPs only 5cm apart (closer than 8cm threshold)
+        ql_close = np.array([0.40, 0.025, 0.25, 0.0, 0.0, 0.0], dtype=np.float64)
+        qr_close = np.array([0.40, -0.025, 0.25, 0.0, 0.0, 0.0], dtype=np.float64)
+        R_id = np.eye(3, dtype=np.float64)
+
+        # Moving outward to separate (20cm apart) MUST succeed via non-worsening escape!
+        plan_sep = planner.plan_bimanual_k4_aligned(
+            ql_close, [0.40, 0.12, 0.25], R_id, qr_close, [0.40, -0.12, 0.25], R_id
+        )
+        self.assertTrue(plan_sep.ok, msg=f"Non-worsening escape failed: {plan_sep.reason}")
+
+        # Moving CLOSER together (1cm apart) MUST still be rejected!
+        plan_clash = planner.plan_bimanual_k4_aligned(
+            ql_close, [0.40, 0.005, 0.25], R_id, qr_close, [0.40, -0.005, 0.25], R_id
+        )
+        self.assertFalse(plan_clash.ok)
+
+        # 2. Real X5A URDF engine enforces measured joint5 ±1.52 rad limit
+        q_init = {
+            "left": np.array([0.0, 0.6, 0.8, -0.6, 0.0, 0.0], dtype=np.float64),
+            "right": np.array([0.0, 0.6, 0.8, -0.6, 0.0, 0.0], dtype=np.float64),
+        }
+        eng = build_robodojo_sys0_engine(q_init)
+        for arm in ("left", "right"):
+            self.assertGreaterEqual(float(eng.kin_by_arm[arm].q_min[4]), -1.52 - 1e-6)
+            self.assertLessEqual(float(eng.kin_by_arm[arm].q_max[4]), 1.52 + 1e-6)
 
 
 if __name__ == "__main__":

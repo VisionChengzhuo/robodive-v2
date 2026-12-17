@@ -752,6 +752,8 @@ class WholeTrajectorySplinePlanner:
             )
 
         kin_l, kin_r = self.kin_by_arm["left"], self.kin_by_arm["right"]
+        start_clr = compute_bimanual_clearance_m(kin_l.link_points(ql0), kin_r.link_points(qr0))
+        escape_mode = start_clr < self.min_arm_clearance_m
         best_score = -1e18
         best_pair: Optional[Tuple[SplinePlan, SplinePlan, int, float]] = None
         evaluated = 0
@@ -763,14 +765,26 @@ class WholeTrajectorySplinePlanner:
                 al_l = resample_joint_path_time_aligned(ql0, lp.joint_waypoints, aligned_n)
                 al_r = resample_joint_path_time_aligned(qr0, rp.joint_waypoints, aligned_n)
                 min_clr = float("inf")
+                end_clr = start_clr
                 collision = False
-                for q_l, q_r in zip(al_l, al_r):
+                for step_i, (q_l, q_r) in enumerate(zip(al_l, al_r)):
                     clr = compute_bimanual_clearance_m(kin_l.link_points(q_l), kin_r.link_points(q_r))
+                    end_clr = clr
                     if clr < min_clr:
                         min_clr = clr
-                    if clr < self.min_arm_clearance_m:
+                    if escape_mode:
+                        # Non-worsening escape pass-through when starting already close (<8cm):
+                        # forbid getting closer than start_clr - 5mm (or <2cm hard floor).
+                        if step_i > 0 and clr < max(0.02, start_clr - 0.005):
+                            collision = True
+                            break
+                    elif clr < self.min_arm_clearance_m:
                         collision = True
                         break
+                if escape_mode and not collision:
+                    # Must genuinely separate (non-worsening escape) rather than staying stuck close.
+                    if end_clr < min(self.min_arm_clearance_m, start_clr + 0.005):
+                        collision = True
                 if collision:
                     continue
                 # Score: maximize safety clearance (capped at 0.25m) while minimizing joint travel
