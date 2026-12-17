@@ -1659,13 +1659,38 @@ def test_wave8_live_hook_checkpoint_tracker_carry_receptacle_and_async_silent_fi
     assert sig_carry is not None and sig_carry.anchor_id == "thing_2_plate"
     assert hook.telemetry_snapshot()["carry_receptacle_preempts"] == 1
     #    (f) Confidence is calibrated raw object_score (no artificial 0.85 floor, Codex P0-4)
+    #        AND approach-phase 1-shot at `action_dispatched=True` catches low-texture D01 jumps
+    #        even when CPU ZNCC does NOT trigger (`is_preempt_suspect=False`) while rejecting <8px static jitter!
     state["score"] = 0.62
-    state["cx"] = 245
+    state["cx"] = 84  # only 4px static jitter (<8px min) -> 0 false preempt!
     host.tcp = (p_obj[0], p_obj[1], 0.20)
     hook.on_after_dispatch("gripper", ("open",), {}, SimpleNamespace(holding=False), host=host, sim_step=18)
     hook.on_before_dispatch("goto", ((p_obj[0], p_obj[1], 0.12),), {}, host=host)
-    _, sig_cal = hook.step_checkpoint_tracker_for_host(host, sim_step=19, generation=2)
+    im_ap1 = im_base.copy()
+    cv2.circle(im_ap1, (82, 95), 6, (100, 100, 100), -1)
+    host.img = im_ap1
+    _, sig_jit_ap = hook.poll_host_frame(host, sim_step=19, generation=2, action_dispatched=True)
+    assert sig_jit_ap is None
+    # Now real D01 jump at `action_dispatched=True` (without ZNCC suspect!) -> 1-shot catches it cleanly!
+    state["cx"] = 245
+    im_ap2 = im_base.copy()
+    cv2.circle(im_ap2, (84, 95), 6, (100, 100, 100), -1)
+    host.img = im_ap2
+    _, sig_cal = hook.poll_host_frame(host, sim_step=20, generation=2, action_dispatched=True)
     assert sig_cal is not None and abs(sig_cal.confidence - 0.62) < 0.01
+    #    (g) Unambiguous 1-shot carry_receptacle D02 at `action_dispatched=True` (>=5.5cm, intact area, TCP >75px clear!)
+    state["score"] = 0.94
+    state["cx"] = 150
+    host.tcp = (p_obj[0], p_obj[1], 0.04)
+    hook.on_after_dispatch("gripper", ("close",), {}, SimpleNamespace(holding=True), host=host, sim_step=21)
+    hook.on_before_dispatch("goto", ((p_rec[0], p_rec[1], 0.14),), {}, host=host)
+    state["cx"] = 250  # unambiguous ~31cm shift, intact rad=14, TCP far at p_obj (u=80 -> 70px? move TCP to u=40!)
+    host.tcp = tuple(float(v) for v in cam.on_plane([(40.0, 120.0)], 0.20)[0])
+    im_d02_one = im_base.copy()
+    cv2.circle(im_d02_one, (250, 120), 14, (235, 60, 40), -1)
+    host.img = im_d02_one
+    _, sig_d02_1shot = hook.poll_host_frame(host, sim_step=22, generation=2, action_dispatched=True)
+    assert sig_d02_1shot is not None and sig_d02_1shot.anchor_id == "thing_2_plate"
     state["score"] = 0.95
     host.img = im_base
     host.tcp = (0.0, 0.0, 0.35)
