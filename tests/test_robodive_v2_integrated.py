@@ -1077,6 +1077,8 @@ def test_live_sys0_hook_real_urdf_segmented_preempt_and_pre_close_gate() -> None
     rt_lp2 = RoboDiveV2Runtime(IntegratedConfig(benchmark="liberopro2", mode="robodive_v2"))
     assert isinstance(rt_lp2.sys0_engine.kin_by_arm["single"], PandaFR3URDFKinematics)
     assert rt_lp2.runner.live_sys0_hook is rt_lp2.live_sys0_hook
+    # Wave-3d (#161): default segmented_preempt is False (eliminates +12 step midpoint settle tax)
+    assert rt_lp2.live_sys0_hook.cfg.enable_segmented_preempt is False
     rt_lp2.close()
 
     rt_rd = RoboDiveV2Runtime(IntegratedConfig(benchmark="robodojo", mode="robodive_v2"))
@@ -1101,6 +1103,10 @@ def test_live_sys0_hook_real_urdf_segmented_preempt_and_pre_close_gate() -> None
             enable_sys0_midmotion_preempt=True,
         )
     )
+    # Opt-in segmented preempt for this explicit mid-flight segmentation unit test
+    from dataclasses import replace as _dc_replace
+
+    rt.live_sys0_hook.cfg = _dc_replace(rt.live_sys0_hook.cfg, enable_segmented_preempt=True)
     rt.runner.tracker.start_episode()
 
     img0 = _make_textured_rgb_with_patch(96, 96, patch_center_uv=(48, 48))
@@ -1364,6 +1370,10 @@ def test_wave2_semicolon_ast_point_prompt_prefetch_k2_barrier_guard_and_d01_prec
             enable_sys0_midmotion_preempt=True,
         )
     )
+    # Opt-in segmented preempt for this explicit mid-flight segmentation unit test
+    from dataclasses import replace as _dc_replace
+
+    rt.live_sys0_hook.cfg = _dc_replace(rt.live_sys0_hook.cfg, enable_segmented_preempt=True)
     rt.runner.tracker.start_episode()
 
     img0 = _make_textured_rgb_with_patch(96, 96, patch_center_uv=(48, 48))
