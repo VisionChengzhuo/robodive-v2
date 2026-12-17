@@ -580,6 +580,60 @@ class TestSys0LiveMotionHook(unittest.TestCase):
         self.assertEqual(hook.stats["ik_unreachable_hints"], 1)
         self.assertTrue(all(kw.get("dry_run") is True for _, kw in dry_run_probes))
 
+    def test_wave5_rotation_aware_proprio_stall_and_release_floor_guard(self) -> None:
+        from robodive_v2.sys0 import RotationAwareProprioStallDetector
+
+        det = RotationAwareProprioStallDetector(min_stall_ticks=3)
+        tgt = (0.60, 0.00, 0.20, 0.0, 1.57, 1.20)
+        # Pure wrist yaw rotation at constant xyz MUST NEVER trigger false proprio_stall!
+        for k in range(6):
+            st = det.observe("single", (0.60, 0.00, 0.20, 0.0, 1.57, 0.10 * k), tgt)
+            self.assertFalse(st.stalled)
+        # Truly frozen pose (both xyz and rpy stuck away from target) MUST trigger at tick 3!
+        for k in range(3):
+            st = det.observe("single", (0.60, 0.00, 0.20, 0.0, 1.57, 0.50), tgt)
+        self.assertTrue(st.stalled)
+        self.assertEqual(st.reason, "proprio_stall")
+        det.reset()
+
+        # <1ms cached-support Release Floor guard: high mid-air open guarded once, 2nd call obeys System-2!
+        eng = build_liberopro2_panda_sys0_engine()
+        pos = [0.60, 0.15, 0.28]  # 28cm above cached support z=0.02 (>18cm)
+        holding = [True]
+        open_calls = [0]
+
+        def raw_dispatch(name: str, args: tuple, kwargs: dict) -> Any:
+            if name == "state":
+                return _MockState(at=(pos[0], pos[1], pos[2]), holding=holding[0], step=30)
+            if name == "gripper":
+                open_calls[0] += 1
+                holding[0] = False
+                return _MockGrip(holding=False)
+            return None
+
+        hook = Sys0LiveMotionHook(
+            eng,
+            config=LiveMotionHookConfig(benchmark="liberopro2"),
+            get_support_surface_z_fn=lambda _xy: 0.02,
+        )
+        w = hook.wrap_dispatch(raw_dispatch, threading.RLock())
+        # 1st high-air open while holding -> safely refused (holding=True!)
+        g1 = w("gripper", ("open",), {})
+        self.assertEqual(open_calls[0], 0)
+        self.assertIs(g1.holding, True)
+        self.assertEqual(hook.stats["release_floor_guards"], 1)
+        self.assertTrue(any("sys0_release_floor" in n for n in g1.notes))
+        # 2nd explicit open at same pose -> obeys System-2 immediately (never deadlocks!)
+        g2 = w("gripper", ("open",), {})
+        self.assertEqual(open_calls[0], 1)
+        self.assertIs(g2.holding, False)
+        # Low-height open (8cm above support <= 18cm) -> executes immediately on 1st try!
+        pos[2] = 0.10
+        holding[0] = True
+        g3 = w("gripper", ("open",), {})
+        self.assertEqual(open_calls[0], 2)
+        self.assertEqual(hook.stats["release_floor_guards"], 1)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

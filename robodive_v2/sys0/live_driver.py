@@ -55,6 +55,10 @@ class LiveMotionHookConfig:
     enable_loaded_lift_soft_breakaway: bool = True  # T5o: softer speed on pure vertical post-grasp lift
     # Wave-5 zero-step IK unreachable nearby pitch/z hint (prevents NotExecuted -> home() 123-step burns)
     enable_ik_unreachable_hint: bool = True
+    # Wave-5 <1ms cached-support Release Floor guard (prevents accidental high mid-air drops when holding;
+    # strictly passive when no local support surface Z is cached, with once-only per-pose override).
+    enable_release_floor_guard: bool = True
+    release_floor_max_height_m: float = 0.18
     corridor_cluster_xy_m: float = 0.05
     corridor_min_repeats: int = 2
     loaded_lift_speed_mps: float = 0.14
@@ -145,6 +149,7 @@ class Sys0LiveMotionHook:
         consume_pending_receipt_fn: Optional[Callable[[], Optional[Any]]] = None,
         is_tracking_armed_fn: Optional[Callable[[], bool]] = None,
         get_frame_id_fn: Optional[Callable[[], int]] = None,
+        get_support_surface_z_fn: Optional[Callable[[Tuple[float, float]], Optional[float]]] = None,
     ) -> None:
         self.engine = engine
         self.cfg = config if config is not None else LiveMotionHookConfig()
@@ -153,12 +158,14 @@ class Sys0LiveMotionHook:
         self._consume_pending_receipt_fn = consume_pending_receipt_fn
         self._is_tracking_armed_fn = is_tracking_armed_fn
         self._get_frame_id_fn = get_frame_id_fn
+        self._get_support_surface_z_fn = get_support_surface_z_fn
         self._frame_seq: int = 0
         self._generation: int = 0
         self._lock = threading.Lock()
-        # Per-pose once-only Pre-Close guard: if System-2 explicitly retries gripper("close")
-        # within 3.5cm of an already-intercepted/chased pose, obey System-2 immediately (never loop!).
+        # Per-pose once-only Pre-Close & Release-Floor guards: if System-2 explicitly retries
+        # within 3.5cm of an already-guarded pose, obey System-2 immediately (never loop/deadlock!).
         self._last_pre_close_xy_by_arm: Dict[str, Tuple[float, float]] = {}
+        self._last_release_floor_xy_by_arm: Dict[str, Tuple[float, float]] = {}
         self.corridor_tracker = RepeatedCorridorObstructionTracker(
             cluster_xy_m=self.cfg.corridor_cluster_xy_m,
             min_repeats=self.cfg.corridor_min_repeats,
@@ -177,6 +184,7 @@ class Sys0LiveMotionHook:
             "corridor_guard_notes": 0,
             "loaded_lift_soft_ramps": 0,
             "ik_unreachable_hints": 0,
+            "release_floor_guards": 0,
         }
 
     def reset_episode(self) -> None:
@@ -185,6 +193,7 @@ class Sys0LiveMotionHook:
             self._frame_seq = 0
             self._generation = 0
             self._last_pre_close_xy_by_arm.clear()
+            self._last_release_floor_xy_by_arm.clear()
             self.corridor_tracker.reset()
             self.engine.preempt_engine.reset()
             for k in self.stats:
@@ -643,22 +652,24 @@ class Sys0LiveMotionHook:
         arm: str,
         note: str,
         steps_left: Optional[int] = None,
+        holding: bool = False,
+        opening: float = 1.0,
     ) -> Any:
-        """Build a 100% wire-compatible HexaShell `Grip` object with `holding=False` (0 extra steps).
+        """Build a 100% wire-compatible HexaShell `Grip` object (0 extra steps).
 
         Prevents `AttributeError: 'Waited' object has no attribute 'holding'` when System-2
-        inspects `g.holding` right after a Pre-Close Gate interception.
+        inspects `g.holding` right after a Pre-Close or Release-Floor interception.
         """
         if self.cfg.benchmark == "robodojo":
             from hexashell.robot.results import Grip as RdGrip
 
             return RdGrip(
                 arm=arm,
-                opening=1.0,
-                width_m=0.089,
-                holding=False,
+                opening=float(opening),
+                width_m=0.03 if holding else 0.089,
+                holding=bool(holding),
                 steps=0,
-                goal=0.0,
+                goal=0.0 if holding else 1.0,
                 steps_left=steps_left,
                 notes=[note],
                 refused=True,
@@ -666,10 +677,10 @@ class Sys0LiveMotionHook:
         from hexashell.benches.results import Grip as BenchGrip
 
         return BenchGrip(
-            opening=1.0,
-            width_m=0.08,
-            holding=False,
-            goal=0.0,
+            opening=float(opening),
+            width_m=0.03 if holding else 0.08,
+            holding=bool(holding),
+            goal=0.0 if holding else 1.0,
             steps=0,
             steps_left=steps_left,
             notes=[note],
@@ -693,6 +704,54 @@ class Sys0LiveMotionHook:
         is_close = (isinstance(opening, str) and opening.lower() == "close") or (
             isinstance(opening, (int, float)) and float(opening) <= 0.05
         )
+        is_open = (isinstance(opening, str) and opening.lower() == "open") or (
+            isinstance(opening, (int, float)) and float(opening) >= 0.50
+        )
+
+        # Wave-5 <1ms Cached-Support Release Floor guard (prevents accidental high mid-air release):
+        # Strictly passive unless `get_support_surface_z_fn` returns a known local surface Z at (x, y);
+        # once-only per-pose rule guarantees intentional elevated drops are NEVER deadlocked.
+        if (
+            is_open
+            and self.cfg.enable_release_floor_guard
+            and self._get_support_surface_z_fn is not None
+        ):
+            try:
+                with dispatch_lock:
+                    st_open = raw_dispatch("state", (), {})
+                at_open = self._sync_engine_state(st_open, arm)
+                ch_open = self.engine.dual_arm.channels.get(arm)
+                is_holding_now = bool(ch_open.is_holding) if ch_open is not None else False
+                if is_holding_now and at_open is not None:
+                    cur_xy_open = (float(at_open[0]), float(at_open[1]))
+                    prev_rf_xy = self._last_release_floor_xy_by_arm.get(arm)
+                    skip_rf = False
+                    if prev_rf_xy is not None:
+                        if math.hypot(cur_xy_open[0] - prev_rf_xy[0], cur_xy_open[1] - prev_rf_xy[1]) <= 0.035:
+                            skip_rf = True
+                            self._last_release_floor_xy_by_arm.pop(arm, None)
+                        else:
+                            self._last_release_floor_xy_by_arm.pop(arm, None)
+                    if not skip_rf:
+                        sup_z = self._get_support_surface_z_fn(cur_xy_open)
+                        if sup_z is not None and math.isfinite(float(sup_z)):
+                            clearance_m = float(at_open[2]) - float(sup_z)
+                            if clearance_m > float(self.cfg.release_floor_max_height_m):
+                                self.stats["release_floor_guards"] += 1
+                                self._last_release_floor_xy_by_arm[arm] = cur_xy_open
+                                note = (
+                                    f"[sys0_release_floor] arm is {clearance_m*100:.1f}cm above cached support "
+                                    f"(z={float(sup_z):.3f}) while holding; descend before opening "
+                                    "(opening again here will release)"
+                                )
+                                return self._make_refused_grip(
+                                    arm=arm,
+                                    note=note,
+                                    holding=True,
+                                    opening=0.25,
+                                )
+            except Exception:
+                pass
 
         # Pre-Close / Pre-Open visual check BEFORE entering commit_lock:
         # 1) Once-only per-pose rule (mirrors HexaShell driver.py "refused once; closing again closes"):

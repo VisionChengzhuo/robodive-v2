@@ -9,6 +9,8 @@ from .compliant_contact import (
     PrecisionLiftProfile,
     PrecisionLiftStepOutput,
     PrimitiveStepOutput,
+    ProprioStallStatus,
+    RotationAwareProprioStallDetector,
     classify_contact_force_decoupled,
     rollback_latched_gripper_on_truncation,
 )
@@ -100,6 +102,8 @@ __all__ = [
     "PhysicalTelemetryAlert",
     "PrecisionLiftProfile",
     "PrecisionLiftStepOutput",
+    "ProprioStallStatus",
+    "RotationAwareProprioStallDetector",
     "PreemptAction",
     "PreemptConfig",
     "PreemptKind",
