@@ -541,15 +541,23 @@ class Sys0LiveMotionHook:
                     p_goal_est is not None
                     and getattr(exc, "kind", None) == "NotExecuted"
                     and hasattr(exc, "text")
-                    and "stretched almost straight now" not in str(getattr(exc, "text", "")).lower()
                 ):
-                    hint = self._probe_nearby_reachable_hint(
-                        raw_dispatch,
-                        dispatch_lock,
-                        arm=arm,
-                        p_goal=p_goal_est,
-                        base_kwargs=kw,
-                    )
+                    exc_low = str(getattr(exc, "text", "")).lower()
+                    if "stretched almost straight now" in exc_low:
+                        self.stats["ik_unreachable_hints"] += 1
+                        hint = (
+                            "[sys0_ik_hint] elbow is locked near straight by arm controller; "
+                            "after recovering with home(), re-approach with a slightly closer XY or "
+                            "tilted pitch (60-75 deg) to avoid re-entering full extension"
+                        )
+                    else:
+                        hint = self._probe_nearby_reachable_hint(
+                            raw_dispatch,
+                            dispatch_lock,
+                            arm=arm,
+                            p_goal=p_goal_est,
+                            base_kwargs=kw,
+                        )
                     if hint:
                         new_text = f"{exc.text}\n  {hint}"
                         exc.text = new_text
