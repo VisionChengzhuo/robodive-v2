@@ -1,0 +1,971 @@
+"""RoboDive v2 System-2 Full-Duplex Episode Runner & Mode Switch (`sync_baseline` vs `robodive_v2`).
+
+Zero-intrusion integration with upstream HexaShell:
+- `mode="sync_baseline"`: executes `hexashell.runtime.episode.Episode` verbatim, adding only
+  passive wall-clock telemetry (`robodive_latency.json`).
+- `mode="robodive_v2"`: runs full-duplex System-2 streaming loop combining:
+  1. Incremental JSON + Python AST statement-level streaming dispatch to persistent `Kernel` REPL
+     with PyRUA-Duplex `ExecutedStatementLedger`.
+  2. Mid-stream speculative SAM 3 perception prefetch (`find`/`measure`) with post-motion
+     stale-frame suppression.
+  3. `K=2` Cell rolling double-buffering overlapping cloud thinking + `sys0.dry_run_cell(...)`
+     with `async_cruise` physical motion (append-only conversation snapshot preserves KV-cache).
+  4. Tiered safety boundary (`async_cruise` / `commit_lock` / `sync_settle_barrier`) + dynamic
+     `DisturbanceEvent` handling.
+  5. Full-chain conservation-verified `LatencyBreakdownTracker` + strict zero-sim-depth guard
+     + optional isolated `realtime_20hz_stress` hold-still ticker (NEVER mixed with `official_step`).
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass, field
+import json
+from pathlib import Path
+import queue
+import threading
+import time
+from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence, Tuple
+
+from .contracts import (
+    ComplianceError,
+    DisturbanceEvent,
+    DuplexConfig,
+    EpisodeLatencyBreakdown,
+    FrameObsSnapshot,
+    JevVerdict,
+    PrefetchRequest,
+    PreemptReceipt,
+    Sys0MotionProtocol,
+    Sys1PerceptionProtocol,
+    Sys1VerifierProtocol,
+    mono_now,
+)
+from .double_buffer import DoubleBufferCoordinator, StandbyCandidate
+from .latency_tracker import LatencyBreakdownTracker
+from .safety_boundary import (
+    ExecutedStatementLedger,
+    ExecutedStatementRecord,
+    SafetyBoundaryController,
+    classify_call_safety,
+)
+from .stream_ast import (
+    IncrementalASTStreamSplitter,
+    IncrementalJsonCodeExtractor,
+    SpeculativePerceptionIntent,
+    StreamedStatement,
+)
+from .streaming_gateway import StreamingGatewayAdapter, StreamingReply
+
+# Sentinel marking end of statement stream queue
+_STREAM_EOF = object()
+
+
+@dataclass
+class StatementExecOutcome:
+    """Outcome of running one streamed statement against a persistent REPL kernel."""
+
+    output: str = ""
+    error: Optional[str] = None
+    stopped: bool = False
+    restarted: bool = False
+    elapsed_s: float = 0.0
+    calls: List[Dict[str, Any]] = field(default_factory=list)
+
+
+class RealtimeHoldStillTicker:
+    """Isolated 20 Hz hold-still ticker for `sim_clock_mode='realtime_20hz_stress'` ONLY.
+
+    Advances simulation physics during stationary cloud waits so sync baseline and
+    RoboDive v2 can be compared head-to-head when targets move while System-2 thinks.
+    NEVER activated in `official_step` mode.
+    """
+
+    def __init__(
+        self,
+        step_fn: Callable[[], None],
+        *,
+        hz: float = 20.0,
+        stop_cond: Callable[[], bool] = lambda: False,
+    ) -> None:
+        self._step_fn = step_fn
+        self._dt = 1.0 / max(1.0, float(hz))
+        self._stop_cond = stop_cond
+        self._stop_ev = threading.Event()
+        self._thread: Optional[threading.Thread] = None
+        self.steps_ticked: int = 0
+
+    def start(self) -> None:
+        if self._thread is not None:
+            return
+        self._stop_ev.clear()
+
+        def _loop() -> None:
+            next_t = time.monotonic() + self._dt
+            while not self._stop_ev.is_set() and not self._stop_cond():
+                wait_s = next_t - time.monotonic()
+                if wait_s > 0:
+                    if self._stop_ev.wait(wait_s):
+                        break
+                if self._stop_ev.is_set() or self._stop_cond():
+                    break
+                try:
+                    self._step_fn()
+                    self.steps_ticked += 1
+                except Exception:
+                    break
+                next_t += self._dt
+
+        self._thread = threading.Thread(target=_loop, name="robodive-20hz-stress", daemon=True)
+        self._thread.start()
+
+    def stop(self) -> None:
+        self._stop_ev.set()
+        if self._thread is not None:
+            self._thread.join(timeout=1.0)
+            self._thread = None
+
+
+class DuplexDispatchInterceptor:
+    """Wraps `session.dispatch` to enforce zero-sim-depth, safety tiers, prefetch hits, and timing."""
+
+    def __init__(
+        self,
+        raw_dispatch: Callable[[str, tuple, dict], Any],
+        *,
+        config: DuplexConfig,
+        safety: SafetyBoundaryController,
+        tracker: LatencyBreakdownTracker,
+        sys1_perception: Optional[Sys1PerceptionProtocol] = None,
+        get_current_fk: Optional[Callable[[], Mapping[str, Any]]] = None,
+        get_latest_frame: Optional[Callable[[], Optional[FrameObsSnapshot]]] = None,
+        settle_step_fn: Optional[Callable[[], Optional[FrameObsSnapshot]]] = None,
+        on_async_cruise_enter: Optional[Callable[[str, tuple, dict], None]] = None,
+        clock: Optional[Callable[[], float]] = None,
+    ) -> None:
+        self._raw_dispatch = raw_dispatch
+        self.cfg = config
+        self.safety = safety
+        self.tracker = tracker
+        self.sys1_perception = sys1_perception
+        self._get_current_fk = get_current_fk
+        self._get_latest_frame = get_latest_frame
+        self._settle_step_fn = settle_step_fn
+        self._on_async_cruise_enter = on_async_cruise_enter
+        self._clock = clock
+        self._frame_counter: int = 0
+        self.saw_motion_in_cell: bool = False
+        self.saw_settle_barrier_in_cell: bool = False
+
+    def reset_cell_flags(self) -> None:
+        self.saw_motion_in_cell = False
+        self.saw_settle_barrier_in_cell = False
+
+    def dispatch(self, name: str, args: tuple, kwargs: dict) -> Any:
+        op = str(name or "").strip().lower()
+
+        # Hard zero-sim-depth redline guard
+        if op == "depth":
+            raise ComplianceError("Zero-sim-depth redline violation: robot.depth() is forbidden in RoboDive v2")
+
+        cur_fk = self._get_current_fk() if self._get_current_fk is not None else None
+        tier = classify_call_safety(op, args, kwargs, current_fk=cur_fk, config=self.cfg)
+
+        # Perception calls: enforce sync_settle_barrier after motion + check speculative SAM 3 prefetch
+        if op in ("find", "measure"):
+            self.saw_settle_barrier_in_cell = True
+            if self.saw_motion_in_cell and self._get_latest_frame is not None:
+                self.safety.acquire_settle_barrier(
+                    self._get_latest_frame,
+                    settle_step_fn=self._settle_step_fn,
+                )
+            cached = self._try_consume_prefetch(op, args, kwargs)
+            if cached is not None:
+                return cached
+            with self.safety.guard_tier("sync_settle_barrier"):
+                with self.tracker.span("perception_wait"):
+                    return self._raw_dispatch(name, args, kwargs)
+
+        # Render / camera image capture calls
+        if op in ("look", "look_from", "image"):
+            self.saw_settle_barrier_in_cell = True
+            if self.saw_motion_in_cell and self._get_latest_frame is not None:
+                self.safety.acquire_settle_barrier(
+                    self._get_latest_frame,
+                    settle_step_fn=self._settle_step_fn,
+                )
+            with self.safety.guard_tier("sync_settle_barrier"):
+                with self.tracker.span("render"):
+                    return self._raw_dispatch(name, args, kwargs)
+
+        # Dry-run planning check (zero motion, no sim steps)
+        if kwargs.get("dry_run") is True:
+            with self.tracker.span("sys0_plan"):
+                return self._raw_dispatch(name, args, kwargs)
+
+        # Motion calls
+        if op in ("goto", "gripper", "home", "wait", "arc", "both"):
+            self.saw_motion_in_cell = True
+            with self.safety.guard_tier(tier):
+                if tier == "async_cruise" and self._on_async_cruise_enter is not None:
+                    self._on_async_cruise_enter(name, args, kwargs)
+                with self.tracker.span("sim_motion"):
+                    result = self._raw_dispatch(name, args, kwargs)
+            self._frame_counter += 1
+            latest = self._get_latest_frame() if self._get_latest_frame is not None else None
+            end_fid = latest.frame_id if latest is not None else self._frame_counter
+            self.safety.record_motion_completed(end_fid)
+            if self.sys1_perception is not None:
+                self.sys1_perception.invalidate_before(end_fid + 1)
+            return result
+
+        # Metadata / pure read calls (`task`, `state`, `camera`, `things`, `to_pixel`, `to_world`)
+        bucket = "perception_wait" if op == "to_world" else "overhead"
+        with self.tracker.span(bucket):
+            return self._raw_dispatch(name, args, kwargs)
+
+    def _try_consume_prefetch(self, op: str, args: tuple, kwargs: dict) -> Optional[Any]:
+        if not self.cfg.enable_speculative_prefetch or self.sys1_perception is None:
+            return None
+        query: Optional[str] = None
+        cam: Optional[str] = None
+        if op == "measure" and args and isinstance(args[0], str):
+            query = args[0].strip()
+        elif op == "find":
+            if len(args) >= 1 and isinstance(args[0], str):
+                cam = args[0].strip()
+            if len(args) >= 2 and isinstance(args[1], str):
+                query = args[1].strip()
+            if isinstance(kwargs.get("cam"), str):
+                cam = kwargs["cam"].strip()
+            if isinstance(kwargs.get("text"), str):
+                query = kwargs["text"].strip()
+        if not query:
+            return None
+
+        min_fid = self.safety.last_motion_end_frame_id + 1 if self.saw_motion_in_cell else 0
+        hit = self.sys1_perception.consume_prefetched(
+            query,
+            op_kind="measure" if op == "measure" else "find",
+            cam=cam,
+            min_frame_id=min_fid,
+        )
+        if hit is not None and hit.ok:
+            self.tracker.record_prefetch_hit(hit.latency_s)
+            return hit.value
+        self.tracker.record_prefetch_miss()
+        return None
+
+
+class StreamedCellExecutor:
+    """Executes one streaming `python(code=...)` tool call statement-by-statement concurrently with SSE."""
+
+    def __init__(
+        self,
+        *,
+        cell_id: int,
+        run_statement: Callable[[str], StatementExecOutcome],
+        config: DuplexConfig,
+        safety: SafetyBoundaryController,
+        tracker: LatencyBreakdownTracker,
+        sys1_perception: Optional[Sys1PerceptionProtocol] = None,
+        get_frame_id: Callable[[], int] = lambda: 0,
+        get_sim_step: Callable[[], Optional[int]] = lambda: None,
+        clock: Optional[Callable[[], float]] = None,
+    ) -> None:
+        self.cell_id = cell_id
+        self._run_statement = run_statement
+        self.cfg = config
+        self.safety = safety
+        self.tracker = tracker
+        self.sys1_perception = sys1_perception
+        self._get_frame_id = get_frame_id
+        self._get_sim_step = get_sim_step
+        self._clock = clock
+
+        self.json_extractor = IncrementalJsonCodeExtractor(target_key="code")
+        self.splitter = IncrementalASTStreamSplitter(clock=clock)
+        self.ledger = ExecutedStatementLedger(cell_id=cell_id)
+
+        self._q: "queue.Queue[Any]" = queue.Queue()
+        self._stop_on_error = threading.Event()
+        self._preempted_reason: Optional[str] = None
+        self._first_exec_start_mono: Optional[float] = None
+        self._last_exec_end_mono: Optional[float] = None
+        self._outputs: List[str] = []
+        self._first_error: Optional[str] = None
+        self._stopped: bool = False
+        self._restarted: bool = False
+        self._all_calls: List[Dict[str, Any]] = []
+        self._prefetch_seq: int = 0
+        self._worker_thread: Optional[threading.Thread] = None
+
+    def start(self) -> None:
+        if not self.cfg.enable_stream_ast_dispatch:
+            return
+        self._worker_thread = threading.Thread(
+            target=self._exec_loop,
+            name=f"robodive-stmt-exec-{self.cell_id}",
+            daemon=True,
+        )
+        self._worker_thread.start()
+
+    def on_arg_delta(self, arg_delta: str) -> None:
+        """Feed one live SSE JSON `arguments` delta."""
+        code_delta = self.json_extractor.feed(arg_delta)
+        if not code_delta:
+            return
+        stmts, intents = self.splitter.feed(code_delta)
+        if self.cfg.enable_speculative_prefetch and intents:
+            for intent in intents:
+                self._fire_prefetch(intent)
+        if self.cfg.enable_stream_ast_dispatch:
+            for stmt in stmts:
+                self._q.put(stmt)
+
+    def notify_preempted(self, reason: str) -> None:
+        self._preempted_reason = reason
+        self._stop_on_error.set()
+
+    def finish_stream(self, stream_done_mono: float) -> Tuple[StatementExecOutcome, ExecutedStatementLedger]:
+        """Flush final statements, join worker, compute exact `stream_ast_lead_s`, return merged outcome."""
+        if not self.cfg.enable_stream_ast_dispatch:
+            full_code = self.json_extractor.full_code
+            if full_code.strip():
+                t0 = mono_now(self._clock)
+                sb = self._get_sim_step()
+                out = self._run_statement(full_code)
+                sa = self._get_sim_step()
+                self.ledger.record(
+                    ExecutedStatementRecord(
+                        index=1,
+                        code=full_code,
+                        status="error" if out.error else "executed",
+                        output=out.output,
+                        error=out.error,
+                        elapsed_s=max(0.0, mono_now(self._clock) - t0),
+                        step_before=sb,
+                        step_after=sa,
+                    )
+                )
+                return out, self.ledger
+            return StatementExecOutcome(), self.ledger
+
+        try:
+            tail_stmts = self.splitter.finalize()
+        except SyntaxError as exc:
+            tail_stmts = []
+            if self._first_error is None:
+                self._first_error = f"SyntaxError: {exc}"
+                self._stop_on_error.set()
+
+        for stmt in tail_stmts:
+            self._q.put(stmt)
+        self._q.put(_STREAM_EOF)
+
+        if self._worker_thread is not None:
+            self._worker_thread.join()
+
+        # Credit exact AST streaming head start saved BEFORE stream reached `[DONE]`!
+        if self._first_exec_start_mono is not None and self._last_exec_end_mono is not None:
+            lead_end = min(stream_done_mono, self._last_exec_end_mono)
+            lead_s = max(0.0, lead_end - self._first_exec_start_mono)
+            if lead_s > 0.0:
+                self.tracker.record_stream_ast_lead(lead_s)
+
+        merged = StatementExecOutcome(
+            output="".join(self._outputs),
+            error=self._first_error,
+            stopped=self._stopped,
+            restarted=self._restarted,
+            elapsed_s=(
+                max(0.0, self._last_exec_end_mono - self._first_exec_start_mono)
+                if self._first_exec_start_mono is not None and self._last_exec_end_mono is not None
+                else 0.0
+            ),
+            calls=self._all_calls,
+        )
+        return merged, self.ledger
+
+    def _fire_prefetch(self, intent: SpeculativePerceptionIntent) -> None:
+        if self.sys1_perception is None:
+            return
+        self._prefetch_seq += 1
+        req = PrefetchRequest(
+            request_id=f"c{self.cell_id}_p{self._prefetch_seq}",
+            query=intent.query,
+            op_kind=intent.op_kind,
+            cam=intent.cam,
+            frame_id=self._get_frame_id(),
+            mono_ts=intent.discovered_mono,
+            generation=self.safety.generation,
+        )
+        try:
+            self.sys1_perception.prefetch_perception(req)
+        except Exception:
+            pass
+
+    def _exec_loop(self) -> None:
+        while True:
+            item = self._q.get()
+            if item is _STREAM_EOF:
+                break
+            stmt: StreamedStatement = item
+            if self._stop_on_error.is_set() or self._stopped:
+                status = "skipped_after_preempt" if self._preempted_reason else "skipped_after_error"
+                self.ledger.record(
+                    ExecutedStatementRecord(
+                        index=stmt.index,
+                        code=stmt.code,
+                        status=status,
+                        safety_tier=stmt.safety_tier,
+                    )
+                )
+                continue
+
+            t0 = mono_now(self._clock)
+            if self._first_exec_start_mono is None:
+                self._first_exec_start_mono = t0
+            sb = self._get_sim_step()
+            out = self._run_statement(stmt.code)
+            t1 = mono_now(self._clock)
+            sa = self._get_sim_step()
+            self._last_exec_end_mono = t1
+
+            if out.output:
+                self._outputs.append(out.output)
+            self._all_calls.extend(out.calls)
+            if out.stopped:
+                self._stopped = True
+            if out.restarted:
+                self._restarted = True
+
+            if out.error:
+                self._first_error = out.error
+                self._stop_on_error.set()
+                self.ledger.record(
+                    ExecutedStatementRecord(
+                        index=stmt.index,
+                        code=stmt.code,
+                        status="error",
+                        output=out.output,
+                        error=out.error,
+                        elapsed_s=max(0.0, t1 - t0),
+                        step_before=sb,
+                        step_after=sa,
+                        safety_tier=stmt.safety_tier,
+                    )
+                )
+            elif self._preempted_reason:
+                self.ledger.record(
+                    ExecutedStatementRecord(
+                        index=stmt.index,
+                        code=stmt.code,
+                        status="preempted",
+                        output=out.output,
+                        error=self._preempted_reason,
+                        elapsed_s=max(0.0, t1 - t0),
+                        step_before=sb,
+                        step_after=sa,
+                        safety_tier=stmt.safety_tier,
+                    )
+                )
+            else:
+                self.ledger.record(
+                    ExecutedStatementRecord(
+                        index=stmt.index,
+                        code=stmt.code,
+                        status="executed",
+                        output=out.output,
+                        elapsed_s=max(0.0, t1 - t0),
+                        step_before=sb,
+                        step_after=sa,
+                        safety_tier=stmt.safety_tier,
+                    )
+                )
+
+
+class DuplexEpisodeRunner:
+    """Unified RoboDive v2 Episode Runner with zero-intrusion `sync_baseline` vs `robodive_v2` switch."""
+
+    def __init__(
+        self,
+        config: DuplexConfig,
+        *,
+        sys1_perception: Optional[Sys1PerceptionProtocol] = None,
+        sys1_verifier: Optional[Sys1VerifierProtocol] = None,
+        sys0_motion: Optional[Sys0MotionProtocol] = None,
+        clock: Optional[Callable[[], float]] = None,
+    ) -> None:
+        self.cfg = config
+        self.sys1_perception = sys1_perception
+        self.sys1_verifier = sys1_verifier
+        self.sys0_motion = sys0_motion
+        self._clock = clock
+        self.safety = SafetyBoundaryController(config, clock=clock)
+        self.tracker = LatencyBreakdownTracker(
+            mode=config.mode,
+            clock_mode=config.clock_mode,
+            clock=clock,
+        )
+        self.double_buffer = DoubleBufferCoordinator(
+            config,
+            self.safety,
+            self.tracker,
+            sys0=sys0_motion,
+            clock=clock,
+        )
+
+    def handle_disturbance(self, event: DisturbanceEvent) -> PreemptReceipt:
+        """Route a pure-RGB `DisturbanceEvent` through `commit_lock` gate -> System-0 -> K=2 cancel."""
+        t0 = mono_now(self._clock)
+        gate = self.safety.evaluate_preempt(event)
+        if gate.deferred_commit_lock:
+            self.tracker.record_preempt(reaction_ms=0.0, deferred_commit_lock=True)
+            return PreemptReceipt(
+                accepted=False,
+                action_taken="deferred_commit_lock",
+                deferred_commit_lock=True,
+                preempt_latency_ms=max(0.0, (mono_now(self._clock) - t0) * 1000.0),
+                reason=gate.reason,
+            )
+        if not gate.allow_immediate:
+            return PreemptReceipt(
+                accepted=False,
+                action_taken="ignored",
+                deferred_commit_lock=False,
+                preempt_latency_ms=max(0.0, (mono_now(self._clock) - t0) * 1000.0),
+                reason=gate.reason,
+            )
+
+        if self.sys0_motion is not None:
+            receipt = self.sys0_motion.request_preempt(event)
+        else:
+            action = "abort_replan" if event.kind in ("sudden_obstacle", "hard_stop") or event.displacement_m >= 0.12 else "hot_swap"
+            receipt = PreemptReceipt(
+                accepted=True,
+                action_taken=action,
+                deferred_commit_lock=False,
+                preempt_latency_ms=max(0.0, (mono_now(self._clock) - t0) * 1000.0),
+                fresh_frame_id=event.frame_id,
+                reason=f"duplex_default_{action}",
+            )
+
+        if receipt.deferred_commit_lock:
+            self.tracker.record_preempt(reaction_ms=receipt.preempt_latency_ms, deferred_commit_lock=True)
+            return receipt
+
+        if receipt.accepted:
+            self.tracker.record_preempt(reaction_ms=receipt.preempt_latency_ms, deferred_commit_lock=False)
+            if receipt.action_taken == "abort_replan":
+                self.double_buffer.invalidate_standby(f"preempt:{event.kind}")
+        return receipt
+
+    def run_hexashell_episode(
+        self,
+        session: Any,
+        settings: Any,
+        result_dir: Path,
+    ) -> EpisodeLatencyBreakdown:
+        """Run one HexaShell episode under either `sync_baseline` (verbatim) or `robodive_v2`."""
+        from hexashell.runtime.episode import Episode
+
+        self.cfg.validate_compliance(
+            active_model=str(getattr(settings, "model", "")),
+            active_effort=getattr(settings, "reasoning_effort", None),
+        )
+        out_dir = Path(result_dir)
+        self.tracker.start_episode()
+
+        if self.cfg.mode == "sync_baseline":
+            # 100% verbatim upstream HexaShell baseline path with passive wall-clock wrapper
+            ep = Episode(session, settings, out_dir)
+            orig_dispatch = session.dispatch
+
+            def _passive_dispatch(name: str, args: tuple, kwargs: dict) -> Any:
+                op = str(name or "").strip().lower()
+                if op == "depth" and not bool(getattr(settings, "depth", False)):
+                    raise ComplianceError("Zero-sim-depth violation in sync_baseline")
+                if op in ("goto", "gripper", "home", "wait", "arc", "both") and not kwargs.get("dry_run"):
+                    with self.tracker.span("sim_motion"):
+                        return orig_dispatch(name, args, kwargs)
+                if op in ("find", "measure", "to_world"):
+                    with self.tracker.span("perception_wait"):
+                        return orig_dispatch(name, args, kwargs)
+                if op in ("look", "look_from", "image"):
+                    with self.tracker.span("render"):
+                        return orig_dispatch(name, args, kwargs)
+                return orig_dispatch(name, args, kwargs)
+
+            session.dispatch = _passive_dispatch
+            try:
+                ep._setup()
+                orig_ask = ep.gateway.ask
+
+                def _timed_ask(*a: Any, **kw: Any) -> Any:
+                    ticker = None
+                    if self.cfg.clock_mode == "realtime_hold_still_20hz":
+                        ticker = RealtimeHoldStillTicker(
+                            lambda: orig_dispatch("wait", (1,), {}),
+                            hz=self.cfg.realtime_stress_hz,
+                            stop_cond=lambda: bool(session.over),
+                        )
+                        ticker.start()
+                    try:
+                        with self.tracker.span("cloud_wait"):
+                            reply = orig_ask(*a, **kw)
+                        self.tracker.record_turn(1)
+                        self.tracker.record_first_turn_ttft(getattr(reply, "seconds", None))
+                        return reply
+                    finally:
+                        if ticker is not None:
+                            ticker.stop()
+
+                ep.gateway.ask = _timed_ask
+                ep._loop()
+            finally:
+                ep._wrap_up()
+                session.dispatch = orig_dispatch
+                if session.step is not None:
+                    self.tracker.set_sim_steps(int(session.step))
+                breakdown = self.tracker.finalize()
+                self._write_breakdown(ep.rec.dir, breakdown)
+            return breakdown
+
+        # Full-duplex RoboDive v2 execution path
+        ep = Episode(session, settings, out_dir)
+        orig_dispatch = session.dispatch
+        adapter = StreamingGatewayAdapter(None, config=self.cfg, clock=self._clock)
+        disturbance_seen_in_turn = [False]
+
+        def _get_current_fk() -> Mapping[str, Any]:
+            try:
+                st = orig_dispatch("state", (), {})
+                if isinstance(st, Mapping):
+                    return st
+                at = getattr(st, "at", None)
+                angles = getattr(st, "angles", None)
+                if at is not None:
+                    return {"at": tuple(at), "angles": tuple(angles) if angles is not None else ()}
+            except Exception:
+                pass
+            return {}
+
+        def _on_async_cruise(name: str, args: tuple, kwargs: dict) -> None:
+            if not self.cfg.enable_k2_double_buffer or ep.conv is None:
+                return
+            pred_fk = self._estimate_target_fk(name, args, kwargs)
+            if not pred_fk:
+                return
+            est_rem_s = max(self.cfg.k2_min_remaining_s, float(kwargs.get("_est_duration_s", 2.0)))
+            snap_msgs = list(ep.conv.wire())
+            snap_msgs.append(
+                {
+                    "role": "user",
+                    "content": (
+                        f"[In-flight async_cruise motion {name} -> predicted pose {pred_fk}; "
+                        "prepare next cell assuming clean arrival.]"
+                    ),
+                }
+            )
+
+            def _standby_planner(
+                frozen_msgs: List[Dict[str, Any]],
+                _fk: Mapping[str, Any],
+                feedback: Optional[str],
+                cancel_ev: threading.Event,
+            ) -> Tuple[str, StreamingReply, List[Dict[str, Any]]]:
+                msgs = list(frozen_msgs)
+                if feedback:
+                    msgs.append({"role": "user", "content": feedback})
+                rep = adapter.ask_streaming(
+                    msgs,
+                    ep.tools,
+                    deadline=ep.deadline,
+                    stop=lambda: ep.session.over or cancel_ev.is_set(),
+                    cancel_event=cancel_ev,
+                )
+                code_str = ""
+                for c in rep.calls:
+                    fn = c.get("function") or {}
+                    if fn.get("name") == "python":
+                        try:
+                            code_str = str(json.loads(fn.get("arguments") or "{}").get("code") or "")
+                        except Exception:
+                            code_str = ""
+                        break
+                return code_str, rep, [{"code": code_str}]
+
+            self.double_buffer.spawn_standby(
+                planner_fn=_standby_planner,
+                messages_snapshot=snap_msgs,
+                predicted_start_fk=pred_fk,
+                remaining_est_s=est_rem_s,
+                progress_frac=max(self.cfg.k2_min_progress_frac, 0.25),
+                has_pending_barrier=interceptor.saw_settle_barrier_in_cell,
+            )
+
+        interceptor = DuplexDispatchInterceptor(
+            orig_dispatch,
+            config=self.cfg,
+            safety=self.safety,
+            tracker=self.tracker,
+            sys1_perception=self.sys1_perception,
+            get_current_fk=_get_current_fk,
+            on_async_cruise_enter=_on_async_cruise,
+            clock=self._clock,
+        )
+        session.dispatch = interceptor.dispatch
+        try:
+            ep._setup()
+            adapter.gateway = ep.gateway
+            self._run_duplex_loop(ep, interceptor, orig_dispatch, adapter, _get_current_fk, disturbance_seen_in_turn)
+        finally:
+            self.double_buffer.close()
+            ep._wrap_up()
+            session.dispatch = orig_dispatch
+            if session.step is not None:
+                self.tracker.set_sim_steps(int(session.step))
+            breakdown = self.tracker.finalize()
+            self._write_breakdown(ep.rec.dir, breakdown)
+        return breakdown
+
+    @staticmethod
+    def _estimate_target_fk(name: str, args: tuple, kwargs: dict) -> Dict[str, Any]:
+        op = str(name or "").strip().lower()
+        if op != "goto":
+            return {}
+        xyz = kwargs.get("xyz")
+        if xyz is None:
+            if len(args) >= 2 and isinstance(args[0], str) and args[1] is not None:
+                xyz = args[1]
+            elif len(args) >= 1 and not isinstance(args[0], str) and args[0] is not None:
+                xyz = args[0]
+        if isinstance(xyz, (list, tuple)) and len(xyz) >= 3:
+            out: Dict[str, Any] = {"at": (float(xyz[0]), float(xyz[1]), float(xyz[2]))}
+            if all(kwargs.get(k) is not None for k in ("pitch", "yaw", "roll")):
+                out["angles"] = (float(kwargs["pitch"]), float(kwargs["yaw"]), float(kwargs["roll"]))
+            return out
+        return {}
+
+    def _run_duplex_loop(
+        self,
+        ep: Any,
+        interceptor: DuplexDispatchInterceptor,
+        raw_dispatch: Callable[[str, tuple, dict], Any],
+        adapter: StreamingGatewayAdapter,
+        get_current_fk: Callable[[], Mapping[str, Any]],
+        disturbance_seen_in_turn: List[bool],
+    ) -> None:
+        """Full-duplex streaming loop preserving HexaShell's exact Conversation & Verdict semantics."""
+        s = ep.s
+        nudges = s.nudges
+        pending_standby: Optional[StandbyCandidate] = None
+
+        while True:
+            if ep.session.over:
+                ep.end = "episode_over"
+                return
+            if ep.turns >= s.max_turns:
+                ep.end = "turn_limit"
+                return
+            if ep._agent_seconds() >= s.budget_s or time.monotonic() >= ep.deadline:
+                ep.end = "time_limit"
+                return
+            dropped = ep.conv.trim()
+            if dropped:
+                ep.rec.event(
+                    {
+                        "kind": "pictures_dropped",
+                        "numbers": dropped,
+                        "total": ep.conv.dropped,
+                        "thinking_cleared": ep.conv.thinking_cleared,
+                    }
+                )
+            if ep._compaction_due():
+                if not ep._compact("context_limit"):
+                    return
+                continue
+
+            ep.turn_pictures = []
+            interceptor.reset_cell_flags()
+            disturbance_seen_in_turn[0] = False
+            turn_had_error = False
+            turn_note_changed = False
+
+            # Use pre-validated K=2 standby candidate if available (0 ms cloud wait!)
+            if pending_standby is not None:
+                reply = pending_standby.reply
+                pending_standby = None
+                ep.turns += 1
+                self.tracker.record_turn(1)
+                for k in ep.tokens:
+                    ep.tokens[k] += reply.usage.get(k, 0)
+                calls = [ep._normalise(c, i) for i, c in enumerate(reply.calls)]
+                ep.conv.assistant(reply.text, calls, reply.raw_message.get("_blocks"))
+                ep._count(reply)
+                for call in calls:
+                    ep.conv.tool(call["id"], ep._answer(call))
+            else:
+                # Stream live SSE turn with statement-level AST dispatch & speculative SAM 3 prefetch
+                exec_by_idx: Dict[int, StreamedCellExecutor] = {}
+                exec_lock = threading.Lock()
+
+                def _on_delta(call_idx: int, tool_name: str, arg_delta: str, _ts: float) -> None:
+                    if tool_name != "python":
+                        return
+                    with exec_lock:
+                        ex = exec_by_idx.get(call_idx)
+                        if ex is None:
+                            ep.cells += 1
+                            cid = ep.cells
+                            ex = StreamedCellExecutor(
+                                cell_id=cid,
+                                run_statement=lambda code: self._run_kernel_stmt(ep.kernel, code),
+                                config=self.cfg,
+                                safety=self.safety,
+                                tracker=self.tracker,
+                                sys1_perception=self.sys1_perception,
+                                get_sim_step=lambda: ep.session.step,
+                                clock=self._clock,
+                            )
+                            ex.start()
+                            exec_by_idx[call_idx] = ex
+                    ex.on_arg_delta(arg_delta)
+
+                ticker = None
+                if self.cfg.clock_mode == "realtime_hold_still_20hz":
+                    ticker = RealtimeHoldStillTicker(
+                        lambda: raw_dispatch("wait", (1,), {}),
+                        hz=self.cfg.realtime_stress_hz,
+                        stop_cond=lambda: bool(ep.session.over) or self.tracker.is_in_motion,
+                    )
+                    ticker.start()
+
+                try:
+                    with self.tracker.span("cloud_wait"):
+                        reply = adapter.ask_streaming(
+                            ep.conv.wire(),
+                            ep.tools,
+                            deadline=ep.deadline,
+                            stop=lambda: ep.session.over,
+                            on_tool_arg_delta=_on_delta if self.cfg.enable_stream_ast_dispatch else None,
+                        )
+                    self.tracker.record_first_turn_ttft(reply.ttft_s)
+                finally:
+                    if ticker is not None:
+                        ticker.stop()
+
+                stream_done_mono = mono_now(self._clock)
+                ep.turns += 1
+                self.tracker.record_turn(1)
+                for k in ep.tokens:
+                    ep.tokens[k] += reply.usage.get(k, 0)
+                calls = [ep._normalise(c, i) for i, c in enumerate(reply.calls)]
+                ep.conv.assistant(
+                    reply.text,
+                    calls,
+                    reply.raw_message.get("_blocks"),
+                    reply.reasoning if s.history_reasoning and s.api == "openai" else None,
+                )
+                ep._count(reply)
+
+                if not calls:
+                    if nudges <= 0:
+                        ep.end = "no_tool_call"
+                        return
+                    nudges -= 1
+                    ep.conv.user(ep.session.nudge_text())
+                    continue
+
+                for idx, call in enumerate(calls):
+                    if idx in exec_by_idx:
+                        ex = exec_by_idx[idx]
+                        outcome, ledger = ex.finish_stream(stream_done_mono)
+                        for c in outcome.calls:
+                            ep.robot_calls[c["name"]] = ep.robot_calls.get(c["name"], 0) + 1
+                        text = outcome.output
+                        if outcome.error:
+                            turn_had_error = True
+                            text = (text.rstrip("\n") + "\n" if text.strip() else "") + outcome.error
+                        if ledger.interrupted_reason:
+                            text = (text.rstrip("\n") + "\n" if text.strip() else "") + ledger.format_for_system2()
+                        text = text.strip("\n") or "(no output)"
+                        after = ep.session.step
+                        status = [
+                            f"step {after} of {ep.session.step_limit}" if after is not None else "",
+                            f"reply {ep.turns} of {s.max_turns}",
+                        ]
+                        text += "\n— " + " · ".join(x for x in status if x)
+                        note = ep.session.cell_note()
+                        if note:
+                            turn_note_changed = True
+                            text += "\n" + note
+                            self.double_buffer.invalidate_standby("dynamic_instruction_changed")
+                        if outcome.stopped or ep.session.over:
+                            text += "\n" + ep._over_text()
+                        ep.conv.tool(call["id"], text)
+                    else:
+                        ep.conv.tool(call["id"], ep._answer(call))
+
+            if ep.turn_pictures:
+                from hexashell.runtime.episode import PICTURES_PER_TURN
+
+                pics = ep.turn_pictures[-PICTURES_PER_TURN:]
+                skipped = len(ep.turn_pictures) - len(pics)
+                intro = "Pictures from robot.look() in this turn" + (
+                    f" (the first {skipped} were left out: at most {PICTURES_PER_TURN} per turn)" if skipped else ""
+                )
+                ep.conv.user(intro + ":", pics)
+            ep.session.pictures_shown()
+            if ep.finish is not None:
+                ep.end = "finish"
+                return
+            if self.double_buffer.has_standby_or_inflight and not ep.session.over:
+                swap = self.double_buffer.await_and_validate_swap(
+                    get_current_fk(),
+                    cell_ok=not turn_had_error,
+                    instruction_changed=turn_note_changed,
+                    has_disturbance=disturbance_seen_in_turn[0],
+                    has_settle_barrier=interceptor.saw_settle_barrier_in_cell,
+                )
+                if swap.accepted and swap.candidate is not None:
+                    pending_standby = swap.candidate
+
+    @staticmethod
+    def _run_kernel_stmt(kernel: Any, code: str) -> StatementExecOutcome:
+        res = kernel.run(code)
+        return StatementExecOutcome(
+            output=res.output,
+            error=res.error,
+            stopped=res.stopped,
+            restarted=res.restarted,
+            elapsed_s=res.elapsed,
+            calls=list(res.calls),
+        )
+
+    @staticmethod
+    def _write_breakdown(folder: Path, breakdown: EpisodeLatencyBreakdown) -> None:
+        try:
+            bdict = breakdown.to_dict()
+            target = Path(folder) / "robodive_latency.json"
+            target.write_text(json.dumps(bdict, indent=2), encoding="utf-8")
+            # Enrich result.json with verifier-expected clock_mode & transparent latency fields
+            res_path = Path(folder) / "result.json"
+            if res_path.is_file():
+                res = json.loads(res_path.read_text(encoding="utf-8"))
+                res["robodive_mode"] = bdict["mode"]
+                res["clock_mode"] = bdict["clock_mode"]
+                res["latency_breakdown"] = bdict
+                for k in (
+                    "completion_time_s",
+                    "sim_motion_s",
+                    "cloud_wait_s",
+                    "render_s",
+                    "perception_s",
+                    "idle_wait_ratio",
+                    "first_turn_ttft_s",
+                ):
+                    res[k] = bdict[k]
+                res_path.write_text(json.dumps(res, indent=2), encoding="utf-8")
+        except Exception:
+            pass

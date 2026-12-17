@@ -1,0 +1,707 @@
+"""Incremental JSON-code unescaper, Python AST statement splitter & mid-stream SAM 3 prefetch scanner.
+
+Absorbs PyRUA-Duplex streaming execution into HexaShell's persistent Python REPL:
+1. `IncrementalJsonCodeExtractor` streams decoded Python source characters directly from
+   live SSE `tool_calls[].function.arguments` JSON deltas (`{"code": "..."}`).
+2. `IncrementalASTStreamSplitter` tracks lexical nesting/strings/compound blocks and emits
+   each complete top-level `ast.stmt` the instant it is syntactically closed, without waiting
+   for `[DONE]`.
+3. `SpeculativePerceptionScanner` detects `robot.find(...)` / `robot.measure(...)` literal
+   queries mid-stream to fire async SAM 3 prefetch — strictly suppressing speculative prefetch
+   after any motion call in the same cell to prevent stale-frame precision loss.
+"""
+
+from __future__ import annotations
+
+import ast
+from dataclasses import dataclass, field
+import re
+from typing import Callable, List, Literal, Optional, Sequence, Set, Tuple
+
+from .contracts import SafetyTier, mono_now
+
+# Compound statement starters & continuations at column 0
+_COMPOUND_START_RE = re.compile(
+    r"^(?:async\s+)?(?:def|class|if|for|while|try|with|match)\b|^@"
+)
+_COMPOUND_CONT_RE = re.compile(r"^(?:elif|else|except|finally|case)\b")
+
+# Motion calls that invalidate pre-motion camera frames (unless dry_run=True)
+_MOTION_CALL_NAMES = frozenset({"goto", "gripper", "home", "wait", "arc", "both"})
+_COMMIT_LOCK_CALL_NAMES = frozenset({"gripper", "arc"})
+_BARRIER_CALL_NAMES = frozenset({"find", "measure", "look", "look_from", "to_world", "image"})
+
+# Lightweight regexes for mid-stream partial-line speculative perception intent detection
+# Matches completed literal call arguments before newline arrives:
+#   robot.measure("red cup") / robot.measure('red cup', cams='auto')
+_PARTIAL_MEASURE_RE = re.compile(
+    r"""\brobot\.measure\s*\(\s*(?P<q>['"])(?P<text>(?:\\.|[^\\'"\n])+?)(?P=q)\s*(?:,|\))"""
+)
+#   robot.find("head", "red cup") or robot.find(cam="head", text="red cup") or robot.find(text="red cup")
+_PARTIAL_FIND_POS_RE = re.compile(
+    r"""\brobot\.find\s*\(\s*(?P<q1>['"])(?P<cam>[a-zA-Z0-9_]+)(?P=q1)\s*,\s*(?P<q2>['"])(?P<text>(?:\\.|[^\\'"\n])+?)(?P=q2)\s*(?:,|\))"""
+)
+_PARTIAL_FIND_KW_RE = re.compile(
+    r"""\brobot\.find\s*\([^)\n]*?\btext\s*=\s*(?P<q>['"])(?P<text>(?:\\.|[^\\'"\n])+?)(?P=q)\s*(?:,|\))"""
+)
+_PARTIAL_MOTION_RE = re.compile(
+    r"""\brobot\.(?:goto|gripper|home|wait|arc|both)\s*\("""
+)
+
+
+@dataclass(frozen=True)
+class SpeculativePerceptionIntent:
+    """Perception intent discovered mid-stream for immediate async SAM 3 prefetch."""
+
+    op_kind: Literal["find", "measure"]
+    query: str
+    cam: Optional[str]
+    discovered_mono: float
+
+
+@dataclass(frozen=True)
+class StreamedStatement:
+    """One complete top-level Python statement ready for immediate persistent-REPL dispatch."""
+
+    index: int
+    code: str
+    ast_kind: str
+    safety_tier: SafetyTier
+    emitted_mono: float
+    is_final: bool = False
+    has_motion: bool = False
+    has_perception: bool = False
+    suppress_expr_repr: bool = True
+    robot_calls: Tuple[str, ...] = ()
+    perception_intents: Tuple[SpeculativePerceptionIntent, ...] = ()
+
+
+# ---------------------------------------------------------------------------
+# 1. Incremental JSON `"code"` Field Extractor
+# ---------------------------------------------------------------------------
+class IncrementalJsonCodeExtractor:
+    """Streams the decoded value of `"code"` out of partial JSON `{"code": "..."}` deltas."""
+
+    _SIMPLE_ESCAPES = {
+        '"': '"',
+        "\\": "\\",
+        "/": "/",
+        "b": "\b",
+        "f": "\f",
+        "n": "\n",
+        "r": "\r",
+        "t": "\t",
+    }
+
+    def __init__(self, target_key: str = "code") -> None:
+        self._target_key = target_key
+        # States: SEEK_OBJ -> SEEK_KEY -> IN_KEY -> SEEK_COLON -> SEEK_VAL -> IN_CODE | SKIP_VAL -> DONE
+        self._state: str = "SEEK_OBJ"
+        self._depth: int = 0
+        self._key_buf: List[str] = []
+        self._in_escape: bool = False
+        self._unicode_buf: Optional[List[str]] = None
+        self._pending_high_surrogate: Optional[int] = None
+        self._skip_in_str: bool = False
+        self._skip_escape: bool = False
+        self._skip_depth: int = 0
+        self.finished: bool = False
+        self.full_code_parts: List[str] = []
+
+    @property
+    def full_code(self) -> str:
+        return "".join(self.full_code_parts)
+
+    def feed(self, delta: str) -> str:
+        """Feed a raw JSON arguments delta and return newly decoded Python code characters."""
+        if not delta or self.finished:
+            return ""
+        out: List[str] = []
+        for ch in delta:
+            if self._state == "IN_CODE":
+                decoded = self._consume_code_char(ch)
+                if decoded is not None:
+                    out.append(decoded)
+                if self._state == "DONE":
+                    self.finished = True
+                    break
+            elif self._state == "SEEK_OBJ":
+                if ch == "{":
+                    self._depth = 1
+                    self._state = "SEEK_KEY"
+            elif self._state == "SEEK_KEY":
+                if ch == '"':
+                    self._key_buf = []
+                    self._in_escape = False
+                    self._state = "IN_KEY"
+                elif ch == "}":
+                    self._state = "DONE"
+                    self.finished = True
+                    break
+            elif self._state == "IN_KEY":
+                if self._in_escape:
+                    self._key_buf.append(self._SIMPLE_ESCAPES.get(ch, ch))
+                    self._in_escape = False
+                elif ch == "\\":
+                    self._in_escape = True
+                elif ch == '"':
+                    self._state = "SEEK_COLON"
+                else:
+                    self._key_buf.append(ch)
+            elif self._state == "SEEK_COLON":
+                if ch == ":":
+                    key = "".join(self._key_buf)
+                    if key == self._target_key:
+                        self._state = "SEEK_CODE_QUOTE"
+                    else:
+                        self._state = "SKIP_VAL"
+                        self._skip_in_str = False
+                        self._skip_escape = False
+                        self._skip_depth = 0
+            elif self._state == "SEEK_CODE_QUOTE":
+                if ch == '"':
+                    self._in_escape = False
+                    self._unicode_buf = None
+                    self._pending_high_surrogate = None
+                    self._state = "IN_CODE"
+                elif not ch.isspace():
+                    # Non-string value for code; bail out cleanly
+                    self._state = "DONE"
+                    self.finished = True
+                    break
+            elif self._state == "SKIP_VAL":
+                if self._skip_in_str:
+                    if self._skip_escape:
+                        self._skip_escape = False
+                    elif ch == "\\":
+                        self._skip_escape = True
+                    elif ch == '"':
+                        self._skip_in_str = False
+                else:
+                    if ch == '"':
+                        self._skip_in_str = True
+                    elif ch in "{[":
+                        self._skip_depth += 1
+                    elif ch in "}]":
+                        if self._skip_depth > 0:
+                            self._skip_depth -= 1
+                        elif ch == "}":
+                            self._state = "DONE"
+                            self.finished = True
+                            break
+                    elif ch == "," and self._skip_depth == 0:
+                        self._state = "SEEK_KEY"
+        chunk = "".join(out)
+        if chunk:
+            self.full_code_parts.append(chunk)
+        return chunk
+
+    def _consume_code_char(self, ch: str) -> Optional[str]:
+        if self._unicode_buf is not None:
+            self._unicode_buf.append(ch)
+            if len(self._unicode_buf) == 4:
+                hex_str = "".join(self._unicode_buf)
+                self._unicode_buf = None
+                try:
+                    codepoint = int(hex_str, 16)
+                except ValueError:
+                    return f"\\u{hex_str}"
+                if 0xD800 <= codepoint <= 0xDBFF:
+                    self._pending_high_surrogate = codepoint
+                    return None
+                if 0xDC00 <= codepoint <= 0xDFFF and self._pending_high_surrogate is not None:
+                    hi = self._pending_high_surrogate
+                    self._pending_high_surrogate = None
+                    full_cp = 0x10000 + ((hi - 0xD800) << 10) + (codepoint - 0xDC00)
+                    return chr(full_cp)
+                if self._pending_high_surrogate is not None:
+                    # Orphan high surrogate; replace cleanly
+                    self._pending_high_surrogate = None
+                    return "\ufffd" + chr(codepoint)
+                return chr(codepoint)
+            return None
+
+        if self._in_escape:
+            self._in_escape = False
+            if ch == "u":
+                self._unicode_buf = []
+                return None
+            if self._pending_high_surrogate is not None:
+                self._pending_high_surrogate = None
+            return self._SIMPLE_ESCAPES.get(ch, ch)
+
+        if self._pending_high_surrogate is not None:
+            self._pending_high_surrogate = None
+
+        if ch == "\\":
+            self._in_escape = True
+            return None
+        if ch == '"':
+            self._state = "DONE"
+            return None
+        return ch
+
+
+# ---------------------------------------------------------------------------
+# 2. AST Statement Inspection Helpers
+# ---------------------------------------------------------------------------
+def _extract_robot_call_name(call: ast.Call) -> Optional[str]:
+    """Return `goto`/`find`/`measure`/etc. for `robot.<name>(...)` or `robot.both(...)`."""
+    func = call.func
+    if isinstance(func, ast.Attribute) and isinstance(func.value, ast.Name):
+        if func.value.id == "robot":
+            return func.attr
+    return None
+
+
+def _is_dry_run_true(call: ast.Call) -> bool:
+    for kw in call.keywords:
+        if kw.arg == "dry_run" and isinstance(kw.value, ast.Constant) and kw.value.value is True:
+            return True
+    return False
+
+
+def _has_true_kw(call: ast.Call, kw_name: str) -> bool:
+    for kw in call.keywords:
+        if kw.arg == kw_name and isinstance(kw.value, ast.Constant) and kw.value.value is True:
+            return True
+    return False
+
+
+def _const_str(node: ast.AST) -> Optional[str]:
+    if isinstance(node, ast.Constant) and isinstance(node.value, str):
+        val = node.value.strip()
+        return val if val else None
+    return None
+
+
+def analyze_statement_ast(
+    stmt: ast.stmt,
+    *,
+    now: float,
+) -> Tuple[SafetyTier, bool, bool, Tuple[str, ...], Tuple[SpeculativePerceptionIntent, ...]]:
+    """Conservatively classify a parsed `ast.stmt` for safety tier & perception intents."""
+    tier: SafetyTier = "async_cruise"
+    has_motion = False
+    has_perception = False
+    call_names: List[str] = []
+    intents: List[SpeculativePerceptionIntent] = []
+
+    def _upgrade_tier(candidate: SafetyTier) -> None:
+        nonlocal tier
+        rank = {"async_cruise": 0, "sync_settle_barrier": 1, "commit_lock": 2}
+        if rank[candidate] > rank[tier]:
+            tier = candidate
+
+    for node in ast.walk(stmt):
+        if not isinstance(node, ast.Call):
+            continue
+        name = _extract_robot_call_name(node)
+        if name is None:
+            continue
+        call_names.append(name)
+
+        if name in _MOTION_CALL_NAMES and not _is_dry_run_true(node):
+            has_motion = True
+            if name in _COMMIT_LOCK_CALL_NAMES:
+                _upgrade_tier("commit_lock")
+            elif name == "goto":
+                if _has_true_kw(node, "contact") or _has_true_kw(node, "gentle"):
+                    _upgrade_tier("commit_lock")
+                else:
+                    # Check relative `by=(dx, dy, dz)` short/descent heuristics statically
+                    for kw in node.keywords:
+                        if kw.arg == "by" and isinstance(kw.value, (ast.Tuple, ast.List)):
+                            nums = _const_float_tuple(kw.value)
+                            if nums is not None and len(nums) == 3:
+                                dx, dy, dz = nums
+                                dist = (dx * dx + dy * dy + dz * dz) ** 0.5
+                                if dist < 0.05 or (dz < -0.02 and (dx * dx + dy * dy) ** 0.5 < 0.05):
+                                    _upgrade_tier("commit_lock")
+            elif name == "both":
+                # Conservative: if either dict mentions grip/contact/gentle, commit_lock
+                src_seg = ast.dump(node)
+                if "'grip'" in src_seg or "'contact'" in src_seg or "'gentle'" in src_seg:
+                    _upgrade_tier("commit_lock")
+        elif name in _BARRIER_CALL_NAMES:
+            has_perception = True
+            _upgrade_tier("sync_settle_barrier")
+            if name == "measure" and node.args:
+                q = _const_str(node.args[0])
+                if q:
+                    intents.append(SpeculativePerceptionIntent("measure", q, None, now))
+            elif name == "find":
+                cam: Optional[str] = None
+                q: Optional[str] = None
+                if len(node.args) >= 1:
+                    cam = _const_str(node.args[0])
+                if len(node.args) >= 2:
+                    q = _const_str(node.args[1])
+                for kw in node.keywords:
+                    if kw.arg == "cam":
+                        cam = _const_str(kw.value)
+                    elif kw.arg == "text":
+                        q = _const_str(kw.value)
+                if q:
+                    intents.append(SpeculativePerceptionIntent("find", q, cam, now))
+
+    return tier, has_motion, has_perception, tuple(call_names), tuple(intents)
+
+
+def _const_float_tuple(node: ast.AST) -> Optional[Tuple[float, ...]]:
+    if not isinstance(node, (ast.Tuple, ast.List)):
+        return None
+    out: List[float] = []
+    for elt in node.elts:
+        if isinstance(elt, ast.Constant) and isinstance(elt.value, (int, float)):
+            out.append(float(elt.value))
+        elif (
+            isinstance(elt, ast.UnaryOp)
+            and isinstance(elt.op, ast.USub)
+            and isinstance(elt.operand, ast.Constant)
+            and isinstance(elt.operand.value, (int, float))
+        ):
+            out.append(-float(elt.operand.value))
+        else:
+            return None
+    return tuple(out)
+
+
+# ---------------------------------------------------------------------------
+# 3. Mid-Stream Speculative Perception Scanner (Zero Stale-Frame Guarantee)
+# ---------------------------------------------------------------------------
+class SpeculativePerceptionScanner:
+    """Scans streaming Python source for `robot.find`/`robot.measure` literal queries.
+
+    Strict anti-staleness rule:
+      Once any motion call (`goto`/`gripper`/`home`/`wait`/`arc`/`both`, excluding
+      `dry_run=True`) is observed in the current cell stream, speculative prefetch
+      is suppressed for all subsequent lines of that cell so we NEVER prefetch
+      SAM 3 masks against pre-motion camera frames!
+    """
+
+    def __init__(self, *, clock: Optional[Callable[[], float]] = None) -> None:
+        self._clock = clock
+        self._buffer: str = ""
+        self._seen_keys: Set[Tuple[str, str, Optional[str]]] = set()
+        self.motion_barrier_active: bool = False
+
+    def reset(self) -> None:
+        self._buffer = ""
+        self._seen_keys.clear()
+        self.motion_barrier_active = False
+
+    def notify_motion_settled(self) -> None:
+        """Allow fresh speculative prefetch after a motion barrier has settled."""
+        self.motion_barrier_active = False
+        self._seen_keys.clear()
+
+    def scan_delta(self, code_delta: str) -> List[SpeculativePerceptionIntent]:
+        if not code_delta:
+            return []
+        prev_len = len(self._buffer)
+        self._buffer += code_delta
+        if self.motion_barrier_active:
+            return []
+
+        now = mono_now(self._clock)
+        # Check if a non-dry-run motion call appeared anywhere in the new region
+        # Find earliest motion call offset in full buffer (if not dry_run=True)
+        motion_pos = self._find_first_motion_pos(self._buffer)
+        search_text = self._buffer if motion_pos is None else self._buffer[:motion_pos]
+
+        discovered: List[SpeculativePerceptionIntent] = []
+        # Scan only up to `search_text` (strictly BEFORE any motion call!)
+        for match in _PARTIAL_MEASURE_RE.finditer(search_text):
+            q = match.group("text").strip()
+            key = ("measure", q, None)
+            if q and key not in self._seen_keys:
+                self._seen_keys.add(key)
+                discovered.append(SpeculativePerceptionIntent("measure", q, None, now))
+
+        for match in _PARTIAL_FIND_POS_RE.finditer(search_text):
+            cam = match.group("cam").strip()
+            q = match.group("text").strip()
+            key = ("find", q, cam)
+            if q and key not in self._seen_keys:
+                self._seen_keys.add(key)
+                discovered.append(SpeculativePerceptionIntent("find", q, cam, now))
+
+        for match in _PARTIAL_FIND_KW_RE.finditer(search_text):
+            q = match.group("text").strip()
+            # Try to find cam=... inside the same call span
+            span_txt = match.group(0)
+            cam_m = re.search(r"""\bcam\s*=\s*['"]([a-zA-Z0-9_]+)['"]""", span_txt)
+            cam = cam_m.group(1) if cam_m else None
+            key = ("find", q, cam)
+            if q and key not in self._seen_keys:
+                self._seen_keys.add(key)
+                discovered.append(SpeculativePerceptionIntent("find", q, cam, now))
+
+        if motion_pos is not None and motion_pos >= prev_len - 32:
+            self.motion_barrier_active = True
+        elif motion_pos is not None:
+            self.motion_barrier_active = True
+
+        return discovered
+
+    @staticmethod
+    def _find_first_motion_pos(text: str) -> Optional[int]:
+        for m in _PARTIAL_MOTION_RE.finditer(text):
+            # Ignore `robot.goto(..., dry_run=True)` by checking up to closing paren on line
+            tail = text[m.start() : m.start() + 240]
+            line_end = tail.find("\n")
+            snippet = tail if line_end == -1 else tail[:line_end]
+            if "dry_run=True" in snippet or "dry_run = True" in snippet:
+                continue
+            return m.start()
+        return None
+
+
+# ---------------------------------------------------------------------------
+# 4. Incremental Top-Level Python AST Statement Splitter
+# ---------------------------------------------------------------------------
+class IncrementalASTStreamSplitter:
+    """Incrementally splits streaming Python cell source into complete top-level AST statements.
+
+    Guarantees:
+    - Never splits inside multiline strings (`'''`/`\"\"\"`), bracketed expressions (`()`, `[]`,
+      `{}`), line continuations (`\\`), or compound statements (`if`/`elif`/`else`, `for`/`else`,
+      `try`/`except`/`finally`, `with`, `def`, `class`, decorators).
+    - Emits simple top-level statements the instant their terminating newline arrives and
+      `ast.parse` succeeds.
+    - Emits compound statements as soon as a non-continuation top-level line starts at col 0,
+      or at `finalize()`.
+    - Preserves `suppress_expr_repr=True` for intermediate statements and `False` ONLY on the
+      final statement of a cell, matching HexaShell's `worker.py` trailing-expression semantics.
+    """
+
+    def __init__(self, *, clock: Optional[Callable[[], float]] = None) -> None:
+        self._clock = clock
+        self._partial_line: str = ""
+        self._stmt_lines: List[str] = []
+        self._stmt_is_compound: bool = False
+        self._paren_depth: int = 0
+        self._in_string: Optional[str] = None  # "'", '"', "'''", '"""'
+        self._stmt_index: int = 0
+        self._finalized: bool = False
+        self.scanner = SpeculativePerceptionScanner(clock=clock)
+
+    def reset(self) -> None:
+        self._partial_line = ""
+        self._stmt_lines.clear()
+        self._stmt_is_compound = False
+        self._paren_depth = 0
+        self._in_string = None
+        self._stmt_index = 0
+        self._finalized = False
+        self.scanner.reset()
+
+    def feed(self, code_delta: str) -> Tuple[List[StreamedStatement], List[SpeculativePerceptionIntent]]:
+        """Feed newly decoded Python source text; return `(ready_statements, prefetch_intents)`."""
+        if self._finalized:
+            raise RuntimeError("IncrementalASTStreamSplitter already finalized")
+        if not code_delta:
+            return [], []
+
+        intents = self.scanner.scan_delta(code_delta)
+        ready: List[StreamedStatement] = []
+
+        self._partial_line += code_delta
+        while "\n" in self._partial_line:
+            line, self._partial_line = self._partial_line.split("\n", 1)
+            full_line = line + "\n"
+            ready.extend(self._process_complete_line(full_line))
+
+        return ready, intents
+
+    def finalize(self) -> List[StreamedStatement]:
+        """Flush any remaining partial line/compound block at end-of-stream."""
+        if self._finalized:
+            return []
+        self._finalized = True
+        ready: List[StreamedStatement] = []
+        if self._partial_line:
+            self._stmt_lines.append(self._partial_line)
+            self._partial_line = ""
+        if self._stmt_lines:
+            src = "".join(self._stmt_lines)
+            self._stmt_lines.clear()
+            ready.extend(self._compile_and_emit(src, is_final=True))
+        return ready
+
+    def _process_complete_line(self, line: str) -> List[StreamedStatement]:
+        ready: List[StreamedStatement] = []
+        stripped = line.strip()
+        is_blank_or_comment = (not stripped) or stripped.startswith("#")
+        at_col0 = len(line) > 0 and not line[0].isspace()
+
+        # If we are currently buffering a compound statement at depth 0 outside strings,
+        # and a new non-empty, non-comment column-0 line arrives that is NOT a continuation
+        # clause (`elif`/`else`/`except`/`finally`/`case`), the buffered compound statement
+        # is provably complete!
+        if (
+            self._stmt_lines
+            and self._stmt_is_compound
+            and self._paren_depth == 0
+            and self._in_string is None
+            and not self._prev_line_continued()
+            and not is_blank_or_comment
+            and at_col0
+            and not _COMPOUND_CONT_RE.match(stripped)
+        ):
+            prev_src = "".join(self._stmt_lines)
+            if self._can_parse_exec(prev_src):
+                ready.extend(self._compile_and_emit(prev_src, is_final=False))
+                self._stmt_lines.clear()
+                self._stmt_is_compound = False
+
+        # Ignore leading blank/comment lines when no statement is open
+        if not self._stmt_lines and is_blank_or_comment and self._in_string is None:
+            return ready
+
+        # If starting a new statement, check whether it's a compound statement header
+        if not self._stmt_lines:
+            self._stmt_is_compound = bool(_COMPOUND_START_RE.match(stripped))
+
+        self._stmt_lines.append(line)
+        self._update_lexical_state(line)
+
+        # If we have a complete simple (non-compound) statement at depth 0, emit immediately!
+        if (
+            not self._stmt_is_compound
+            and self._paren_depth == 0
+            and self._in_string is None
+            and not self._line_ends_with_continuation(line)
+        ):
+            candidate = "".join(self._stmt_lines)
+            if self._can_parse_exec(candidate):
+                ready.extend(self._compile_and_emit(candidate, is_final=False))
+                self._stmt_lines.clear()
+                self._stmt_is_compound = False
+
+        return ready
+
+    def _prev_line_continued(self) -> bool:
+        if not self._stmt_lines:
+            return False
+        return self._line_ends_with_continuation(self._stmt_lines[-1])
+
+    @staticmethod
+    def _line_ends_with_continuation(line: str) -> bool:
+        s = line.rstrip("\r\n")
+        return s.endswith("\\")
+
+    def _update_lexical_state(self, line: str) -> None:
+        i = 0
+        n = len(line)
+        while i < n:
+            ch = line[i]
+            if self._in_string is not None:
+                quote = self._in_string
+                if ch == "\\":
+                    i += 2
+                    continue
+                if len(quote) == 3:
+                    if line[i : i + 3] == quote:
+                        self._in_string = None
+                        i += 3
+                        continue
+                else:
+                    if ch == quote:
+                        self._in_string = None
+                        i += 1
+                        continue
+                    if ch == "\n":
+                        # Single-quoted string cannot span unescaped newline
+                        self._in_string = None
+                i += 1
+                continue
+
+            # Outside string
+            if ch == "#":
+                break  # Rest of line is a comment
+            if ch in ("'", '"'):
+                if line[i : i + 3] in ("'''", '"""'):
+                    self._in_string = line[i : i + 3]
+                    i += 3
+                else:
+                    self._in_string = ch
+                    i += 1
+                continue
+            if ch in "([{":
+                self._paren_depth += 1
+            elif ch in ")]}":
+                self._paren_depth = max(0, self._paren_depth - 1)
+            i += 1
+
+    @staticmethod
+    def _can_parse_exec(src: str) -> bool:
+        try:
+            tree = ast.parse(src, "<stream>", "exec")
+            return len(tree.body) > 0
+        except SyntaxError:
+            return False
+
+    def _compile_and_emit(self, src: str, *, is_final: bool) -> List[StreamedStatement]:
+        if not src.strip():
+            return []
+        tree = ast.parse(src, "<stream>", "exec")
+        if not tree.body:
+            return []
+        now = mono_now(self._clock)
+        out: List[StreamedStatement] = []
+        # Usually `tree.body` has 1 top-level stmt; if semicolons put multiple on one line,
+        # keep the original source intact as a single unit unless splitting is needed.
+        if len(tree.body) == 1:
+            stmt = tree.body[0]
+            tier, has_m, has_p, calls, intents = analyze_statement_ast(stmt, now=now)
+            self._stmt_index += 1
+            out.append(
+                StreamedStatement(
+                    index=self._stmt_index,
+                    code=src,
+                    ast_kind=type(stmt).__name__,
+                    safety_tier=tier,
+                    emitted_mono=now,
+                    is_final=is_final,
+                    has_motion=has_m,
+                    has_perception=has_p,
+                    suppress_expr_repr=(not is_final),
+                    robot_calls=calls,
+                    perception_intents=intents,
+                )
+            )
+        else:
+            # Multiple semicolon-separated statements on one line: analyze aggregate worst-case tier
+            rank = {"async_cruise": 0, "sync_settle_barrier": 1, "commit_lock": 2}
+            worst_tier: SafetyTier = "async_cruise"
+            any_m = False
+            any_p = False
+            all_calls: List[str] = []
+            all_intents: List[SpeculativePerceptionIntent] = []
+            for stmt in tree.body:
+                t, m, p, cs, ints = analyze_statement_ast(stmt, now=now)
+                if rank[t] > rank[worst_tier]:
+                    worst_tier = t
+                any_m = any_m or m
+                any_p = any_p or p
+                all_calls.extend(cs)
+                all_intents.extend(ints)
+            self._stmt_index += 1
+            out.append(
+                StreamedStatement(
+                    index=self._stmt_index,
+                    code=src,
+                    ast_kind=type(tree.body[-1]).__name__,
+                    safety_tier=worst_tier,
+                    emitted_mono=now,
+                    is_final=is_final,
+                    has_motion=any_m,
+                    has_perception=any_p,
+                    suppress_expr_repr=(not is_final),
+                    robot_calls=tuple(all_calls),
+                    perception_intents=tuple(all_intents),
+                )
+            )
+        return out

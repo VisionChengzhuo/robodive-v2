@@ -1,0 +1,452 @@
+"""Cancellable SSE Streaming Gateway Adapter for HexaShell (`Chat Completions` + `Responses`).
+
+Wraps upstream `hexashell.runtime.llm.Gateway` WITHOUT modifying upstream files:
+- Invokes `on_tool_arg_delta(call_index, tool_name, arg_delta, mono_ts)` in real time as
+  SSE chunks stream in, feeding `IncrementalJsonCodeExtractor` + `IncrementalASTStreamSplitter`.
+- Supports sub-ms cancellation with two modes:
+  - `"logical_drain"` (default, per `hexashell/runtime/llm.py:238`): detaches the caller in
+    `<1 ms` while a background daemon thread drains the remaining SSE stream cleanly so
+    OpenAI-compatible gateways never log a premature socket close as an error.
+  - `"hard_close"`: immediately closes the HTTP stream on cancel.
+- Strictly enforces `DuplexConfig.validate_compliance(...)` so `GPT-6.2-Astra xhigh` is
+  never silently downgraded.
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass, field
+import json
+import threading
+import time
+from typing import Any, Callable, Dict, Iterable, Iterator, List, Optional, Tuple
+
+from .contracts import DuplexConfig, mono_now
+
+ToolDeltaCallback = Callable[[int, str, str, float], None]
+StreamChunkFactory = Callable[[Dict[str, Any]], Iterable[str]]
+
+
+@dataclass
+class StreamingReply:
+    """Reply shape compatible with `hexashell.runtime.llm.Reply` plus streaming telemetry."""
+
+    text: str
+    calls: List[Dict[str, Any]]
+    finish_reason: Optional[str]
+    usage: Dict[str, int]
+    reasoning: Optional[str] = None
+    attempts: int = 1
+    seconds: float = 0.0
+    raw_message: Dict[str, Any] = field(default_factory=dict)
+    ttft_s: Optional[float] = None
+    first_tool_delta_s: Optional[float] = None
+    cancelled: bool = False
+    cancel_latency_ms: float = 0.0
+    chunks_received: int = 0
+
+
+def _read_usage(usage: Optional[Dict[str, Any]]) -> Dict[str, int]:
+    u = usage or {}
+    p_det = u.get("prompt_tokens_details") or u.get("input_tokens_details") or {}
+    c_det = u.get("completion_tokens_details") or u.get("output_tokens_details") or {}
+    return {
+        "prompt": int(u.get("prompt_tokens") or u.get("input_tokens") or 0),
+        "completion": int(u.get("completion_tokens") or u.get("output_tokens") or 0),
+        "cached": int(p_det.get("cached_tokens") or 0),
+        "reasoning": int(c_det.get("reasoning_tokens") or 0),
+    }
+
+
+def _iter_sse_data_lines(byte_chunks: Iterable[bytes]) -> Iterator[str]:
+    """Decode raw HTTP byte chunks into SSE `data:` payloads."""
+    rest = b""
+    data_lines: List[str] = []
+    first_line = True
+    for chunk in byte_chunks:
+        rest += chunk
+        *lines, rest = rest.split(b"\n")
+        for raw_line in lines:
+            line = raw_line.removesuffix(b"\r").decode("utf-8", "replace")
+            if first_line:
+                line = line.removeprefix("\ufeff")
+                first_line = False
+            if not line:
+                if data_lines:
+                    yield "\n".join(data_lines)
+                    data_lines = []
+                continue
+            name, _, val = line.partition(":")
+            if name == "data":
+                data_lines.append(val[1:] if val.startswith(" ") else val)
+    if rest:
+        line = rest.removesuffix(b"\r").decode("utf-8", "replace")
+        if line:
+            name, _, val = line.partition(":")
+            if name == "data":
+                data_lines.append(val[1:] if val.startswith(" ") else val)
+    if data_lines:
+        yield "\n".join(data_lines)
+
+
+class _StreamAssembler:
+    """Reassembles OpenAI Chat Completions OR Responses SSE events while emitting live tool deltas."""
+
+    def __init__(
+        self,
+        *,
+        t0: float,
+        on_tool_arg_delta: Optional[ToolDeltaCallback] = None,
+        clock: Optional[Callable[[], float]] = None,
+    ) -> None:
+        self._t0 = t0
+        self._on_tool_arg_delta = on_tool_arg_delta
+        self._clock = clock
+        self.text_parts: List[str] = []
+        self.reasoning_parts: List[str] = []
+        self.calls: Dict[int, Dict[str, Any]] = {}
+        self._responses_item_to_idx: Dict[str, int] = {}
+        self.finish_reason: Optional[str] = None
+        self.usage: Dict[str, int] = _read_usage(None)
+        self.ttft_s: Optional[float] = None
+        self.first_tool_delta_s: Optional[float] = None
+        self.chunks_received: int = 0
+        self.error: Optional[str] = None
+
+    def add_sse_payload(self, data: str) -> bool:
+        """Process one SSE `data:` JSON payload. Returns True if stream reached `[DONE]`."""
+        if data == "[DONE]":
+            return True
+        now = mono_now(self._clock)
+        self.chunks_received += 1
+        if self.ttft_s is None:
+            self.ttft_s = max(0.0, now - self._t0)
+
+        try:
+            chunk = json.loads(data)
+        except ValueError:
+            self.error = f"unreadable SSE payload: {data[:200]}"
+            return False
+        if not isinstance(chunk, dict):
+            self.error = f"non-object SSE payload: {data[:200]}"
+            return False
+        if chunk.get("error"):
+            self.error = json.dumps(chunk["error"])[:400]
+            return True
+
+        # Handle OpenAI Responses API SSE format
+        ev_type = chunk.get("type")
+        if isinstance(ev_type, str) and ev_type.startswith("response."):
+            return self._handle_responses_event(ev_type, chunk, now)
+
+        # Standard OpenAI Chat Completions SSE format
+        if chunk.get("usage"):
+            self.usage = _read_usage(chunk["usage"])
+        for choice in chunk.get("choices") or []:
+            if (choice.get("index") or 0) != 0:
+                continue
+            delta = choice.get("delta") or {}
+            if isinstance(delta.get("content"), str):
+                self.text_parts.append(delta["content"])
+            thought = delta.get("reasoning_content") or delta.get("reasoning")
+            if isinstance(thought, str):
+                self.reasoning_parts.append(thought)
+            for tc in delta.get("tool_calls") or []:
+                self._handle_chat_tool_delta(tc, now)
+            if choice.get("finish_reason"):
+                self.finish_reason = str(choice["finish_reason"])
+        return False
+
+    def _handle_chat_tool_delta(self, piece: Dict[str, Any], now: float) -> None:
+        idx = piece.get("index")
+        if not isinstance(idx, int):
+            seen = [i for i, c in self.calls.items() if c["id"] and c["id"] == piece.get("id")]
+            idx = seen[0] if seen else (len(self.calls) if piece.get("id") or not self.calls else max(self.calls))
+        call = self.calls.setdefault(
+            idx,
+            {"id": None, "type": "function", "function": {"name": "", "arguments": ""}},
+        )
+        if piece.get("id"):
+            call["id"] = piece["id"]
+        if piece.get("type"):
+            call["type"] = piece["type"]
+        fn = piece.get("function") or {}
+        if fn.get("name") and not call["function"]["name"]:
+            call["function"]["name"] = fn["name"]
+        arg_delta = fn.get("arguments")
+        if isinstance(arg_delta, str) and arg_delta:
+            call["function"]["arguments"] += arg_delta
+            if self.first_tool_delta_s is None:
+                self.first_tool_delta_s = max(0.0, now - self._t0)
+            if self._on_tool_arg_delta is not None:
+                self._on_tool_arg_delta(idx, call["function"]["name"], arg_delta, now)
+
+    def _handle_responses_event(self, ev_type: str, chunk: Dict[str, Any], now: float) -> bool:
+        if ev_type == "response.output_text.delta":
+            delta = chunk.get("delta")
+            if isinstance(delta, str):
+                self.text_parts.append(delta)
+        elif ev_type in ("response.reasoning_summary_text.delta", "response.reasoning.delta"):
+            delta = chunk.get("delta")
+            if isinstance(delta, str):
+                self.reasoning_parts.append(delta)
+        elif ev_type == "response.output_item.added":
+            item = chunk.get("item") or {}
+            if item.get("type") == "function_call":
+                item_id = str(item.get("id") or item.get("call_id") or len(self.calls))
+                idx = self._responses_item_to_idx.setdefault(item_id, len(self.calls))
+                self.calls.setdefault(
+                    idx,
+                    {
+                        "id": item.get("call_id") or item_id,
+                        "type": "function",
+                        "function": {"name": str(item.get("name") or ""), "arguments": ""},
+                    },
+                )
+        elif ev_type == "response.function_call_arguments.delta":
+            item_id = str(chunk.get("item_id") or chunk.get("call_id") or "0")
+            idx = self._responses_item_to_idx.setdefault(item_id, len(self.calls))
+            call = self.calls.setdefault(
+                idx,
+                {
+                    "id": chunk.get("call_id") or item_id,
+                    "type": "function",
+                    "function": {"name": str(chunk.get("name") or "python"), "arguments": ""},
+                },
+            )
+            arg_delta = chunk.get("delta")
+            if isinstance(arg_delta, str) and arg_delta:
+                call["function"]["arguments"] += arg_delta
+                if self.first_tool_delta_s is None:
+                    self.first_tool_delta_s = max(0.0, now - self._t0)
+                if self._on_tool_arg_delta is not None:
+                    self._on_tool_arg_delta(idx, call["function"]["name"], arg_delta, now)
+        elif ev_type == "response.completed":
+            resp = chunk.get("response") or {}
+            if resp.get("usage"):
+                self.usage = _read_usage(resp["usage"])
+            self.finish_reason = "tool_calls" if self.calls else "stop"
+            return True
+        return False
+
+    def build_reply(self, *, cancelled: bool = False, cancel_latency_ms: float = 0.0) -> StreamingReply:
+        now = mono_now(self._clock)
+        ordered_calls = [self.calls[i] for i in sorted(self.calls)]
+        text = "".join(self.text_parts)
+        reasoning = "".join(self.reasoning_parts) or None
+        raw_msg: Dict[str, Any] = {"role": "assistant", "content": text or None}
+        if ordered_calls:
+            raw_msg["tool_calls"] = ordered_calls
+        if reasoning:
+            raw_msg["reasoning_content"] = reasoning
+        return StreamingReply(
+            text=text,
+            calls=ordered_calls,
+            finish_reason=self.finish_reason or ("cancelled" if cancelled else None),
+            usage=self.usage,
+            reasoning=reasoning,
+            attempts=1,
+            seconds=max(0.0, now - self._t0),
+            raw_message=raw_msg,
+            ttft_s=self.ttft_s,
+            first_tool_delta_s=self.first_tool_delta_s,
+            cancelled=cancelled,
+            cancel_latency_ms=cancel_latency_ms,
+            chunks_received=self.chunks_received,
+        )
+
+
+class StreamingGatewayAdapter:
+    """Non-intrusive streaming wrapper over HexaShell `Gateway` or test `stream_factory`."""
+
+    def __init__(
+        self,
+        gateway: Any = None,
+        *,
+        config: Optional[DuplexConfig] = None,
+        stream_factory: Optional[StreamChunkFactory] = None,
+        clock: Optional[Callable[[], float]] = None,
+    ) -> None:
+        self.gateway = gateway
+        self.cfg = config or DuplexConfig()
+        self._stream_factory = stream_factory
+        self._clock = clock
+        self._drain_threads: List[threading.Thread] = []
+
+    def _check_compliance(self) -> None:
+        if self.gateway is None:
+            return
+        if not hasattr(self.gateway, "model"):
+            # Offline ScriptGateway has no remote model/effort; settings already validated by runner
+            return
+        model = str(getattr(self.gateway, "model", "") or "")
+        effort = getattr(self.gateway, "reasoning_effort", None)
+        self.cfg.validate_compliance(active_model=model, active_effort=effort)
+
+    def ask_streaming(
+        self,
+        messages: List[Dict[str, Any]],
+        tools: List[Dict[str, Any]],
+        *,
+        deadline: float,
+        stop: Callable[[], bool] = lambda: False,
+        tool_choice: str = "auto",
+        on_tool_arg_delta: Optional[ToolDeltaCallback] = None,
+        cancel_event: Optional[threading.Event] = None,
+    ) -> StreamingReply:
+        """Stream one LLM turn with live tool-argument delta callbacks & sub-ms cancel."""
+        self._check_compliance()
+        t0 = mono_now(self._clock)
+        assembler = _StreamAssembler(t0=t0, on_tool_arg_delta=on_tool_arg_delta, clock=self._clock)
+
+        if self._stream_factory is not None:
+            body = {"messages": messages, "tools": tools, "tool_choice": tool_choice, "stream": True}
+            return self._consume_sse_iterable(
+                self._stream_factory(body),
+                assembler=assembler,
+                cancel_event=cancel_event,
+                stop=stop,
+                deadline=deadline,
+            )
+
+        if self.gateway is None:
+            raise RuntimeError("StreamingGatewayAdapter requires either `gateway` or `stream_factory`")
+
+        # Non-streaming or ScriptGateway fallback: emit whole tool args cleanly as a single delta
+        if not getattr(self.gateway, "stream", False) or not hasattr(self.gateway, "_http"):
+            reply = self.gateway.ask(messages, tools, deadline=deadline, stop=stop, tool_choice=tool_choice)
+            now = mono_now(self._clock)
+            if on_tool_arg_delta is not None:
+                for idx, call in enumerate(reply.calls):
+                    fn = call.get("function") or {}
+                    args_str = fn.get("arguments") or ""
+                    if isinstance(args_str, str) and args_str:
+                        on_tool_arg_delta(idx, str(fn.get("name") or ""), args_str, now)
+            return StreamingReply(
+                text=reply.text,
+                calls=list(reply.calls),
+                finish_reason=reply.finish_reason,
+                usage=dict(reply.usage),
+                reasoning=reply.reasoning,
+                attempts=reply.attempts,
+                seconds=reply.seconds,
+                raw_message=dict(reply.raw_message),
+                ttft_s=reply.seconds,
+                first_tool_delta_s=reply.seconds if reply.calls else None,
+            )
+
+        body = self.gateway.body(messages, tools, tool_choice)
+        body["stream"] = True
+        payload = json.dumps(body, ensure_ascii=False).encode("utf-8", "replace")
+        timeout_s = max(1.0, min(float(getattr(self.gateway, "request_timeout_s", 900.0)), deadline - mono_now(self._clock)))
+
+        ctx = self.gateway._http.stream("POST", self.gateway.url, content=payload, timeout=timeout_s)
+        response = ctx.__enter__()
+        bg_draining = False
+        try:
+            if response.status_code != 200 or "event-stream" not in response.headers.get("content-type", ""):
+                response.read()
+                ctx.__exit__(None, None, None)
+                # Delegate non-stream / error retry handling verbatim to HexaShell's battle-tested Gateway.ask
+                reply = self.gateway.ask(messages, tools, deadline=deadline, stop=stop, tool_choice=tool_choice)
+                now = mono_now(self._clock)
+                if on_tool_arg_delta is not None:
+                    for idx, call in enumerate(reply.calls):
+                        fn = call.get("function") or {}
+                        args_str = fn.get("arguments") or ""
+                        if isinstance(args_str, str) and args_str:
+                            on_tool_arg_delta(idx, str(fn.get("name") or ""), args_str, now)
+                return StreamingReply(
+                    text=reply.text,
+                    calls=list(reply.calls),
+                    finish_reason=reply.finish_reason,
+                    usage=dict(reply.usage),
+                    reasoning=reply.reasoning,
+                    attempts=reply.attempts,
+                    seconds=reply.seconds,
+                    raw_message=dict(reply.raw_message),
+                    ttft_s=reply.seconds,
+                )
+
+            sse_iter = _iter_sse_data_lines(response.iter_bytes())
+            for data in sse_iter:
+                if (cancel_event is not None and cancel_event.is_set()) or stop():
+                    t_c0 = mono_now(self._clock)
+                    if self.cfg.stream_cancel_mode == "logical_drain":
+                        bg_draining = True
+                        self._spawn_background_drain(ctx, sse_iter)
+                    else:
+                        ctx.__exit__(None, None, None)
+                    cancel_ms = max(0.0, (mono_now(self._clock) - t_c0) * 1000.0)
+                    return assembler.build_reply(cancelled=True, cancel_latency_ms=cancel_ms)
+                done = assembler.add_sse_payload(data)
+                if done:
+                    break
+                if mono_now(self._clock) >= deadline:
+                    break
+        finally:
+            if not bg_draining:
+                try:
+                    ctx.__exit__(None, None, None)
+                except Exception:
+                    pass
+
+        return assembler.build_reply(cancelled=False)
+
+    def _consume_sse_iterable(
+        self,
+        sse_payloads: Iterable[str],
+        *,
+        assembler: _StreamAssembler,
+        cancel_event: Optional[threading.Event],
+        stop: Callable[[], bool],
+        deadline: float,
+    ) -> StreamingReply:
+        it = iter(sse_payloads)
+        for data in it:
+            if (cancel_event is not None and cancel_event.is_set()) or stop():
+                t_c0 = mono_now(self._clock)
+                if self.cfg.stream_cancel_mode == "logical_drain":
+                    self._spawn_iterable_drain(it)
+                cancel_ms = max(0.0, (mono_now(self._clock) - t_c0) * 1000.0)
+                return assembler.build_reply(cancelled=True, cancel_latency_ms=cancel_ms)
+            done = assembler.add_sse_payload(data)
+            if done:
+                break
+            if mono_now(self._clock) >= deadline:
+                break
+        return assembler.build_reply(cancelled=False)
+
+    def _spawn_background_drain(self, ctx: Any, sse_iter: Iterator[str]) -> None:
+        """Drain cancelled SSE stream cleanly in a daemon thread so gateway does not count failure."""
+
+        def _drain() -> None:
+            t_lim = time.monotonic() + 15.0
+            try:
+                for _ in sse_iter:
+                    if time.monotonic() > t_lim:
+                        break
+            except Exception:
+                pass
+            finally:
+                try:
+                    ctx.__exit__(None, None, None)
+                except Exception:
+                    pass
+
+        t = threading.Thread(target=_drain, name="robodive-sse-drain", daemon=True)
+        t.start()
+        self._drain_threads = [th for th in self._drain_threads if th.is_alive()]
+        self._drain_threads.append(t)
+
+    def _spawn_iterable_drain(self, it: Iterator[str]) -> None:
+        def _drain() -> None:
+            try:
+                for _ in it:
+                    pass
+            except Exception:
+                pass
+
+        t = threading.Thread(target=_drain, name="robodive-iter-drain", daemon=True)
+        t.start()
+        self._drain_threads = [th for th in self._drain_threads if th.is_alive()]
+        self._drain_threads.append(t)
