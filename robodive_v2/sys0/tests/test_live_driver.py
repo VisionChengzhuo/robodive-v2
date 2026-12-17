@@ -1174,16 +1174,41 @@ class TestSys0LiveMotionHook(unittest.TestCase):
         self.assertAlmostEqual(float(seen_live_kw[-1]["speed"]), 0.09, places=3)
         self.assertEqual(hook.stats["compliant_pull_ramps"], 1)
 
-        # Wave-7c 1st-hit pure-geometry overhead overhang detector ([sys0_overhead_blocked]):
-        # Vertical descent (pitch=90) blocked 5.2cm above target (horiz_err=0.5cm) fires on VERY FIRST HIT!
-        mv_ov = _MockMove(at=(0.688, -0.144, 0.225), steps=12, reached=False, blocked=True)
-        mv_ov = hook._annotate_corridor_guard("single", mv_ov, target_xyz=(0.684, -0.141, 0.173), pitch_deg=90.0)
+        # Wave-7c/7d 1st-hit pure-geometry overhead overhang detector ([sys0_overhead_blocked]):
+        # 1) Empty-hand vertical descent blocked 5.2cm above target (even with 5.8cm upstream pullback!) fires!
+        hook.engine.dual_arm.get_channel("single").is_holding = False
+        mv_ov = _MockMove(at=(0.688, -0.083, 0.225), steps=12, reached=False, blocked=True)
+        mv_ov = hook._annotate_corridor_guard(
+            "single", mv_ov, target_xyz=(0.684, -0.141, 0.173), pitch_deg=90.0, start_z=0.26
+        )
         self.assertEqual(hook.stats["overhead_blocked_notes"], 1)
         self.assertTrue(any("sys0_overhead_blocked" in n for n in mv_ov.notes))
-        # Side approach (pitch=15) blocked does NOT falsely trigger overhead_blocked
+        # 2) Empty-hand short-of-target (blocked=False, dz_above=1.9cm, err_mm=20mm) ALSO fires!
+        mv_short = _MockMove(at=(0.684, -0.141, 0.192), steps=12, reached=False, blocked=False)
+        mv_short.err_mm = 20.0
+        mv_short = hook._annotate_corridor_guard(
+            "single", mv_short, target_xyz=(0.684, -0.141, 0.173), pitch_deg=90.0, start_z=0.25
+        )
+        self.assertEqual(hook.stats["overhead_blocked_notes"], 2)
+        self.assertTrue(any("sys0_overhead_blocked" in n for n in mv_short.notes))
+        # 3) Horizontal move (start_z <= target_z + 2cm) OR holding OR side approach (pitch=15) MUST NOT fire!
+        mv_horiz = _MockMove(at=(0.688, -0.144, 0.225), steps=12, reached=False, blocked=True)
+        mv_horiz = hook._annotate_corridor_guard(
+            "single", mv_horiz, target_xyz=(0.684, -0.141, 0.173), pitch_deg=90.0, start_z=0.18
+        )
+        self.assertEqual(hook.stats["overhead_blocked_notes"], 2)
+        hook.engine.dual_arm.get_channel("single").is_holding = True
+        mv_hold = _MockMove(at=(0.688, -0.144, 0.225), steps=12, reached=False, blocked=True)
+        mv_hold = hook._annotate_corridor_guard(
+            "single", mv_hold, target_xyz=(0.684, -0.141, 0.173), pitch_deg=90.0, start_z=0.26
+        )
+        self.assertEqual(hook.stats["overhead_blocked_notes"], 2)
+        hook.engine.dual_arm.get_channel("single").is_holding = False
         mv_side = _MockMove(at=(0.688, -0.144, 0.225), steps=12, reached=False, blocked=True)
-        mv_side = hook._annotate_corridor_guard("single", mv_side, target_xyz=(0.684, -0.141, 0.173), pitch_deg=15.0)
-        self.assertEqual(hook.stats["overhead_blocked_notes"], 1)
+        mv_side = hook._annotate_corridor_guard(
+            "single", mv_side, target_xyz=(0.684, -0.141, 0.173), pitch_deg=15.0, start_z=0.26
+        )
+        self.assertEqual(hook.stats["overhead_blocked_notes"], 2)
         self.assertFalse(any("sys0_overhead_blocked" in n for n in mv_side.notes))
 
         # 4. Codex Bug 10: if K=4 Leg 1 succeeds and Leg 2 fails, MUST NOT replay BiKC stagger using stale pose!

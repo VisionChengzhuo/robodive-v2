@@ -663,6 +663,7 @@ class Sys0LiveMotionHook:
         target_xyz: Optional[Sequence[float]] = None,
         pitch_deg: Optional[float] = None,
         yaw_deg: Optional[float] = None,
+        start_z: Optional[float] = None,
     ) -> Any:
         if move_obj is None:
             return move_obj
@@ -695,13 +696,20 @@ class Sys0LiveMotionHook:
             return move_obj
 
         ch_obs = self.engine.dual_arm.channels.get(arm)
-        if ch_obs is not None and ch_obs.is_holding:
+        is_holding_obs = bool(ch_obs.is_holding) if ch_obs is not None else False
+        if is_holding_obs:
             self._pull_obstructed_by_arm[str(arm)] = True
 
-        # Wave-7c pure-geometry 1st-hit overhead overhang detector:
-        # When a steep vertical approach (pitch>=75deg) hits BLOCKED directly above the target
-        # (horiz_err < 3cm, stopped > 2.5cm above target_z), warn immediately on the FIRST hit!
-        if self.cfg.enable_overhead_blocked_guard and blocked and notes_list is not None:
+        # Wave-7c/7d pure-geometry 1st-hit overhead overhang detector (empty-hand descent only):
+        # When an empty-hand steep vertical descent (pitch>=75deg, start_z > target_z + 2cm) is
+        # obstructed (blocked OR short of target) above target (horiz_err < 8cm to account for
+        # upstream collision pullback, dz_above > 1.5cm), warn immediately on the FIRST hit!
+        if (
+            self.cfg.enable_overhead_blocked_guard
+            and (not is_holding_obs)
+            and is_obstructed
+            and notes_list is not None
+        ):
             eff_p = pitch_deg
             if eff_p is None:
                 ang_m = getattr(move_obj, "angles", None)
@@ -725,7 +733,14 @@ class Sys0LiveMotionHook:
                     tx, ty, tz = float(tgt_b[0]), float(tgt_b[1]), float(tgt_b[2])
                     horiz_err = math.hypot(ax - tx, ay - ty)
                     dz_above = az - tz
-                    if math.isfinite(horiz_err) and math.isfinite(dz_above) and horiz_err < 0.03 and dz_above > 0.025:
+                    is_top_down_descent = (start_z is None) or (float(start_z) > tz + 0.02)
+                    if (
+                        is_top_down_descent
+                        and math.isfinite(horiz_err)
+                        and math.isfinite(dz_above)
+                        and horiz_err < 0.08
+                        and dz_above > 0.015
+                    ):
                         notes_list.append(
                             f"[sys0_overhead_blocked] vertical descent stopped {dz_above*100:.1f}cm above target "
                             f"(horiz_err={horiz_err*100:.1f}cm): overhang/obstacle directly above target; "
@@ -1255,6 +1270,7 @@ class Sys0LiveMotionHook:
                 target_xyz=p_goal_est,
                 pitch_deg=kw.get("pitch"),
                 yaw_deg=kw.get("yaw"),
+                start_z=float(p_cur_est[2]) if p_cur_est is not None else None,
             )
 
         p_cur = np.asarray(cur_at, dtype=np.float64)
@@ -1376,6 +1392,7 @@ class Sys0LiveMotionHook:
             target_xyz=p_goal,
             pitch_deg=kw.get("pitch"),
             yaw_deg=kw.get("yaw"),
+            start_z=float(p_cur_est[2]) if p_cur_est is not None else None,
         )
 
     def _make_refused_grip(
