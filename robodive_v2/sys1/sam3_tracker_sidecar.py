@@ -102,7 +102,6 @@ class Sam3TrackerEngine:
         import torch
         import torch.nn as nn
         import torch.nn.functional as F
-        from PIL import Image
         from sam3.model.sam3_image_processor import Sam3Processor
         from sam3.model_builder import build_sam3_image_model
 
@@ -114,7 +113,6 @@ class Sam3TrackerEngine:
 
         self._torch = torch
         self._F = F
-        self._PIL_Image = Image
         self.checkpoint = str(checkpoint)
         self.max_non_cond_mem = max(1, int(max_non_cond_mem))
         self.max_obj_ptrs_keep = max(self.max_non_cond_mem, int(max_obj_ptrs_keep))
@@ -128,20 +126,22 @@ class Sam3TrackerEngine:
             enable_inst_interactivity=True,
         )
         if not fp32_weights:
-            for part in (model.backbone.vision_backbone, model.backbone.language_backbone):
-                for mod in part.modules():
-                    if isinstance(mod, (nn.Linear, nn.Conv1d, nn.Conv2d, nn.ConvTranspose2d)):
-                        for pname in ("weight", "bias"):
-                            p = getattr(mod, pname, None)
-                            if p is not None and p.dtype == torch.float32:
-                                p.data = p.data.to(torch.bfloat16)
-                    elif isinstance(mod, nn.MultiheadAttention):
-                        for pname in ("in_proj_weight", "in_proj_bias"):
-                            p = getattr(mod, pname, None)
-                            if p is not None and p.dtype == torch.float32:
-                                p.data = p.data.to(torch.bfloat16)
+            for mod in model.backbone.vision_backbone.modules():
+                if isinstance(mod, (nn.Linear, nn.Conv1d, nn.Conv2d, nn.ConvTranspose2d)):
+                    for pname in ("weight", "bias"):
+                        p = getattr(mod, pname, None)
+                        if p is not None and p.dtype == torch.float32:
+                            p.data = p.data.to(torch.bfloat16)
+                elif isinstance(mod, nn.MultiheadAttention):
+                    for pname in ("in_proj_weight", "in_proj_bias"):
+                        p = getattr(mod, pname, None)
+                        if p is not None and p.dtype == torch.float32:
+                            p.data = p.data.to(torch.bfloat16)
 
-        model.to("cuda")
+        # Keep text/detector-only heads on CPU; move ONLY vision_backbone + tracker onto CUDA
+        # to save ~1.0 GB VRAM when co-located with gpuw2 + SAM3 server.
+        model.backbone.vision_backbone.to("cuda")
+        model.inst_interactive_predictor.model.to("cuda")
         model.eval()
 
         # Lightweight trunk tap so identical `image_id` frames reuse ViT-L features (<1ms replay).
@@ -203,7 +203,8 @@ class Sam3TrackerEngine:
         else:
             self._tap.record = bool(image_id and self.cache_cap > 0)
             try:
-                state = self.proc.set_image(self._PIL_Image.fromarray(rgb))
+                rgb_chw = torch.from_numpy(np.ascontiguousarray(rgb[:, :, :3])).permute(2, 0, 1)
+                state = self.proc.set_image(rgb_chw)
                 if image_id and self.cache_cap > 0 and self._tap.recorded is not None:
                     pinned = []
                     for t in self._tap.recorded:
