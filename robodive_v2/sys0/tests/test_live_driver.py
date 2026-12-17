@@ -1325,19 +1325,28 @@ class TestSys0LiveMotionHook(unittest.TestCase):
         self.assertEqual(open_calls[0], 1)
         self.assertEqual(len(pending_rc), 1)  # untouched!
 
-        # 2. Opt-in enable_pre_open_chase=True with holding=True chases D02 shifted receptacle before opening!
+        # 2. Opt-in enable_pre_open_chase=True with holding=True NEVER auto-shifts-and-drops on hot_swap!
+        # Instead refuses ONCE (holding=True, steps=0) reporting observed_new_xy so System-2 verifies placement,
+        # and obeys immediately on explicit retry within 3.5cm!
         hook_on = Sys0LiveMotionHook(
             eng,
             config=LiveMotionHookConfig(benchmark="liberopro2", enable_pre_open_chase=True),
             consume_pending_receipt_fn=consume_rc,
         )
         w_on = hook_on.wrap_dispatch(raw_dispatch, threading.RLock())
-        g_chase = w_on("gripper", ("open",), {})
-        self.assertEqual(hook_on.stats["pre_commit_chase_swaps"], 1)
-        self.assertEqual(len(moved_pts), 2)
-        self.assertAlmostEqual(moved_pts[-1][0], 0.56, places=3)
-        self.assertAlmostEqual(moved_pts[-1][1], 0.04, places=3)
-        self.assertTrue(any("sys0_pre_commit_chase" in n for n in g_chase.notes))
+        open_calls[0] = 0
+        g_hot_ref = w_on("gripper", ("open",), {})
+        self.assertEqual(len(moved_pts), 0)  # ZERO blind shift-and-drop!
+        self.assertEqual(open_calls[0], 0)
+        self.assertTrue(g_hot_ref.holding)
+        self.assertEqual(g_hot_ref.steps, 0)
+        self.assertEqual(hook_on.stats["pre_commit_chase_swaps"], 0)
+        self.assertEqual(hook_on.stats["pre_commit_intercepts"], 1)
+        self.assertTrue(any("observed_new_xy=(0.560, 0.040)" in n for n in g_hot_ref.notes))
+        self.assertTrue(any("opening again here will open" in n for n in g_hot_ref.notes))
+        # Explicit retry within 3.5cm opens immediately (clears once-only lock)
+        w_on("gripper", ("open",), {})
+        self.assertEqual(open_calls[0], 1)
 
         # 3. abort_replan on Pre-Open refuses ONCE (holding=True, steps=0) and obeys explicit retry within 3.5cm!
         open_calls[0] = 0
