@@ -1290,6 +1290,47 @@ def test_wave7_d11_all_freeze_d07_permanent_fallback_hysteresis_and_age_fence():
     hook_lag.poll_host_frame(_LagHost(im_ref), sim_step=1)
     assert hook_lag.last_lag_steps == 2 and hook_lag.is_scene_nonstationary() is True
 
+    # 6. RoboDojo bimanual NO EFFECT fix (#364 Bug #3): pure gripper change, in-place wrist turn (>2deg),
+    #    or right-arm motion while left arm is static MUST NOT false-trigger [obs] NO EFFECT!
+    class _BiHost:
+        def __init__(self, img, l_fl, r_fl, l_g=0.08, r_g=0.08):
+            self.img = img
+            self.depth = False
+            self.snap = SimpleNamespace(
+                arms={
+                    "left": SimpleNamespace(flange=l_fl.copy(), gripper=l_g),
+                    "right": SimpleNamespace(flange=r_fl.copy(), gripper=r_g),
+                }
+            )
+
+        def pictures_now(self):
+            return {"head": self.img}
+
+        def cameras_now(self, names):
+            return {"head": cam}
+
+    l0 = np.eye(4)
+    r0 = np.eye(4)
+    r0[:3, 3] = (0.3, -0.2, 0.4)
+    bi_host = _BiHost(clean, l0, r0, l_g=0.08, r_g=0.08)
+    hook_bi = LiveSimSys1Hook(PureRGBMotionMonitor(), None, benchmark="robodojo")
+    hook_bi.capture_cell_before_frame(bi_host, sim_step=1)
+    # Pure gripper close on right arm (identical image & identical TCPs) -> NOT no_effect!
+    bi_host.snap.arms["right"].gripper = 0.01
+    assert hook_bi.check_single_step_no_effect(bi_host)[0] is False
+    # Reset gripper, rotate right wrist in-place by 15 deg -> NOT no_effect!
+    bi_host.snap.arms["right"].gripper = 0.08
+    ang = np.deg2rad(15.0)
+    bi_host.snap.arms["right"].flange[:2, :2] = [[np.cos(ang), -np.sin(ang)], [np.sin(ang), np.cos(ang)]]
+    assert hook_bi.check_single_step_no_effect(bi_host)[0] is False
+    # Reset rotation, translate right arm 3cm while left arm stays still -> NOT no_effect!
+    bi_host.snap.arms["right"].flange = r0.copy()
+    bi_host.snap.arms["right"].flange[0, 3] += 0.03
+    assert hook_bi.check_single_step_no_effect(bi_host)[0] is False
+    # Truly identical (zero visual, zero translation, zero rotation, zero gripper on BOTH arms) -> IS no_effect!
+    bi_host.snap.arms["right"].flange = r0.copy()
+    assert hook_bi.check_single_step_no_effect(bi_host)[0] is True
+
 
 
 
