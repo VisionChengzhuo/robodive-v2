@@ -192,7 +192,14 @@ class SpeculativePerceptionPrefetcher:
         self._lock = threading.Lock()
         self._entries: Dict[Tuple[str, str, str], PrefetchEntry] = {}
         self._min_valid_frame_id: int = 0
-        self._stats = {"submitted": 0, "hits": 0, "misses": 0, "invalidated": 0, "rejected_cam_query": 0}
+        self._stats = {
+            "submitted": 0,
+            "hits": 0,
+            "misses": 0,
+            "invalidated": 0,
+            "rejected_cam_query": 0,
+            "rejected_stale_frame": 0,
+        }
 
     def reset(self) -> None:
         with self._lock:
@@ -235,6 +242,7 @@ class SpeculativePerceptionPrefetcher:
         k = self._key(req.op_kind, req.cam, req.query)
         with self._lock:
             if req.frame_id < self._min_valid_frame_id:
+                self._stats["rejected_stale_frame"] += 1
                 return False
             existing = self._entries.get(k)
             if existing is not None and not existing.invalidated and existing.frame_id >= req.frame_id:
