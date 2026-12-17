@@ -1104,7 +1104,11 @@ class LiveSimSys1Hook:
             if meta is not None and meta.get("cam") == cam:
                 if meta.get("phase") == "carry_receptacle":
                     should_step = True
-                elif (sig is not None and sig.kind == "target_moved") or self.motion_monitor.is_preempt_suspect:
+                elif (
+                    action_dispatched
+                    or (sig is not None and sig.kind == "target_moved")
+                    or self.motion_monitor.is_preempt_suspect
+                ):
                     should_step = True
             if should_step and meta is not None and camera is not None:
                 obs, ckpt_sig = self._evaluate_checkpoint_track_frame(
@@ -1113,6 +1117,7 @@ class LiveSimSys1Hook:
                     camera=camera,
                     robot_mask=robot_mask,
                     tcp_xyz=tcp_xyz,
+                    action_dispatched=bool(action_dispatched),
                     frame_id=fid,
                     mono_ts=now_ts,
                     generation=int(generation),
@@ -1694,21 +1699,24 @@ class LiveSimSys1Hook:
         camera: Any,
         robot_mask: Optional[np.ndarray],
         tcp_xyz: Optional[Tuple[float, float, float]] = None,
+        action_dispatched: bool = False,
         frame_id: int,
         mono_ts: float,
         generation: int,
         image_id: Optional[str] = None,
-        min_pixel_disp: float = 6.0,
+        min_pixel_disp: float = 8.0,
     ) -> Tuple[Optional[MaskTrackObservation], Optional[PreemptSignal]]:
         """Run one `track_step()` checkpoint query using same-mask differential 3D projection.
 
-        For `carry_receptacle` tracking, enforces strict zero-static-FPR guards:
+        Enforces zero-static-FPR guards for both `approach` (1-shot at `goto` tail even when CPU
+        ZNCC misses low-texture targets) and `carry_receptacle`:
         1. Same-mask differential (`_ray_plane_world(cu, cv) - _ray_plane_world(init_uv)`)
            eliminating monocular centroid-vs-3D-center bias;
-        2. Mask area integrity (`< 40%` area change) to reject held-object partial occlusion;
-        3. Held-object/TCP projection clearance (`> 60px` from receptacle centroid) so a carried
-           object hovering over a static receptacle never shifts the perceived centroid;
-        4. Consecutive 2-frame spatial agreement (`<= 3.5cm`) before emitting a preempt.
+        2. Mask area integrity (`[0.55, 1.55]` approach / `[0.60, 1.40]` carry) to reject arm or
+           held-object partial occlusion;
+        3. Held-object/TCP projection clearance (`> 60px` carry / `> 75px` 1-shot unambiguous D02);
+        4. Dual physical + pixel gate (`>=3.0cm & >=8px` approach; `>=4.5cm` 2-frame or
+           `>=5.5cm & >=12px & area [0.70, 1.30] & TCP >75px` 1-shot at `action_dispatched=True`).
         """
         if self.checkpoint_tracker is None:
             return None, None
@@ -1734,17 +1742,18 @@ class LiveSimSys1Hook:
 
         cu, cv = float(obs.centroid_uv[0]), float(obs.centroid_uv[1])
         init_uv = meta["init_uv"]
+        init_area = int(meta.get("init_mask_area") or 0)
+        area_ratio = (float(obs.mask_area_px) / float(init_area)) if init_area > 0 else 1.0
+        tcp_min_dist_px: Optional[float] = None
+
         if phase == "carry_receptacle":
             # Guard A: Rigid translated receptacle preserves pixel area (< 40% change);
             # a held object covering half the receptacle shrinks/warps area -> hold course!
-            init_area = int(meta.get("init_mask_area") or 0)
-            if init_area > 0:
-                area_ratio = float(obs.mask_area_px) / float(init_area)
-                if area_ratio < 0.60 or area_ratio > 1.40:
-                    with self._lock:
-                        self._telemetry["ckpt_tracker_occluded"] += 1
-                    self._clear_ckpt_pending_confirm(tid)
-                    return obs, None
+            if init_area > 0 and (area_ratio < 0.60 or area_ratio > 1.40):
+                with self._lock:
+                    self._telemetry["ckpt_tracker_occluded"] += 1
+                self._clear_ckpt_pending_confirm(tid)
+                return obs, None
             # Guard B: Held object is outside RobotPixels; reject when TCP projects within 60px
             # of the receptacle's initial or current centroid (held object overlapping receptacle).
             if tcp_xyz is not None and hasattr(camera, "pixel"):
@@ -1752,18 +1761,25 @@ class LiveSimSys1Hook:
                     tcp_px = camera.pixel(tcp_xyz)
                     if tcp_px is not None and len(tcp_px) >= 2:
                         tu, tv = float(tcp_px[0]), float(tcp_px[1])
-                        if (
-                            math.hypot(tu - float(init_uv[0]), tv - float(init_uv[1])) <= 60.0
-                            or math.hypot(tu - cu, tv - cv) <= 60.0
-                        ):
+                        tcp_min_dist_px = min(
+                            math.hypot(tu - float(init_uv[0]), tv - float(init_uv[1])),
+                            math.hypot(tu - cu, tv - cv),
+                        )
+                        if tcp_min_dist_px <= 60.0:
                             with self._lock:
                                 self._telemetry["ckpt_tracker_occluded"] += 1
                             self._clear_ckpt_pending_confirm(tid)
                             return obs, None
                 except Exception:
                     pass
+        else:
+            # Approach-phase area integrity guard: reject arm partial occlusion / bleed on static scenes
+            if init_area > 0 and (area_ratio < 0.55 or area_ratio > 1.55):
+                with self._lock:
+                    self._telemetry["ckpt_tracker_occluded"] += 1
+                return obs, None
 
-        eff_min_px = max(float(min_pixel_disp), 8.0) if phase == "carry_receptacle" else float(min_pixel_disp)
+        eff_min_px = max(float(min_pixel_disp), 8.0)
         px_disp = math.hypot(cu - float(init_uv[0]), cv - float(init_uv[1]))
         if px_disp < eff_min_px:
             self._clear_ckpt_pending_confirm(tid)
@@ -1777,34 +1793,49 @@ class LiveSimSys1Hook:
         init_w = np.asarray(meta.get("init_world_xyz") or meta["target_xyz"], dtype=np.float64)
         delta = refined_pt - init_w
         horiz_disp = math.hypot(float(delta[0]), float(delta[1]))
-        if horiz_disp < float(meta["move_thresh_m"]):
+        eff_min_m = float(meta["move_thresh_m"]) if phase == "carry_receptacle" else max(0.030, float(meta["move_thresh_m"]))
+        if horiz_disp < eff_min_m:
             self._clear_ckpt_pending_confirm(tid)
             return obs, None
 
         old_target = np.asarray(meta["target_xyz"], dtype=np.float64)
         new_world = old_target + delta
 
-        # Guard C: Consecutive 2-frame consistency for `carry_receptacle` before emitting preempt
+        # Guard C: Consecutive 2-frame consistency for `carry_receptacle`, with an ultra-strict
+        # 1-shot unlock at `action_dispatched=True` (end of non-segmented goto) ONLY when shift is
+        # unambiguous (>=5.5cm & >=12px), mask area tightly intact ([0.70, 1.30]), TCP >75px clear,
+        # and object_score >= 0.65 (paired with non-destructive refuse-once `is_open` in Sys0).
         if phase == "carry_receptacle":
-            prev_xy = meta.get("pending_confirm_xy")
-            prev_fid = int(meta.get("pending_confirm_frame_id", -1))
-            cur_xy = (float(new_world[0]), float(new_world[1]))
-            if (
-                prev_xy is None
-                or int(frame_id) == prev_fid
-                or math.hypot(cur_xy[0] - float(prev_xy[0]), cur_xy[1] - float(prev_xy[1])) > 0.035
-            ):
-                with self._lock:
-                    if self._ckpt_track_meta is not None and self._ckpt_track_meta.get("track_id") == tid:
-                        self._ckpt_track_meta["pending_confirm_xy"] = cur_xy
-                        self._ckpt_track_meta["pending_confirm_frame_id"] = int(frame_id)
-                return obs, None
+            unambiguous_one_shot = (
+                bool(action_dispatched)
+                and horiz_disp >= 0.055
+                and px_disp >= 12.0
+                and float(obs.object_score) >= 0.65
+                and (init_area <= 0 or (0.70 <= area_ratio <= 1.30))
+                and (tcp_min_dist_px is None or tcp_min_dist_px > 75.0)
+            )
+            if not unambiguous_one_shot:
+                prev_xy = meta.get("pending_confirm_xy")
+                prev_fid = int(meta.get("pending_confirm_frame_id", -1))
+                cur_xy = (float(new_world[0]), float(new_world[1]))
+                if (
+                    prev_xy is None
+                    or int(frame_id) == prev_fid
+                    or math.hypot(cur_xy[0] - float(prev_xy[0]), cur_xy[1] - float(prev_xy[1])) > 0.035
+                ):
+                    with self._lock:
+                        if self._ckpt_track_meta is not None and self._ckpt_track_meta.get("track_id") == tid:
+                            self._ckpt_track_meta["pending_confirm_xy"] = cur_xy
+                            self._ckpt_track_meta["pending_confirm_frame_id"] = int(frame_id)
+                        self._measure_drift_detected = True
+                    return obs, None
             self._clear_ckpt_pending_confirm(tid)
 
         with self._lock:
             self._telemetry["ckpt_tracker_preempts"] += 1
             if phase == "carry_receptacle":
                 self._telemetry["carry_receptacle_preempts"] += 1
+            self._measure_drift_detected = True
         sig = PreemptSignal(
             event_id=f"ckpt_{phase}_{frame_id}",
             kind="target_moved",
