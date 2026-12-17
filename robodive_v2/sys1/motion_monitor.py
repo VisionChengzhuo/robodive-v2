@@ -348,6 +348,7 @@ class PureRGBMotionMonitor:
         max_frame_age_s: float = 0.65,
         confirm_frames: int = 1,
         high_noise_lap_std: float = 12.0,
+        sim_dt_s: float = 0.05,
     ) -> None:
         self.move_thresh_m = float(move_thresh_m)
         self.search_radius_px = int(search_radius_px)
@@ -373,6 +374,7 @@ class PureRGBMotionMonitor:
         self.max_frame_age_s = float(max_frame_age_s)
         self.confirm_frames = max(1, int(confirm_frames))
         self.high_noise_lap_std = float(high_noise_lap_std)
+        self.sim_dt_s = max(1e-3, float(sim_dt_s))
         self.validity_gate = FrameValidityGate()
         self._target: Optional[TrackedTargetSpec] = None
         self._baseline_rgb: Optional[np.ndarray] = None
@@ -381,7 +383,14 @@ class PureRGBMotionMonitor:
         self._last_vel: Optional[Tuple[float, float]] = None
         self._preempt_state: str = "normal"  # "normal" | "suspect" | "confirmed"
         self._suspect_count: int = 0
+        self._last_confirm_frame_key: Optional[Tuple[int, str]] = None
         self._scene_nonstationary: bool = False
+
+    def _obs_time_s(self, envelope: FrameEnvelope) -> float:
+        """Prefer simulation time (`sim_step * sim_dt_s`) for velocity/coasting so cloud waits never distort physics."""
+        if int(envelope.sim_step) > 0:
+            return float(envelope.sim_step) * self.sim_dt_s
+        return float(envelope.mono_ts)
 
     @property
     def preempt_state(self) -> str:
@@ -404,6 +413,7 @@ class PureRGBMotionMonitor:
         self._last_vel = None
         self._preempt_state = "normal"
         self._suspect_count = 0
+        self._last_confirm_frame_key = None
         self._scene_nonstationary = False
 
     def _fit_velocity(self, now_ts: float) -> Optional[Tuple[float, float]]:
@@ -464,10 +474,15 @@ class PureRGBMotionMonitor:
         lab = cv2.cvtColor(arr, cv2.COLOR_RGB2LAB).astype(np.float32)
         patch = lab[v - r : v + r + 1, u - r : u + r + 1].copy()
         self._baseline_rgb = arr.copy()
-        self._vel_hist.clear()
-        self._last_vel = None
+        # Preserve fitted velocity history across consecutive gotos to the SAME target anchor
+        # so multi-stage approach -> descend keeps continuous physical velocity tracking.
+        same_anchor = self._target is not None and self._target.anchor_id == str(anchor_id)
+        if not same_anchor:
+            self._vel_hist.clear()
+            self._last_vel = None
         self._preempt_state = "normal"
         self._suspect_count = 0
+        self._last_confirm_frame_key = None
         self._target = TrackedTargetSpec(
             anchor_id=str(anchor_id),
             cam=str(cam),
@@ -547,7 +562,8 @@ class PureRGBMotionMonitor:
                 # Short occlusion coasting ONLY if we already fitted a real moving target velocity
                 if self._last_vel is not None and len(self._vel_hist) >= self.vel_min_points:
                     last_t, last_x, last_y = self._vel_hist[-1]
-                    dt_coast = float(envelope.mono_ts) - last_t
+                    obs_t = self._obs_time_s(envelope)
+                    dt_coast = obs_t - last_t
                     vx, vy = self._last_vel
                     spd = math.hypot(vx, vy)
                     if 0.0 <= dt_coast <= self.occlusion_coast_max_s and spd >= self.vel_min_speed_mps:
@@ -623,6 +639,7 @@ class PureRGBMotionMonitor:
         if origin_zncc >= self.origin_still_zncc_max:
             self._preempt_state = "normal"
             self._suspect_count = 0
+            self._last_confirm_frame_key = None
             return val_rep, None
 
         # Guard E (Change-Masked Search): BEFORE finding the peak, mask out EVERY candidate
@@ -696,9 +713,11 @@ class PureRGBMotionMonitor:
         if cam_model is not None:
             new_pt = _ray_plane_world(cam_model, best_u, best_v, self._target.plane_z)
             if new_pt is not None:
-                # Track recent pure-RGB world observations for bounded velocity lead extrapolation
-                self._vel_hist.append((float(envelope.mono_ts), float(new_pt[0]), float(new_pt[1])))
-                vel = self._fit_velocity(float(envelope.mono_ts))
+                # Track recent pure-RGB world observations in simulation time (immune to cloud waits!)
+                obs_t = self._obs_time_s(envelope)
+                if not self._vel_hist or obs_t > self._vel_hist[-1][0] + 1e-6:
+                    self._vel_hist.append((obs_t, float(new_pt[0]), float(new_pt[1])))
+                vel = self._fit_velocity(obs_t)
                 pred_pt = new_pt.copy()
                 if vel is not None:
                     vx, vy = vel
@@ -718,7 +737,19 @@ class PureRGBMotionMonitor:
                 delta = pred_pt - old_pt
                 disp = float(np.linalg.norm(delta))
                 if disp >= self.move_thresh_m and disp_px >= self.min_disp_px:
-                    self._suspect_count += 1
+                    # Never let the same static frame / identical sim_step form multiple confirmations!
+                    _, cur_digest = _frame_thumb_gray_and_hash(rgb)
+                    cur_key = (int(envelope.sim_step), cur_digest)
+                    is_dup_frame = (
+                        self._last_confirm_frame_key is not None
+                        and (
+                            cur_key[1] == self._last_confirm_frame_key[1]
+                            or (cur_key[0] > 0 and cur_key[0] == self._last_confirm_frame_key[0])
+                        )
+                    )
+                    if not is_dup_frame:
+                        self._suspect_count += 1
+                        self._last_confirm_frame_key = cur_key
                     if self._suspect_count < self.confirm_frames:
                         self._preempt_state = "suspect"
                         return val_rep, None
