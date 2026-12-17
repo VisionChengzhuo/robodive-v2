@@ -1221,3 +1221,47 @@ class IncrementalASTStreamSplitter:
                 )
             )
         return out
+
+
+def validate_k2_draft_ast(code: str) -> Tuple[bool, str]:
+    """<0.5ms static AST sanity pre-check for speculative K=2 drafts (clean-room).
+
+    Catches deterministic syntax errors, non-finite numeric literals (`nan`/`inf`),
+    and hallucinated `.ok` access on `robot.measure(...)` variables (`Thing` has `.found`,
+    not `.ok`) BEFORE committing a speculative draft to the live REPL.
+    """
+    src = str(code or "").strip()
+    if not src:
+        return False, "empty_k2_draft"
+    try:
+        tree = ast.parse(src, "<k2_draft>", "exec")
+    except SyntaxError as exc:
+        return False, f"syntax_error:{exc.msg}"
+
+    thing_vars: set[str] = set()
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Constant) and isinstance(node.value, float):
+            if node.value != node.value or abs(node.value) == float("inf"):
+                return False, "non_finite_float_literal"
+        if isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and node.func.id == "float":
+            if node.args and isinstance(node.args[0], ast.Constant) and isinstance(node.args[0].value, str):
+                s = node.args[0].value.strip().lower()
+                if s in ("nan", "inf", "-inf", "+inf", "infinity", "-infinity"):
+                    return False, f"non_finite_float_str:{s}"
+        if isinstance(node, ast.Assign) and isinstance(node.value, ast.Call):
+            fn = node.value.func
+            if isinstance(fn, ast.Attribute) and fn.attr == "measure":
+                for tgt in node.targets:
+                    if isinstance(tgt, ast.Name):
+                        thing_vars.add(tgt.id)
+    if thing_vars:
+        for node in ast.walk(tree):
+            if (
+                isinstance(node, ast.Attribute)
+                and node.attr == "ok"
+                and isinstance(node.value, ast.Name)
+                and node.value.id in thing_vars
+            ):
+                return False, f"hallucinated_thing_ok:{node.value.id}.ok"
+    return True, "ok"
+

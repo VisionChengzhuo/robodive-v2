@@ -35,7 +35,11 @@ from .contracts import (
 )
 from .latency_tracker import LatencyBreakdownTracker
 from .safety_boundary import SafetyBoundaryController
-from .stream_ast import code_has_irreversible_release, code_is_read_only_observation
+from .stream_ast import (
+    code_has_irreversible_release,
+    code_is_read_only_observation,
+    validate_k2_draft_ast,
+)
 from .streaming_gateway import StreamingReply
 
 # Background planner callable:
@@ -271,6 +275,10 @@ class DoubleBufferCoordinator:
                     # Never commit a speculative K=2 standby containing an irreversible gripper release;
                     # System-2 must inspect a fresh visual frame before opening/releasing.
                     return None
+                if (code or "").strip():
+                    ast_ok, _ast_why = validate_k2_draft_ast(code)
+                    if not ast_ok:
+                        return None
 
                 if self.sys0 is not None:
                     dry = self.sys0.dry_run_cell(parsed_ops, frozen_fk, scene_geom)

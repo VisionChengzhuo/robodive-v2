@@ -44,8 +44,14 @@ from .contracts import (
     mono_now,
 )
 from .double_buffer import DoubleBufferCoordinator, StandbyCandidate
-from .effort_router import AdaptiveEffortRouter, EffortDecision, EffortRoutingContext
+from .effort_router import (
+    AdaptiveEffortRouter,
+    EffortDecision,
+    EffortRoutingContext,
+    classify_stdout_unlocalized,
+)
 from .latency_tracker import LatencyBreakdownTracker
+from .stuck_detector import EmbodiedStuckDetector
 from .safety_boundary import (
     ExecutedStatementLedger,
     ExecutedStatementRecord,
@@ -172,6 +178,53 @@ def build_robodive_v2_harness_addendum(
     if two_hands:
         parts.append(ROBODIVE_V2_TWO_HANDS_API_NOTE)
     return "".join(parts)
+
+
+def _compact_cell_error(error_text: Optional[str]) -> str:
+    """Strip internal framework stack frames from REPL tracebacks (keeps cell line + exception)."""
+    raw = str(error_text or "").strip()
+    if not raw or "Traceback (most recent call last):" not in raw:
+        return raw
+    lines = raw.splitlines()
+    out: List[str] = []
+    skip_next_code_line = False
+    for ln in lines:
+        if ln.lstrip().startswith('File "') and (
+            "/hexashell/" in ln or "/robodive_v2/" in ln or "/site-packages/" in ln
+        ):
+            skip_next_code_line = True
+            continue
+        if skip_next_code_line and ln.startswith("    "):
+            skip_next_code_line = False
+            continue
+        skip_next_code_line = False
+        out.append(ln)
+    return "\n".join(out).strip() or raw
+
+
+def _format_compact_post_motion_state(fk: Optional[Mapping[str, Any]]) -> str:
+    """Deterministic 1-line post-motion EE pose + holding footer (~18 tokens, append-only)."""
+    if not isinstance(fk, Mapping) or not fk:
+        return ""
+    arms = fk.get("arms")
+    if isinstance(arms, Mapping) and arms:
+        parts: List[str] = []
+        for ak in sorted(arms.keys()):
+            st = arms.get(ak)
+            if not isinstance(st, Mapping):
+                continue
+            at = st.get("at")
+            if isinstance(at, (list, tuple)) and len(at) >= 3:
+                h = st.get("holding")
+                hs = f" hold={bool(h)}" if h is not None else ""
+                parts.append(f"{ak}=({float(at[0]):.3f},{float(at[1]):.3f},{float(at[2]):.3f}){hs}")
+        return ("state: " + " | ".join(parts)) if parts else ""
+    at = fk.get("at")
+    if isinstance(at, (list, tuple)) and len(at) >= 3:
+        h = fk.get("holding")
+        hs = f" holding={bool(h)}" if h is not None else ""
+        return f"state: at=({float(at[0]):.3f},{float(at[1]):.3f},{float(at[2]):.3f}){hs}"
+    return ""
 
 
 def validate_openai_message_sequence(messages: Sequence[Mapping[str, Any]]) -> None:
@@ -744,6 +797,8 @@ class StreamedCellExecutor:
         # for 1–2 frames during disturbance debounce without aborting on false alarms).
         self._may_act = threading.Event()
         self._may_act.set()
+        self._hold_deadline_mono: float = 0.0
+        self._hold_acknowledged = threading.Event()
         self._preempted_reason: Optional[str] = None
         self._first_exec_start_mono: Optional[float] = None
         self._last_exec_end_mono: Optional[float] = None
@@ -783,15 +838,25 @@ class StreamedCellExecutor:
             for stmt in stmts:
                 self._q.put(stmt)
 
-    def hold(self, *, may_act: bool = False) -> None:
-        """Soft-freeze (`may_act=False`) or resume (`may_act=True`) dispatch of subsequent AST statements."""
+    def hold(self, *, may_act: bool = False, timeout_s: float = 0.15) -> None:
+        """Soft-freeze (`may_act=False`) with anchored monotonic deadline, or resume (`may_act=True`)."""
         if may_act:
+            self._hold_deadline_mono = 0.0
             self._may_act.set()
         else:
+            self._hold_acknowledged.clear()
+            self._hold_deadline_mono = mono_now(self._clock) + max(0.01, float(timeout_s))
             self._may_act.clear()
+
+    def acknowledge_hold(self, *, timeout_s: float = 0.15) -> bool:
+        """Wait until the executor loop has acknowledged the soft-freeze boundary."""
+        if self._may_act.is_set():
+            return True
+        return self._hold_acknowledged.wait(timeout=max(0.01, float(timeout_s)))
 
     def release_hold(self) -> None:
         """Resume statement dispatch after debounce clears."""
+        self._hold_deadline_mono = 0.0
         self._may_act.set()
 
     def notify_preempted(self, reason: str) -> None:
@@ -883,9 +948,11 @@ class StreamedCellExecutor:
             if item is _STREAM_EOF:
                 break
             stmt: StreamedStatement = item
-            # Wait briefly if soft-frozen during 1–2 frame disturbance debounce (0.15s fail-safe cap)
+            # Wait briefly if soft-frozen during 1–2 frame disturbance debounce (anchored deadline)
             if not self._may_act.is_set() and not self._stop_on_error.is_set():
-                self._may_act.wait(timeout=0.15)
+                self._hold_acknowledged.set()
+                rem_hold = max(0.01, min(0.25, self._hold_deadline_mono - mono_now(self._clock))) if self._hold_deadline_mono > 0.0 else 0.15
+                self._may_act.wait(timeout=rem_hold)
             if self._stop_on_error.is_set() or self._stopped:
                 status = "skipped_after_preempt" if self._preempted_reason else "skipped_after_error"
                 self.ledger.record(
@@ -988,6 +1055,7 @@ class DuplexEpisodeRunner:
         self.safety = SafetyBoundaryController(config, clock=clock)
         self.last_record_dir: Optional[Path] = None
         self.effort_router: Optional[AdaptiveEffortRouter] = None
+        self._stuck_detector: EmbodiedStuckDetector = EmbodiedStuckDetector()
         self._active_model_name: str = ""
         self.tracker = LatencyBreakdownTracker(
             mode=config.mode,
@@ -1305,24 +1373,27 @@ class DuplexEpisodeRunner:
             code_txt = str(inflight_ctx.get("code") or "")
             if _k2_blocked_by_code(code_txt):
                 return
-            # Use end-of-cell terminal FK (e.g. post-lift pose in `descend -> close -> lift`) so
-            # Commit-Time FK validation matches the final pose of multi-goto cells!
-            term_fk = estimate_cell_terminal_fk(code_txt, dict(pred_fk))
-            # Mark variable/wrapper/multi-goto compound cells so Arrival Consistency Gate governs swap cleanly
-            literal_fk_check = estimate_cell_terminal_fk(code_txt, {})
+            # Wave-7 AEO visual-surprise skip (#343/#345): skip speculative K=2 on `gripper('close')`
+            # or explicit `contact=True` cells that alter object geometry and trigger `scene_changed`.
             has_grip_close_c = "gripper(" in code_txt and ("'close'" in code_txt or '"close"' in code_txt)
+            if has_grip_close_c or bool(kwargs.get("contact", False)):
+                return
+            # Use end-of-cell terminal FK so Commit-Time FK validation matches final pose
+            term_fk = estimate_cell_terminal_fk(code_txt, dict(pred_fk))
+            literal_fk_check = estimate_cell_terminal_fk(code_txt, {})
             if (
                 ((not literal_fk_check or "at" not in literal_fk_check) and (
                     count_non_dry_run_gotos(code_txt) != 1 or interceptor.motion_goto_count > 1
                 ))
                 or count_non_dry_run_gotos(code_txt) > 1
-                or has_grip_close_c
             ):
                 term_fk["approx_compound"] = True
-            # RTC-inspired adaptive motion estimate based on physical travel & observed rolling first_s
+            # Wave-7 (#343 bug fix): compute HONEST remaining physical motion estimate without
+            # upward clamping to `k2_min_remaining_s` so short 1.5-2.5s hops are properly gated!
+            cur_fk_now = _get_current_fk()
+            holding_now_k2 = bool(cur_fk_now.get("holding", False))
             est_rem_s = float(kwargs.get("_est_duration_s", 0.0) or 0.0)
             if est_rem_s <= 0.0:
-                cur_fk_now = _get_current_fk()
                 cur_at = cur_fk_now.get("at")
                 s_xyz = (
                     (float(cur_at[0]), float(cur_at[1]), float(cur_at[2]))
@@ -1330,9 +1401,17 @@ class DuplexEpisodeRunner:
                     else None
                 )
                 trav = estimate_cell_goto_travel_m(code_txt, s_xyz)
-                est_rem_s = max(self.cfg.k2_min_remaining_s, (trav / 0.14) if trav is not None else 2.0)
-            else:
-                est_rem_s = max(self.cfg.k2_min_remaining_s, est_rem_s)
+                est_rem_s = (trav / 0.14) if (trav is not None and trav > 0.0) else 0.0
+            # Wave-7 Five-Gate K=2 admission: checks holding-midstream, consecutive-reject breaker,
+            # and true overlap (`est_rem_s >= p50(k2_eff) + 0.5s`) across ALL modes (including fixed!).
+            if self.effort_router is not None:
+                k2_ok, _k2_eff_gate, _k2_gate_why = self.effort_router.should_spawn_k2(
+                    est_rem_s,
+                    holding_now=holding_now_k2,
+                    stream_done=bool(inflight_ctx.get("stream_done", True)),
+                )
+                if not k2_ok:
+                    return
             # Build 100% OpenAI-legal deep-copied snapshot (never mutates live ep.conv!)
             get_out_fn = inflight_ctx.get("get_partial_stdout")
             partial_out = str(get_out_fn() or "") if callable(get_out_fn) else ""
@@ -1400,13 +1479,14 @@ class DuplexEpisodeRunner:
                         break
                 return code_str, rep, [{"code": code_str}]
 
+            honest_progress = 0.25 if interceptor.motion_in_flight else (0.15 if interceptor.saw_motion_in_cell else 0.10)
             self.double_buffer.spawn_standby(
                 planner_fn=_standby_planner,
                 messages_snapshot=snap_msgs,
                 predicted_start_fk=term_fk,
                 tracked_3d_snapshot=_get_tracked_3d_snapshot(),
                 remaining_est_s=est_rem_s,
-                progress_frac=max(self.cfg.k2_min_progress_frac, 0.25),
+                progress_frac=honest_progress,
                 has_pending_barrier=interceptor.saw_post_motion_barrier_in_cell,
             )
 
@@ -1882,20 +1962,24 @@ class DuplexEpisodeRunner:
             return 0
 
         def _stdout_has_unlocalized_or_rough(out_txt: str) -> bool:
-            low = str(out_txt or "").lower()
-            return any(
-                tok in low
-                for tok in ("not found", "⚠", "partly hidden", "rough", "notexecuted", "no effect", "blocked")
-            )
+            return classify_stdout_unlocalized(out_txt)
 
-        # Cross-turn generic state for AdaptiveEffortRouter (100% task/object-agnostic)
+        # Reset single-episode embodied loop/oscillation detector
+        self._stuck_detector.reset_episode()
+
+        # Cross-turn generic state for AdaptiveEffortRouter v2 (100% task/object-agnostic)
         prev_had_error = False
         prev_motion_not_clean = False
+        prev_hard_anomaly = False
         prev_grasp_empty = False
         prev_disturbance = False
         prev_instruction_changed = False
         prev_had_contact_zoom = False
         prev_had_unlocalized_or_rough = False
+        prev_code_len = 0
+        prev_motion_calls = 0
+        prev_reply_text = ""
+        prev_stdout = ""
         verify_finish_pending = False
         verify_finish_used_once = False
 
@@ -1931,6 +2015,12 @@ class DuplexEpisodeRunner:
             turn_note_changed = False
             turn_had_contact_zoom = False
             turn_had_unlocalized_or_rough = False
+            turn_no_effect = False
+            turn_not_executed = False
+            turn_call_names: List[str] = []
+            turn_stdout_parts: List[str] = []
+            turn_code_len = 0
+            turn_reply_text = ""
             if self.live_sys1_hook is not None and hasattr(self.live_sys1_hook, "on_generation_change"):
                 try:
                     self.live_sys1_hook.on_generation_change(self.safety.generation, turn_id=ep.turns)
@@ -2043,7 +2133,7 @@ class DuplexEpisodeRunner:
                         text = outcome.output
                         if outcome.error:
                             turn_had_error = True
-                            text = (text.rstrip("\n") + "\n" if text.strip() else "") + outcome.error
+                            text = (text.rstrip("\n") + "\n" if text.strip() else "") + _compact_cell_error(outcome.error)
                         if ledger.interrupted_reason:
                             text = (text.rstrip("\n") + "\n" if text.strip() else "") + ledger.format_for_system2()
                         text = text.strip("\n") or "(no output)"
@@ -2053,6 +2143,10 @@ class DuplexEpisodeRunner:
                             f"reply {ep.turns} of {s.max_turns}",
                         ]
                         text += "\n— " + " · ".join(x for x in status if x)
+                        if interceptor.saw_motion_in_cell and not ep.session.over:
+                            st_line = _format_compact_post_motion_state(get_current_fk())
+                            if st_line:
+                                text += "\n" + st_line
                         note = ep.session.cell_note()
                         if note:
                             turn_note_changed = True
@@ -2075,10 +2169,16 @@ class DuplexEpisodeRunner:
                                     text += "\n" + ne_note
                                     interceptor.last_motion_clean = False
                                     interceptor.last_turn_hard_anomaly = True
+                                    turn_no_effect = True
                             except Exception:
                                 pass
+                        if "notexecuted" in text.lower():
+                            turn_not_executed = True
                         if _stdout_has_unlocalized_or_rough(text):
                             turn_had_unlocalized_or_rough = True
+                        turn_stdout_parts.append(text)
+                        turn_code_len += len(k2_code or "")
+                        turn_call_names.extend(str(c_rec.get("name") or "") for c_rec in outcome.calls)
                         ep.rec.cell(
                             cid,
                             k2_code,
@@ -2147,6 +2247,8 @@ class DuplexEpisodeRunner:
                         # (`gripper('open')` or post-motion `measure`/`find`), cancel immediately!
                         if self.double_buffer.has_standby_or_inflight and blocked_fn(full_c):
                             self.double_buffer.invalidate_all("trailing_barrier_in_stream")
+                            if self.effort_router is not None:
+                                self.effort_router.record_k2_outcome(accepted=False)
                         deferred = inflight_ctx.get("deferred_k2")
                         if deferred is not None:
                             inflight_ctx["deferred_k2"] = None
@@ -2195,6 +2297,7 @@ class DuplexEpisodeRunner:
                             is_k2_standby=False,
                             prev_had_error=prev_had_error,
                             prev_motion_not_clean=prev_motion_not_clean,
+                            prev_hard_anomaly=prev_hard_anomaly,
                             prev_grasp_empty=prev_grasp_empty,
                             prev_disturbance=bool(prev_disturbance or vis_anom),
                             prev_instruction_changed=prev_instruction_changed,
@@ -2204,14 +2307,35 @@ class DuplexEpisodeRunner:
                             holding_now=bool(cur_fk_pre.get("holding", False)),
                             low_budget_urgency=low_budget_urg,
                             verify_finish_escalation=verify_finish_pending,
+                            prev_code_len=prev_code_len,
+                            prev_motion_calls=prev_motion_calls,
+                            prev_reply_text=prev_reply_text,
+                            prev_stdout=prev_stdout,
                         )
                     )
                 verify_finish_pending = False
 
+                # Wave-7 ephemeral wrap-up reminder (Agent-S4 pattern, #335): appended ONLY to outgoing
+                # wire copy when <=2 turns or <=40 sim steps remain — NEVER persisted to ep.conv.messages!
+                wire_msgs = ep.conv.wire()
+                rem_turns = int(getattr(s, "max_turns", 20)) - int(ep.turns)
+                if ep.turns > 0 and (rem_turns <= 2 or (rem_steps is not None and rem_steps <= 40)):
+                    wire_msgs = list(wire_msgs)
+                    wire_msgs.append(
+                        {
+                            "role": "user",
+                            "content": (
+                                f"[budget_notice] Only {rem_turns} reply(s)"
+                                + (f" and {rem_steps} sim steps" if rem_steps is not None else "")
+                                + " remaining; avoid extra look()-only turns and complete the final action cleanly."
+                            ),
+                        }
+                    )
+
                 try:
                     with self.tracker.span("cloud_wait"):
                         reply = adapter.ask_streaming(
-                            ep.conv.wire(),
+                            wire_msgs,
                             ep.tools,
                             deadline=ep.deadline,
                             stop=lambda: ep.session.over,
@@ -2250,6 +2374,8 @@ class DuplexEpisodeRunner:
                 blocked_fn = inflight_ctx.get("k2_blocked_by_code") or code_has_post_motion_barrier
                 if self.double_buffer.has_standby_or_inflight and blocked_fn(full_c_done):
                     self.double_buffer.invalidate_all("trailing_barrier_in_stream")
+                    if self.effort_router is not None:
+                        self.effort_router.record_k2_outcome(accepted=False)
                 deferred = inflight_ctx.get("deferred_k2")
                 if deferred is not None:
                     inflight_ctx["deferred_k2"] = None
@@ -2305,7 +2431,18 @@ class DuplexEpisodeRunner:
                     }
                 )
 
+                turn_reply_text = str(reply.text or "")
                 if not calls:
+                    # Wave-7 response 4-class handling (OpenHands SDK #335): distinguish token-limit
+                    # reasoning truncation (`finish_reason == "length"`) from voluntary early finish.
+                    if reply.finish_reason == "length" and not ep.session.over and nudges > 0:
+                        nudges -= 1
+                        ep.conv.user(
+                            "Your previous reply hit the output token limit before emitting a python tool call. "
+                            "Emit a concise executable python cell directly now."
+                        )
+                        ep.rec.event({"kind": "nudge", "left": nudges, "reason": "reasoning_only_length_truncation"})
+                        continue
                     # VERIFY_FINISH_HIGH_EFFORT (#291): 0ms tax on true successes (sim ends automatically).
                     # If model tries to stop with zero tool calls on a downshifted low/medium turn while
                     # the episode is still not over, intercept once and escalate to full base_effort!
@@ -2348,7 +2485,7 @@ class DuplexEpisodeRunner:
                         text = outcome.output
                         if outcome.error:
                             turn_had_error = True
-                            text = (text.rstrip("\n") + "\n" if text.strip() else "") + outcome.error
+                            text = (text.rstrip("\n") + "\n" if text.strip() else "") + _compact_cell_error(outcome.error)
                         if ledger.interrupted_reason:
                             text = (text.rstrip("\n") + "\n" if text.strip() else "") + ledger.format_for_system2()
                         text = text.strip("\n") or "(no output)"
@@ -2358,6 +2495,10 @@ class DuplexEpisodeRunner:
                             f"reply {ep.turns} of {s.max_turns}",
                         ]
                         text += "\n— " + " · ".join(x for x in status if x)
+                        if interceptor.saw_motion_in_cell and not ep.session.over:
+                            st_line = _format_compact_post_motion_state(get_current_fk())
+                            if st_line:
+                                text += "\n" + st_line
                         note = ep.session.cell_note()
                         if note:
                             turn_note_changed = True
@@ -2380,10 +2521,16 @@ class DuplexEpisodeRunner:
                                     text += "\n" + ne_note
                                     interceptor.last_motion_clean = False
                                     interceptor.last_turn_hard_anomaly = True
+                                    turn_no_effect = True
                             except Exception:
                                 pass
+                        if "notexecuted" in text.lower():
+                            turn_not_executed = True
                         if _stdout_has_unlocalized_or_rough(text):
                             turn_had_unlocalized_or_rough = True
+                        turn_stdout_parts.append(text)
+                        turn_code_len += len(ex.json_extractor.full_code or "")
+                        turn_call_names.extend(str(c.get("name") or "") for c in outcome.calls)
                         ep.rec.cell(
                             ex.cell_id,
                             ex.json_extractor.full_code,
@@ -2426,14 +2573,47 @@ class DuplexEpisodeRunner:
                 except Exception:
                     pass
 
-            # Persist generic runtime flags for next turn's AdaptiveEffortRouter decision
+            # Wave-7 Embodied 4-Mode Stuck & A-B Oscillation Detector (0ms / 0-tok on clean turns!)
+            if turn_note_changed or disturbance_seen_in_turn[0]:
+                self._stuck_detector.mark_resumed()
+            elif not ep.session.over:
+                sv = self._stuck_detector.observe(
+                    turn_idx=ep.turns,
+                    call_names=tuple(turn_call_names),
+                    fk_after=get_current_fk(),
+                    had_motion=bool(interceptor.saw_motion_in_cell),
+                    had_error=bool(turn_had_error),
+                    hard_anomaly=bool(interceptor.last_turn_hard_anomaly),
+                    grasp_empty=bool(interceptor.last_grasp_empty),
+                    no_effect=bool(turn_no_effect),
+                    not_executed=bool(turn_not_executed),
+                )
+                if sv.notice:
+                    self.double_buffer.invalidate_all(f"stuck:{sv.pattern}")
+                    ep.conv.user(sv.notice)
+                    ep.rec.event(
+                        {
+                            "kind": "stuck_notice",
+                            "turn": ep.turns,
+                            "stage": sv.stage,
+                            "pattern": sv.pattern,
+                            "notice": sv.notice,
+                        }
+                    )
+
+            # Persist generic runtime flags for next turn's AdaptiveEffortRouter v2 decision
             prev_had_error = bool(turn_had_error)
             prev_motion_not_clean = bool(not interceptor.last_motion_clean)
+            prev_hard_anomaly = bool(interceptor.last_turn_hard_anomaly)
             prev_grasp_empty = bool(interceptor.last_grasp_empty)
             prev_disturbance = bool(disturbance_seen_in_turn[0])
             prev_instruction_changed = bool(turn_note_changed)
             prev_had_contact_zoom = bool(turn_had_contact_zoom)
             prev_had_unlocalized_or_rough = bool(turn_had_unlocalized_or_rough)
+            prev_code_len = int(turn_code_len)
+            prev_motion_calls = int(interceptor.motion_goto_count)
+            prev_reply_text = turn_reply_text
+            prev_stdout = "\n".join(turn_stdout_parts)
 
             if ep.turn_pictures:
                 from hexashell.runtime.episode import PICTURES_PER_TURN
@@ -2633,6 +2813,8 @@ class DuplexEpisodeRunner:
                         "overlap_saved_s": round(float(swap.overlap_saved_s), 4),
                     }
                 )
+                if self.effort_router is not None:
+                    self.effort_router.record_k2_outcome(accepted=bool(swap.accepted))
                 if swap.accepted and swap.candidate is not None:
                     pending_standby = swap.candidate
 
@@ -2667,6 +2849,7 @@ class DuplexEpisodeRunner:
                     res["effort_router_mode"] = et["effort_routing_mode"]
                     res["effort_routing_mode"] = et["effort_routing_mode"]
                     res["effort_router_telemetry"] = et
+                    res["stuck_nudges_emitted"] = int(self._stuck_detector.nudges_emitted)
                     if et["total_cloud_calls"] > 0:
                         res["effort_call_counts"] = et["effort_call_counts"]
                         res["effort_ratios"] = et["effort_ratios"]

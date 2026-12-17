@@ -18,6 +18,7 @@ modifying any upstream `hexashell/` file:
 from __future__ import annotations
 
 import json
+import re
 import time
 from typing import Any, Callable, Dict, Iterable, List, Mapping, Optional, Tuple
 
@@ -341,6 +342,9 @@ def parse_whole_responses_json(data: Mapping[str, Any]) -> Tuple[int, Any, Optio
     return pieces.answer()
 
 
+_ENCRYPTED_ITEM_ID_RE = re.compile(r"\b(?:cmp|rs)_[A-Za-z0-9_-]+\b")
+
+
 class ResponsesApiGateway(Gateway):
     """Drop-in HexaShell `Gateway` speaking OpenAI `/v1/responses` (`stream=True` + `tools`)."""
 
@@ -377,8 +381,11 @@ class ResponsesApiGateway(Gateway):
         base = base_url.rstrip("/")
         self.url = base if base.endswith("/responses") else f"{base}/responses"
         self.prompt_cache_key = str(prompt_cache_key).strip()[:64] if prompt_cache_key else None
+        if self.prompt_cache_key:
+            self._http.headers["x-litellm-session-id"] = self.prompt_cache_key
         self.preserve_reasoning_output = bool(preserve_reasoning_output)
         self._preserved_outputs: Dict[int, List[Dict[str, Any]]] = {}
+        self._stripped_reasoning_ids: set[str] = set()
 
     @classmethod
     def from_hexashell_gateway(
@@ -420,10 +427,65 @@ class ResponsesApiGateway(Gateway):
             out["preserve_reasoning_output"] = True
         return out
 
+    def strip_corrupted_reasoning_from_error(self, error_text: str) -> int:
+        """Strip corrupted `rs_*`/`cmp_*` encrypted reasoning item(s) after a 400 error.
+
+        Returns the number of preserved items removed so the caller can retry cleanly
+        without crashing the episode.
+        """
+        err = str(error_text or "")
+        low = err.lower()
+        if "encrypted_content" not in low and "invalid_encrypted" not in low and "reasoning" not in low:
+            return 0
+        bad_ids = set(_ENCRYPTED_ITEM_ID_RE.findall(err))
+        removed = 0
+        for turn_idx in list(self._preserved_outputs.keys()):
+            orig_items = self._preserved_outputs[turn_idx]
+            kept: List[Dict[str, Any]] = []
+            for it in orig_items:
+                it_id = str(it.get("id") or "")
+                is_reasoning = it.get("type") == "reasoning" or bool(it.get("encrypted_content"))
+                if bad_ids:
+                    if it_id and it_id in bad_ids:
+                        self._stripped_reasoning_ids.add(it_id)
+                        removed += 1
+                        continue
+                elif is_reasoning:
+                    if it_id:
+                        self._stripped_reasoning_ids.add(it_id)
+                    removed += 1
+                    continue
+                kept.append(it)
+            if kept:
+                self._preserved_outputs[turn_idx] = kept
+            else:
+                self._preserved_outputs.pop(turn_idx, None)
+        return removed
+
+    def ask(
+        self,
+        messages: List[Dict[str, Any]],
+        tools: List[Dict[str, Any]],
+        *,
+        deadline: float,
+        stop: Callable[[], bool] = lambda: False,
+        tool_choice: str = "auto",
+    ) -> Reply:
+        try:
+            return super().ask(messages, tools, deadline=deadline, stop=stop, tool_choice=tool_choice)
+        except GatewayError as exc:
+            if self.preserve_reasoning_output and self.strip_corrupted_reasoning_from_error(str(exc)) > 0:
+                return super().ask(messages, tools, deadline=deadline, stop=stop, tool_choice=tool_choice)
+            raise
+
     def record_assistant_output(self, assistant_turn_index: int, raw_output_items: List[Dict[str, Any]]) -> None:
         """Record verbatim `response.output` items (including encrypted reasoning) for replay."""
         if self.preserve_reasoning_output and raw_output_items:
-            self._preserved_outputs[int(assistant_turn_index)] = [dict(x) for x in raw_output_items if isinstance(x, dict)]
+            self._preserved_outputs[int(assistant_turn_index)] = [
+                dict(x)
+                for x in raw_output_items
+                if isinstance(x, dict) and str(x.get("id") or "") not in self._stripped_reasoning_ids
+            ]
 
     def body(
         self,

@@ -144,6 +144,8 @@ class IntegratedConfig:
     enable_soft_breakaway_lift: bool = True
     # RoboDojo bimanual `both()` decoupling (default ON in robodive_v2, strictly OFF in sync_baseline)
     robodojo_two_hands: Optional[bool] = None
+    # Optional RoboDojo System-0 motion speed profile (e.g. "v3" per V-Ruling #349; strictly None in sync_baseline)
+    robodojo_motion_profile: Optional[str] = None
 
     def effective_robodojo_two_hands(self) -> bool:
         if self.mode != "robodive_v2" or self.benchmark != "robodojo":
@@ -268,6 +270,7 @@ class IntegratedConfig:
                 "sys0_midmotion_preempt": self.enable_sys0_midmotion_preempt,
                 "bimanual_k4_alignment": self.enable_bimanual_k4_alignment,
                 "robodojo_two_hands": self.effective_robodojo_two_hands(),
+                "robodojo_motion_profile": (self.robodojo_motion_profile if self.mode == "robodive_v2" else None),
             },
         }
 
@@ -971,6 +974,8 @@ def play_robodojo(
     settings = Settings.from_config(cfg)
     if icfg.mode == "robodive_v2" and hasattr(settings, "two_hands"):
         settings.two_hands = icfg.effective_robodojo_two_hands()
+    if icfg.mode == "robodive_v2" and icfg.robodojo_motion_profile and hasattr(settings, "motion"):
+        settings.motion = str(icfg.robodojo_motion_profile).strip()
     runtime = RoboDiveV2Runtime(icfg)
     return runtime.run_episode(RoboDojoSession(bridge, info), settings, Path(result_dir))
 
@@ -1018,8 +1023,8 @@ def build_arg_parser() -> argparse.ArgumentParser:
         "--adaptive-effort",
         dest="effort_routing_mode",
         default="fixed",
-        choices=("off", "fixed", "adaptive_safe", "adaptive_fast"),
-        help="rev 439 downward-only adaptive reasoning effort router (off/fixed = 100%% same-effort ablation; strictly fixed in sync_baseline)",
+        choices=("off", "fixed", "adaptive_safe", "adaptive_fast", "adaptive_v2_safe"),
+        help="rev 439 downward-only adaptive reasoning effort router (off/fixed = 100%% same-effort ablation; adaptive_v2_safe = cache-aware monotonic 2-tier; strictly fixed in sync_baseline)",
     )
     ap.add_argument("--enable-prompt-cache-key", action="store_true")
     ap.add_argument(

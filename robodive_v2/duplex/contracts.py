@@ -33,7 +33,7 @@ from typing import (
 # Modes, Safety Tiers & Provenance Guards
 # ---------------------------------------------------------------------------
 ExecutionMode = Literal["sync_baseline", "robodive_v2"]
-EffortRoutingMode = Literal["fixed", "adaptive_safe", "adaptive_fast"]
+EffortRoutingMode = Literal["fixed", "adaptive_safe", "adaptive_fast", "adaptive_v2_safe"]
 PromptProfile = Literal[
     "off",
     "arm_a",
@@ -252,7 +252,7 @@ class DuplexConfig:
             raise ValueError(f"Unknown stream_cancel_mode: {kwargs['stream_cancel_mode']!r}")
         if kwargs["api_protocol"] not in ("chat_completions", "responses"):
             raise ValueError(f"Unknown api_protocol: {kwargs['api_protocol']!r}")
-        if kwargs["effort_routing_mode"] not in ("fixed", "adaptive_safe", "adaptive_fast"):
+        if kwargs["effort_routing_mode"] not in ("fixed", "adaptive_safe", "adaptive_fast", "adaptive_v2_safe"):
             raise ValueError(f"Unknown effort_routing_mode: {kwargs['effort_routing_mode']!r}")
         return cls(**kwargs)
 

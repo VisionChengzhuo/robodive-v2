@@ -832,6 +832,109 @@ def test_wave6b_adaptive_effort_router_and_dual_protocol_override() -> None:
     assert rd_cfg.effort_routing_mode == "adaptive_safe" and rd_cfg.prompt_profile == "w6b_gold"
 
 
+def test_wave7_effort_v2_k2_gate_stuck_detector_and_gateway_hardening() -> None:
+    """Verify all Wave-7 duplex_core upgrades:
+    1) Surgical `classify_stdout_unlocalized` (ignores benign <20mm `⚠`, catches >=20mm / not found / rough).
+    2) `adaptive_v2_safe` OnlineLatencyWindow break-even gate (LIBERO stays high; RoboDojo enters medium)
+       + short-code turn-inflation breaker + K=2 overlap & consecutive-reject circuit breaker.
+    3) `EmbodiedStuckDetector` (repeated failure at 2cm pose, A-B oscillation, resume watermark, 0 tax on clean).
+    4) `ResponsesApiGateway.strip_corrupted_reasoning_from_error` + `x-litellm-session-id` sticky header.
+    5) `validate_k2_draft_ast`, `_compact_cell_error`, `_format_compact_post_motion_state`, and anchored `hold()`.
+    """
+    from robodive_v2.duplex.effort_router import (
+        AdaptiveEffortRouter,
+        EffortRoutingContext,
+        OnlineLatencyWindow,
+        classify_stdout_unlocalized,
+    )
+    from robodive_v2.duplex.engine import (
+        _compact_cell_error,
+        _format_compact_post_motion_state,
+    )
+    from robodive_v2.duplex.responses_gateway import ResponsesApiGateway
+    from robodive_v2.duplex.stream_ast import validate_k2_draft_ast
+    from robodive_v2.duplex.stuck_detector import EmbodiedStuckDetector
+
+    # 1) Surgical stdout unlocalized classifier (eliminates benign single-view / <20mm `⚠` false escalations)
+    assert classify_stdout_unlocalized("Thing(center=(0.1,0.2,0.3), views=1 ⚠ 12mm)") is False
+    assert classify_stdout_unlocalized("Thing(center=(0.1,0.2,0.3) ⚠ 24mm ray mismatch)") is True
+    assert classify_stdout_unlocalized("Thing(not found)") is True
+    assert classify_stdout_unlocalized("Move(BLOCKED)") is True
+
+    # 2) adaptive_v2_safe OnlineLatencyWindow break-even + K=2 true-overlap & consecutive-reject gate
+    lw = OnlineLatencyWindow(maxlen=16)
+    for _ in range(4):
+        lw.observe("high", 4.6)
+        lw.observe("medium", 4.0)  # gain=0.6s < 1.2s -> LIBERO auto-stays high!
+        lw.observe("xhigh", 12.0)  # gain=8.0s >= 1.2s -> RoboDojo enters monotonic medium!
+        lw.observe("low", 2.8)
+
+    r_lp2 = AdaptiveEffortRouter(mode="adaptive_v2_safe", base_effort="high", latency_window=lw)
+    clean_ctx = EffortRoutingContext(turn_index=2, measured_thing_count=2, holding_now=True, prev_code_len=240, prev_motion_calls=2)
+    dec_lp2 = r_lp2.select_effort(clean_ctx)
+    assert dec_lp2.effort == "high" and "insufficient_latency_gain" in dec_lp2.reason
+
+    # K=2 overlap gate rejects 2.0s short hops (< 2.8+0.5=3.3s), accepts 6.0s long moves, trips after 2 rejects
+    ok_short, _, why_short = r_lp2.should_spawn_k2(2.0, holding_now=False, stream_done=True)
+    assert not ok_short and "k2_skip_no_overlap" in why_short
+    ok_hold, _, why_hold = r_lp2.should_spawn_k2(8.0, holding_now=True, stream_done=False)
+    assert not ok_hold and why_hold == "k2_skip_holding_midstream"
+    ok_long, k2_e, _ = r_lp2.should_spawn_k2(6.0, holding_now=False, stream_done=True)
+    assert ok_long and k2_e == "low"
+    r_lp2.record_k2_outcome(accepted=False)
+    r_lp2.record_k2_outcome(accepted=False)
+    ok_trip, _, why_trip = r_lp2.should_spawn_k2(10.0, holding_now=False, stream_done=True)
+    assert not ok_trip and why_trip == "k2_skip_consecutive_rejects"
+
+    # RoboDojo xhigh enters monotonic CRUISE_DOWN(medium) cleanly & short-code breaker locks back to xhigh
+    r_rd = AdaptiveEffortRouter(mode="adaptive_v2_safe", base_effort="xhigh", latency_window=lw)
+    r_rd.record_call("xhigh", latency_s=12.0)
+    dec_rd1 = r_rd.select_effort(clean_ctx)
+    assert dec_rd1.effort == "medium" and dec_rd1.reason == "enter_cruise_medium"
+    r_rd.record_call("medium", latency_s=4.0)
+    # Turn-inflation breaker: 2 consecutive shrunk 1-motion turns lock back to xhigh
+    shrunk_ctx = EffortRoutingContext(turn_index=3, measured_thing_count=2, prev_code_len=60, prev_motion_calls=1)
+    assert r_rd.select_effort(shrunk_ctx).effort == "medium"  # streak=1
+    dec_brk = r_rd.select_effort(shrunk_ctx)  # streak=2 -> trip!
+    assert dec_brk.effort == "xhigh" and dec_brk.reason == "turn_inflation_breaker"
+
+    # 3) EmbodiedStuckDetector: zero overhead on clean; catches repeated blocked at 2cm pose & A-B oscillation
+    sd = EmbodiedStuckDetector(repeat_failure_nudge=2)
+    v_clean = sd.observe(turn_idx=1, call_names=("goto",), fk_after={"at": (0.1, 0.2, 0.3), "holding": False}, had_motion=True, had_error=False, hard_anomaly=False, grasp_empty=False, no_effect=False, not_executed=False)
+    assert not v_clean.is_stuck and v_clean.notice == ""
+    sd.observe(turn_idx=2, call_names=("goto",), fk_after={"at": (0.10, 0.20, 0.30), "holding": False}, had_motion=True, had_error=False, hard_anomaly=True, grasp_empty=False, no_effect=False, not_executed=False)
+    v_rep = sd.observe(turn_idx=3, call_names=("goto",), fk_after={"at": (0.104, 0.198, 0.302), "holding": False}, had_motion=True, had_error=False, hard_anomaly=True, grasp_empty=False, no_effect=False, not_executed=False)
+    assert v_rep.is_stuck and v_rep.pattern == "repeated_failure_at_pose" and "[loop_notice]" in v_rep.notice
+    sd.mark_resumed()
+    # A-B-A-B oscillation
+    sd.observe(turn_idx=4, call_names=("goto",), fk_after={"at": (0.10, 0.20, 0.30)}, had_motion=True, had_error=False, hard_anomaly=True, grasp_empty=False, no_effect=False, not_executed=False)
+    sd.observe(turn_idx=5, call_names=("goto",), fk_after={"at": (0.20, 0.20, 0.30)}, had_motion=True, had_error=False, hard_anomaly=False, grasp_empty=False, no_effect=False, not_executed=False)
+    sd.observe(turn_idx=6, call_names=("goto",), fk_after={"at": (0.10, 0.20, 0.30)}, had_motion=True, had_error=False, hard_anomaly=True, grasp_empty=False, no_effect=False, not_executed=False)
+    v_ab = sd.observe(turn_idx=7, call_names=("goto",), fk_after={"at": (0.20, 0.20, 0.30)}, had_motion=True, had_error=False, hard_anomaly=False, grasp_empty=False, no_effect=False, not_executed=False)
+    assert v_ab.is_stuck and v_ab.pattern == "ab_oscillation" and "[loop_notice]" in v_ab.notice
+
+    # 4) ResponsesApiGateway corrupted encrypted_content stripper + sticky session header
+    gw = ResponsesApiGateway("http://127.0.0.1:9", "k", "gpt-6.2-astra", prompt_cache_key="sess-42", preserve_reasoning_output=True)
+    try:
+        assert gw._http.headers.get("x-litellm-session-id") == "sess-42"
+        gw.record_assistant_output(0, [{"type": "reasoning", "id": "rs_bad99", "encrypted_content": "ENC"}, {"type": "function_call", "call_id": "c1", "name": "python", "arguments": "{}"}])
+        removed = gw.strip_corrupted_reasoning_from_error("400 invalid_encrypted_content for item rs_bad99")
+        assert removed == 1
+        assert len(gw._preserved_outputs[0]) == 1 and gw._preserved_outputs[0][0]["type"] == "function_call"
+    finally:
+        gw.close()
+
+    # 5) K=2 draft AST sanity check, compact error & post-motion state footer
+    assert validate_k2_draft_ast("m = robot.goto((0.1, 0.2, 0.3))")[0] is True
+    assert validate_k2_draft_ast("t = robot.measure('box')\nif t.ok: robot.goto(t.center)")[0] is False
+    assert validate_k2_draft_ast("robot.goto((float('nan'), 0.2, 0.3))")[0] is False
+    tb = 'Traceback (most recent call last):\n  File "/repo/hexashell/runtime/kernel.py", line 42, in run\n    exec(code)\n  File "<cell>", line 2, in <module>\n    x = 1 / 0\nZeroDivisionError: division by zero'
+    compact = _compact_cell_error(tb)
+    assert "/hexashell/" not in compact and "ZeroDivisionError" in compact
+    assert "holding=True" in _format_compact_post_motion_state({"at": (0.1, -0.2, 0.3), "holding": True})
+
+
+
 
 
 

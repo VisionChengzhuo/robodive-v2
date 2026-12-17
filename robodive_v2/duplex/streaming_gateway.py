@@ -428,7 +428,10 @@ class StreamingGatewayAdapter:
         body["stream"] = True
         self._apply_effort_to_body(body, eff_effort)
         payload = json.dumps(body, ensure_ascii=False).encode("utf-8", "replace")
-        timeout_s = max(1.0, min(float(getattr(self.gateway, "request_timeout_s", 900.0)), deadline - mono_now(self._clock)))
+        base_gw_eff = str(getattr(self.gateway, "reasoning_effort", "") or "").strip().lower()
+        is_downshifted = bool(eff_effort and base_gw_eff and eff_effort != base_gw_eff)
+        req_cap_s = 25.0 if is_downshifted else float(getattr(self.gateway, "request_timeout_s", 900.0))
+        timeout_s = max(1.0, min(req_cap_s, deadline - mono_now(self._clock)))
 
         def _fallback_to_gateway_ask() -> StreamingReply:
             reply = self.gateway.ask(messages, tools, deadline=deadline, stop=stop, tool_choice=tool_choice)
@@ -464,9 +467,22 @@ class StreamingGatewayAdapter:
         ctx_exited = False
         try:
             if response.status_code != 200 or "event-stream" not in response.headers.get("content-type", ""):
-                response.read()
+                err_txt = ""
+                try:
+                    raw_b = response.read()
+                    err_txt = raw_b.decode("utf-8", "replace")[:800]
+                except Exception:
+                    pass
                 ctx.__exit__(None, None, None)
                 ctx_exited = True
+                if (
+                    response.status_code == 400
+                    and hasattr(self.gateway, "strip_corrupted_reasoning_from_error")
+                ):
+                    try:
+                        self.gateway.strip_corrupted_reasoning_from_error(err_txt)
+                    except Exception:
+                        pass
                 # Delegate non-stream / error retry handling verbatim to HexaShell's battle-tested Gateway.ask
                 return _fallback_to_gateway_ask()
 

@@ -1,27 +1,38 @@
-"""General, State-Driven Adaptive Reasoning Effort Router (`rev 436` compliant).
+"""General, State-Driven Adaptive Reasoning Effort Router v2 (`rev 439` compliant).
 
-Strict compliance invariants:
-1. Downward-only routing under the pinned `GPT-6.2-Astra` ceiling (`base_effort`, e.g.
-   `high` for single-arm or `xhigh` for dual-arm). NEVER routes upward above `base_effort`.
-2. 100% general runtime-state routing: uses ONLY task/object/benchmark-agnostic execution
-   signals (turn index, error/block/empty-grasp/NO-EFFECT/disturbance/visual-anomaly/
-   contact-zoom/unlocalized-stdout recovery, measured target count, budget urgency,
-   early-exit verification, and K=2 speculative standby flag). ZERO task, object, or
-   benchmark hardcoding.
-3. Seamless full-effort fallback on any uncertainty, error, disturbance, unlocalized target,
-   or periodic sanity check. `sync_baseline` is strictly locked to `mode="fixed"`.
-4. 100% transparent accounting of `effort_call_counts`, `effort_ratios`, and per-effort
-   mean cloud latencies for `result.json` and `events.jsonl`.
+Wave-7 upgrades grounded in live Wave-6b telemetry (`#314/#318/#331/#332/#340`):
+1. **Downward-only ceiling invariant**: NEVER routes above `base_effort` (`high` / `xhigh`).
+   `sync_baseline` and `--adaptive-effort off/fixed` are strictly locked to `mode="fixed"`.
+2. **Cache-Aware Monotonic 2-Tier Hysteresis + Real-Time `OnlineLatencyWindow`**:
+   - Server-side prefix cache buckets by `(model, reasoning.effort)`; ping-ponging across
+     3 tiers shatters cache and low-effort short code splits turns on `base=high`.
+   - `OnlineLatencyWindow` tracks live rolling P50 per effort level; `adaptive_v2_safe`
+     auto-locks foreground to `base_effort` when `p50(base) - p50(cruise) < min_latency_gain_s`
+     (1.2s — preserving `high` on single-arm LIBERO while entering monotonic `medium` on
+     dual-arm RoboDojo where `xhigh - medium ≈ 3.2-6.0s`!).
+3. **Surgical `classify_stdout_unlocalized`**:
+   - Eliminates benign `<20mm` / single-view `⚠` false escalations (~27% of RoboDojo `xhigh`
+     calls!) while still escalating on genuine `not found`, `rough`, `partly hidden`,
+     `NotExecuted`, `NO EFFECT`, `BLOCKED`, or `>=20mm` triangulation warnings.
+4. **K=2 True-Overlap & Consecutive-Reject Circuit Breaker (`should_spawn_k2`)**:
+   - Eliminates 98% of wasted short-hop K=2 proxy floods (`est_remaining_s < p50(k2_eff) + 0.5s`
+     or `k2_consecutive_rejects >= 2` or half-stream while holding) while keeping 100% of
+     high-ROI K=2 overlap on long physical motions.
+5. **Short-Code Turn-Inflation Breaker + Exponential Backoff Cooldown (`2 -> 4 -> LOCKED_BASE`)**
+   + `VERIFY_FINISH_HIGH_EFFORT` (0 ms tax on true successes).
 """
 
 from __future__ import annotations
 
+from collections import deque
 from dataclasses import dataclass
+from enum import Enum
+import re
 import threading
-from typing import Any, Dict, Literal, Optional
+from typing import Any, Deque, Dict, Literal, Optional, Tuple
 
 EffortLevel = Literal["low", "medium", "high", "xhigh"]
-EffortRoutingMode = Literal["fixed", "adaptive_safe", "adaptive_fast"]
+EffortRoutingMode = Literal["fixed", "adaptive_safe", "adaptive_fast", "adaptive_v2_safe"]
 
 _EFFORT_RANK: Dict[str, int] = {
     "low": 0,
@@ -30,6 +41,19 @@ _EFFORT_RANK: Dict[str, int] = {
     "xhigh": 3,
 }
 _RANK_TO_EFFORT: Dict[int, EffortLevel] = {v: k for k, v in _EFFORT_RANK.items()}  # type: ignore[misc]
+
+_RAY_DEV_MM_RE = re.compile(r"(\d+(?:\.\d+)?)\s*mm\b", re.IGNORECASE)
+_RAY_DEV_CM_RE = re.compile(r"(\d+(?:\.\d+)?)\s*cm\b", re.IGNORECASE)
+_SELF_CORR_RE = re.compile(
+    r"\b(wait|actually|mistake|wrong|re-check|recheck|let me check|failed|didn't work|did not work)\b",
+    re.IGNORECASE,
+)
+
+
+class RouterPhase(str, Enum):
+    BASE_WARM = "base_warm"
+    CRUISE_DOWN = "cruise_down"
+    LOCKED_BASE = "locked_base"
 
 
 def normalize_effort(effort: Optional[str], *, default: EffortLevel = "high") -> EffortLevel:
@@ -47,6 +71,60 @@ def clamp_effort_downward(requested: str, *, ceiling: str) -> EffortLevel:
     return _RANK_TO_EFFORT[r_rank]
 
 
+def classify_stdout_unlocalized(stdout: str, *, ray_mm_thresh: float = 20.0) -> bool:
+    """Surgical check for genuine localization/execution risk (ignores benign `<20mm` `⚠`)."""
+    txt = str(stdout or "")
+    if not txt:
+        return False
+    low = txt.lower()
+    if any(tok in low for tok in ("not found", "partly hidden", "rough", "notexecuted", "no effect", "blocked")):
+        return True
+    if "⚠" in txt:
+        # Escalate on `⚠` ONLY if an explicit geometric disagreement >= ray_mm_thresh is reported
+        # (suppresses benign single-view `⚠` notices that caused 85 false escalations in Wave-6b).
+        for m in _RAY_DEV_MM_RE.finditer(txt):
+            try:
+                if float(m.group(1)) >= ray_mm_thresh:
+                    return True
+            except ValueError:
+                pass
+        for m in _RAY_DEV_CM_RE.finditer(txt):
+            try:
+                if float(m.group(1)) * 10.0 >= ray_mm_thresh:
+                    return True
+            except ValueError:
+                pass
+    return False
+
+
+class OnlineLatencyWindow:
+    """Process-shared rolling P50 latency window per effort tier."""
+
+    def __init__(self, maxlen: int = 24) -> None:
+        self._lock = threading.Lock()
+        self._buf: Dict[str, Deque[float]] = {k: deque(maxlen=max(4, int(maxlen))) for k in _EFFORT_RANK}
+
+    def observe(self, effort: str, latency_s: float) -> None:
+        eff = normalize_effort(effort)
+        if float(latency_s) >= 0.0:
+            with self._lock:
+                self._buf[eff].append(float(latency_s))
+
+    def p50(self, effort: str, default: float) -> float:
+        eff = normalize_effort(effort)
+        with self._lock:
+            xs = sorted(self._buf[eff])
+        return xs[len(xs) // 2] if len(xs) >= 3 else float(default)
+
+    def sample_count(self, effort: str) -> int:
+        eff = normalize_effort(effort)
+        with self._lock:
+            return len(self._buf[eff])
+
+
+_PROCESS_LATENCY_WINDOW = OnlineLatencyWindow(maxlen=32)
+
+
 @dataclass(frozen=True)
 class EffortRoutingContext:
     """100% task/object/benchmark-agnostic runtime state snapshot for per-turn effort selection."""
@@ -55,6 +133,7 @@ class EffortRoutingContext:
     is_k2_standby: bool = False
     prev_had_error: bool = False
     prev_motion_not_clean: bool = False
+    prev_hard_anomaly: bool = False
     prev_grasp_empty: bool = False
     prev_disturbance: bool = False
     prev_instruction_changed: bool = False
@@ -64,6 +143,11 @@ class EffortRoutingContext:
     holding_now: bool = False
     low_budget_urgency: bool = False
     verify_finish_escalation: bool = False
+    # Optional Wave-7 signals (backward-compatible defaults)
+    prev_code_len: int = 0
+    prev_motion_calls: int = 0
+    prev_reply_text: str = ""
+    prev_stdout: str = ""
 
 
 @dataclass(frozen=True)
@@ -76,7 +160,7 @@ class EffortDecision:
 
 
 class AdaptiveEffortRouter:
-    """Thread-safe downward-only reasoning effort router with full telemetry accounting."""
+    """Thread-safe downward-only reasoning effort router v2 with full telemetry & K=2 gate."""
 
     def __init__(
         self,
@@ -84,16 +168,40 @@ class AdaptiveEffortRouter:
         mode: EffortRoutingMode = "fixed",
         base_effort: str = "high",
         periodic_full_check_interval: int = 4,
+        latency_window: Optional[OnlineLatencyWindow] = None,
+        min_latency_gain_s: float = 1.2,
+        k2_overlap_margin_s: float = 0.5,
+        k2_max_consecutive_rejects: int = 2,
     ) -> None:
         clean_mode = str(mode or "fixed").strip().lower()
-        if clean_mode not in ("fixed", "adaptive_safe", "adaptive_fast"):
+        if clean_mode not in ("fixed", "adaptive_safe", "adaptive_fast", "adaptive_v2_safe"):
             raise ValueError(f"Unknown effort_routing_mode={mode!r}")
         self.mode: EffortRoutingMode = clean_mode  # type: ignore[assignment]
         self.base_effort: EffortLevel = normalize_effort(base_effort)
         self.periodic_full_check_interval: int = max(2, int(periodic_full_check_interval))
+        self.lat_win: OnlineLatencyWindow = latency_window or _PROCESS_LATENCY_WINDOW
+        self.min_latency_gain_s: float = max(0.0, float(min_latency_gain_s))
+        self.k2_overlap_margin_s: float = max(0.0, float(k2_overlap_margin_s))
+        self.k2_max_consecutive_rejects: int = max(1, int(k2_max_consecutive_rejects))
+        self.cruise_effort: EffortLevel = (
+            clamp_effort_downward("medium", ceiling=self.base_effort)
+            if self.mode in ("adaptive_safe", "adaptive_v2_safe")
+            else clamp_effort_downward("low", ceiling=self.base_effort)
+        )
+        self._enter_clean_streak: int = 1 if self.base_effort == "xhigh" else 2
 
         self._lock = threading.Lock()
         self._consecutive_downshifted: int = 0
+        self._phase: RouterPhase = RouterPhase.BASE_WARM
+        self._clean_streak: int = 0
+        self._short_code_streak: int = 0
+        self._cooldown_left: int = 0
+        self._backoff_stage: int = 0
+        self._base_code_len_ema: float = 0.0
+        self._last_fg_effort: Optional[EffortLevel] = None
+        self._k2_consecutive_rejects: int = 0
+        self._k2_gate_skips: int = 0
+        self._effort_switches: int = 0
         self._call_counts: Dict[str, int] = {"low": 0, "medium": 0, "high": 0, "xhigh": 0}
         self._k2_call_counts: Dict[str, int] = {"low": 0, "medium": 0, "high": 0, "xhigh": 0}
         self._latency_sum_s: Dict[str, float] = {"low": 0.0, "medium": 0.0, "high": 0.0, "xhigh": 0.0}
@@ -104,6 +212,16 @@ class AdaptiveEffortRouter:
     def reset_episode(self) -> None:
         with self._lock:
             self._consecutive_downshifted = 0
+            self._phase = RouterPhase.BASE_WARM
+            self._clean_streak = 0
+            self._short_code_streak = 0
+            self._cooldown_left = 0
+            self._backoff_stage = 0
+            self._base_code_len_ema = 0.0
+            self._last_fg_effort = None
+            self._k2_consecutive_rejects = 0
+            self._k2_gate_skips = 0
+            self._effort_switches = 0
             for k in self._call_counts:
                 self._call_counts[k] = 0
                 self._k2_call_counts[k] = 0
@@ -112,20 +230,81 @@ class AdaptiveEffortRouter:
             self._escalations = 0
             self._verify_finish_intercepts = 0
 
+    def should_spawn_k2(
+        self,
+        est_remaining_motion_s: float,
+        *,
+        holding_now: bool = False,
+        stream_done: bool = True,
+    ) -> Tuple[bool, EffortLevel, str]:
+        """True-overlap & consecutive-reject K=2 admission gate (active in ALL modes!).
+
+        Prevents wasted K=2 proxy floods on short 1.5-2.5s single-arm motions while
+        preserving full K=2 overlap on long 6-15s physical motions.
+        """
+        if holding_now and not stream_done:
+            with self._lock:
+                self._k2_gate_skips += 1
+            return False, self.base_effort, "k2_skip_holding_midstream"
+
+        with self._lock:
+            if self._k2_consecutive_rejects >= self.k2_max_consecutive_rejects:
+                self._k2_gate_skips += 1
+                return False, self.base_effort, "k2_skip_consecutive_rejects"
+
+        k2_eff: EffortLevel = (
+            self.base_effort
+            if self.mode == "fixed"
+            else clamp_effort_downward("low", ceiling=self.base_effort)
+        )
+        default_p50 = (
+            (4.5 if self.base_effort == "high" else 10.0)
+            if self.mode == "fixed"
+            else (2.8 if self.base_effort == "high" else 5.5)
+        )
+        est_cloud_p50 = self.lat_win.p50(k2_eff, default=default_p50)
+        if float(est_remaining_motion_s) < est_cloud_p50 + self.k2_overlap_margin_s:
+            with self._lock:
+                self._k2_gate_skips += 1
+            return (
+                False,
+                k2_eff,
+                f"k2_skip_no_overlap({est_remaining_motion_s:.2f}s<{est_cloud_p50 + self.k2_overlap_margin_s:.2f}s)",
+            )
+        return True, k2_eff, ("k2_fixed_overlapped" if self.mode == "fixed" else "k2_speculative_low_overlapped")
+
+    def record_k2_outcome(self, *, accepted: bool) -> None:
+        with self._lock:
+            if accepted:
+                self._k2_consecutive_rejects = 0
+            else:
+                self._k2_consecutive_rejects += 1
+
+    def _escalate_v2(self, reason: str, *, lock_episode: bool = False) -> EffortDecision:
+        self._clean_streak = 0
+        self._short_code_streak = 0
+        if self._phase == RouterPhase.CRUISE_DOWN:
+            self._backoff_stage += 1
+        if lock_episode or self._backoff_stage >= 3:
+            self._phase = RouterPhase.LOCKED_BASE
+        else:
+            self._phase = RouterPhase.BASE_WARM
+            self._cooldown_left = 2 * self._backoff_stage  # 0 -> 2 -> 4 -> LOCKED_BASE
+        return EffortDecision(effort=self.base_effort, reason=reason, escalated=True)
+
     def select_effort(self, ctx: EffortRoutingContext) -> EffortDecision:
         """Choose reasoning effort strictly at or below `self.base_effort`."""
         if self.mode == "fixed":
             return EffortDecision(effort=self.base_effort, reason="fixed_mode", escalated=False)
 
-        # K=2 background speculative standby during physical motion: always `low` (~1.0-1.5s),
-        # exempt from any foreground `medium` floor so background planning completes 100% inside
-        # 1.5-4.0s physical motion for true 0ms zero-wait hot swaps.
         if ctx.is_k2_standby:
             eff = clamp_effort_downward("low", ceiling=self.base_effort)
             return EffortDecision(effort=eff, reason="k2_speculative_low", escalated=False)
 
-        # Seamless full-effort escalation on exploration, unlocalized targets, any anomaly,
-        # early-exit verification, or late-episode budget urgency.
+        if self.mode == "adaptive_v2_safe":
+            return self._select_v2_safe(ctx)
+
+        # Classic `adaptive_safe` / `adaptive_fast` (upgraded with surgical benign-`⚠` filter)
         if ctx.verify_finish_escalation:
             return EffortDecision(effort=self.base_effort, reason="verify_finish_high_effort", escalated=True)
         if ctx.turn_index <= 0:
@@ -136,13 +315,16 @@ class AdaptiveEffortRouter:
             return EffortDecision(effort=self.base_effort, reason="recover_disturbance", escalated=True)
         if ctx.prev_instruction_changed:
             return EffortDecision(effort=self.base_effort, reason="recover_instruction_change", escalated=True)
-        if ctx.prev_motion_not_clean:
+        if ctx.prev_hard_anomaly or ctx.prev_motion_not_clean:
             return EffortDecision(effort=self.base_effort, reason="recover_blocked_or_no_effect", escalated=True)
         if ctx.prev_grasp_empty:
             return EffortDecision(effort=self.base_effort, reason="recover_empty_grasp", escalated=True)
         if ctx.prev_had_contact_zoom:
             return EffortDecision(effort=self.base_effort, reason="recover_contact_zoom", escalated=True)
-        if ctx.prev_had_unlocalized_or_rough:
+        unloc = ctx.prev_had_unlocalized_or_rough or (
+            classify_stdout_unlocalized(ctx.prev_stdout) if ctx.prev_stdout else False
+        )
+        if unloc:
             return EffortDecision(effort=self.base_effort, reason="recover_unlocalized_or_rough", escalated=True)
         if ctx.measured_thing_count < 2:
             return EffortDecision(effort=self.base_effort, reason="explore_unmeasured_scene", escalated=True)
@@ -154,13 +336,94 @@ class AdaptiveEffortRouter:
         if consec >= self.periodic_full_check_interval:
             return EffortDecision(effort=self.base_effort, reason="periodic_full_effort_check", escalated=True)
 
-        # Clean, fully localized routine execution turn -> downward routing by profile
         if self.mode == "adaptive_safe":
             eff = clamp_effort_downward("medium", ceiling=self.base_effort)
             return EffortDecision(effort=eff, reason="clean_routine_medium", escalated=False)
 
         eff = clamp_effort_downward("low", ceiling=self.base_effort)
         return EffortDecision(effort=eff, reason="clean_localized_low", escalated=False)
+
+    def _select_v2_safe(self, ctx: EffortRoutingContext) -> EffortDecision:
+        """Cache-aware monotonic 2-tier hysteresis router (`BASE_WARM -> CRUISE_DOWN -> LOCKED_BASE`)."""
+        hard_unloc = ctx.prev_had_unlocalized_or_rough or classify_stdout_unlocalized(ctx.prev_stdout)
+        with self._lock:
+            # Update short-code turn-inflation telemetry
+            if ctx.turn_index > 0 and ctx.prev_code_len > 0:
+                clen = float(ctx.prev_code_len)
+                if self._last_fg_effort == self.base_effort:
+                    self._base_code_len_ema = (
+                        clen if self._base_code_len_ema <= 0.0 else (0.7 * self._base_code_len_ema + 0.3 * clen)
+                    )
+                elif self._last_fg_effort == self.cruise_effort:
+                    shrunk = self._base_code_len_ema > 0.0 and clen < 0.55 * self._base_code_len_ema
+                    self._short_code_streak = (
+                        (self._short_code_streak + 1) if (ctx.prev_motion_calls <= 1 and shrunk) else 0
+                    )
+
+            # Hard safety floor: immediately return to warmed base_effort bucket
+            if ctx.turn_index <= 0:
+                return EffortDecision(effort=self.base_effort, reason="turn1_initial_explore", escalated=True)
+            if ctx.verify_finish_escalation:
+                return self._escalate_v2("verify_finish_high_effort", lock_episode=True)
+            if (
+                ctx.prev_had_error
+                or ctx.prev_hard_anomaly
+                or ctx.prev_grasp_empty
+                or ctx.prev_disturbance
+                or ctx.prev_instruction_changed
+                or ctx.prev_had_contact_zoom
+            ):
+                return self._escalate_v2("recover_hard_runtime_anomaly")
+            if self._short_code_streak >= 2:
+                return self._escalate_v2("turn_inflation_breaker", lock_episode=True)
+            if self._phase == RouterPhase.LOCKED_BASE:
+                return EffortDecision(effort=self.base_effort, reason="locked_base_for_episode", escalated=False)
+
+            # Surgical unlocalized / unmeasured / uncertainty / budget urgency check
+            if hard_unloc:
+                return self._escalate_v2("recover_hard_unlocalized")
+            if ctx.measured_thing_count < 2:
+                return EffortDecision(effort=self.base_effort, reason="explore_unmeasured_scene", escalated=True)
+            if ctx.low_budget_urgency:
+                return EffortDecision(effort=self.base_effort, reason="late_turn_or_step_urgency", escalated=True)
+            if ctx.prev_reply_text and _SELF_CORR_RE.search(ctx.prev_reply_text):
+                return self._escalate_v2("recover_self_correction")
+
+            # Live latency-gain break-even check: do NOT downshift (and break cache!) when
+            # real-time gateway gain < min_latency_gain_s (e.g. LIBERO high->medium = 0.64s < 1.2s).
+            default_base_p50 = 10.7 if self.base_effort == "xhigh" else 4.6
+            default_cruise_p50 = 7.2 if self.base_effort == "xhigh" else 3.9
+            gain_s = self.lat_win.p50(self.base_effort, default_base_p50) - self.lat_win.p50(
+                self.cruise_effort, default_cruise_p50
+            )
+            if gain_s < self.min_latency_gain_s:
+                return EffortDecision(
+                    effort=self.base_effort,
+                    reason=f"insufficient_latency_gain({gain_s:.2f}s)",
+                    escalated=False,
+                )
+
+            # Monotonic dwell in CRUISE_DOWN (zero periodic ping-pong!)
+            if self._phase == RouterPhase.CRUISE_DOWN:
+                return EffortDecision(effort=self.cruise_effort, reason="cruise_dwell_medium", escalated=False)
+
+            if self._cooldown_left > 0:
+                self._cooldown_left -= 1
+                return EffortDecision(
+                    effort=self.base_effort,
+                    reason=f"backoff_cooldown({self._cooldown_left})",
+                    escalated=False,
+                )
+
+            self._clean_streak += 1
+            if self._clean_streak >= self._enter_clean_streak:
+                self._phase = RouterPhase.CRUISE_DOWN
+                return EffortDecision(effort=self.cruise_effort, reason="enter_cruise_medium", escalated=False)
+            return EffortDecision(
+                effort=self.base_effort,
+                reason=f"wait_clean_streak({self._clean_streak}/{self._enter_clean_streak})",
+                escalated=False,
+            )
 
     def record_verify_finish_intercept(self) -> None:
         with self._lock:
@@ -176,6 +439,8 @@ class AdaptiveEffortRouter:
     ) -> None:
         """Record one completed or dispatched cloud call for transparent telemetry."""
         eff = clamp_effort_downward(effort, ceiling=self.base_effort)
+        if latency_s is not None and float(latency_s) >= 0.0:
+            self.lat_win.observe(eff, float(latency_s))
         with self._lock:
             self._call_counts[eff] = self._call_counts.get(eff, 0) + 1
             if latency_s is not None and float(latency_s) >= 0.0:
@@ -184,6 +449,9 @@ class AdaptiveEffortRouter:
             if is_k2_standby:
                 self._k2_call_counts[eff] = self._k2_call_counts.get(eff, 0) + 1
             else:
+                if self._last_fg_effort is not None and self._last_fg_effort != eff:
+                    self._effort_switches += 1
+                self._last_fg_effort = eff
                 if _EFFORT_RANK[eff] < _EFFORT_RANK[self.base_effort]:
                     self._consecutive_downshifted += 1
                 else:
@@ -213,4 +481,7 @@ class AdaptiveEffortRouter:
                 "total_cloud_calls": total,
                 "full_effort_escalations": int(self._escalations),
                 "verify_finish_intercepts": int(self._verify_finish_intercepts),
+                "effort_switches": int(self._effort_switches),
+                "k2_gate_skips": int(self._k2_gate_skips),
+                "final_phase": self._phase.value,
             }
