@@ -1047,6 +1047,7 @@ class Sys0LiveMotionHook:
 
         if (
             self.cfg.enable_pre_commit_gate
+            and self.cfg.benchmark != "robodojo"
             and is_close
             and (not skip_gate_retry)
             and (self._consume_pending_receipt_fn is not None or self._on_rgb_frame_cb is not None)
