@@ -62,6 +62,70 @@ def _frame_thumb_gray_and_hash(rgb: np.ndarray, side: int = 64) -> Tuple[np.ndar
     return gray, digest
 
 
+def restore_degraded_rgb_zero_tax(
+    rgb: np.ndarray,
+    *,
+    dark_luma_thresh: float = 45.0,
+    bright_luma_thresh: float = 210.0,
+    min_std_not_blackout: float = 4.0,
+    high_noise_lap_std: float = 12.0,
+) -> Tuple[np.ndarray, str]:
+    """Zero-copy pass-through on clean RGB frames; restores extreme D09/S19 exposure or high Gaussian noise (<0.5ms CPU).
+
+    Uses robust MAD of Laplacian (`median(|Laplacian|)`) so sharp clean object edges never trigger
+    false denoising while genuine sensor Gaussian noise is detected cleanly.
+    """
+    arr = np.asarray(rgb, dtype=np.uint8)
+    if arr.ndim != 3 or arr.shape[2] < 3 or arr.size == 0:
+        return arr, "invalid"
+    sub = arr[::2, ::2, :3]
+    g_sub = cv2.cvtColor(sub, cv2.COLOR_RGB2GRAY)
+    mean_luma = float(g_sub.mean())
+    std_luma = float(g_sub.std())
+    lap_mad = float(np.median(np.abs(cv2.Laplacian(g_sub, cv2.CV_32F)))) if high_noise_lap_std > 0.0 else 0.0
+
+    needs_gamma = std_luma >= min_std_not_blackout and (mean_luma < dark_luma_thresh or mean_luma > bright_luma_thresh)
+    needs_denoise = high_noise_lap_std > 0.0 and lap_mad >= high_noise_lap_std
+    if not needs_gamma and not needs_denoise:
+        return arr, "clean_passthrough"
+
+    out = arr[:, :, :3]
+    tags: list[str] = []
+    if needs_denoise:
+        out = cv2.GaussianBlur(out, (3, 3), 0.8)
+        tags.append(f"denoise(mad={lap_mad:.1f})")
+    if needs_gamma:
+        m_clamped = max(6.0, min(249.0, mean_luma)) / 255.0
+        gamma = max(0.35, min(2.8, math.log(0.5) / math.log(m_clamped)))
+        lut = np.clip(((np.arange(256, dtype=np.float32) / 255.0) ** gamma) * 255.0, 0, 255).astype(np.uint8)
+        out = cv2.LUT(out, lut)
+        tags.append(f"gamma({gamma:.2f},luma={mean_luma:.1f})")
+    return out, "+".join(tags)
+
+
+def compute_residual_lag_flow(
+    prev_rgb: np.ndarray,
+    curr_rgb: np.ndarray,
+    *,
+    robot_mask: Optional[np.ndarray] = None,
+) -> float:
+    """Estimate normalized [0, 1] residual pixel flow between consecutive settled frames (D12 lag check)."""
+    if prev_rgb is None or curr_rgb is None:
+        return 0.0
+    a = np.asarray(prev_rgb, dtype=np.uint8)[:, :, :3]
+    b = np.asarray(curr_rgb, dtype=np.uint8)[:, :, :3]
+    if a.shape != b.shape or a.size == 0:
+        return 0.0
+    sa = cv2.resize(a, (64, 64), interpolation=cv2.INTER_AREA).astype(np.float32)
+    sb = cv2.resize(b, (64, 64), interpolation=cv2.INTER_AREA).astype(np.float32)
+    diff = np.abs(sa - sb).mean(axis=2) / 255.0
+    if robot_mask is not None and np.asarray(robot_mask).shape == a.shape[:2]:
+        rm = cv2.resize(np.asarray(robot_mask, dtype=np.uint8), (64, 64), interpolation=cv2.INTER_NEAREST) > 0
+        if int(np.count_nonzero(rm)) >= 16:
+            return float(diff[rm].mean())
+    return float(diff.mean())
+
+
 def _edge_map(gray: np.ndarray) -> np.ndarray:
     gx = cv2.Sobel(gray, cv2.CV_32F, 1, 0, ksize=3)
     gy = cv2.Sobel(gray, cv2.CV_32F, 0, 1, ksize=3)
@@ -283,7 +347,7 @@ class PureRGBMotionMonitor:
         occlusion_coast_max_s: float = 1.5,
         max_frame_age_s: float = 0.65,
         confirm_frames: int = 1,
-        high_noise_lap_std: float = 28.0,
+        high_noise_lap_std: float = 12.0,
     ) -> None:
         self.move_thresh_m = float(move_thresh_m)
         self.search_radius_px = int(search_radius_px)
@@ -533,13 +597,8 @@ class PureRGBMotionMonitor:
             if orig_l1 < self.min_spot_change_l1:
                 return val_rep, None
 
-        # High-noise tolerance: apply light 3x3 Gaussian denoise when Laplacian high-freq variance
-        # indicates heavy sensor noise, preserving crisp edges on clean frames.
-        rgb_match = rgb
-        if self.high_noise_lap_std > 0.0:
-            g_small = cv2.cvtColor(rgb[::2, ::2], cv2.COLOR_RGB2GRAY)
-            if float(np.std(cv2.Laplacian(g_small, cv2.CV_32F))) >= self.high_noise_lap_std:
-                rgb_match = cv2.GaussianBlur(rgb, (3, 3), 0.8)
+        # Zero-static-tax quality-gated denoise / gamma restoration (clean frames = 0-copy passthrough)
+        rgb_match, _ = restore_degraded_rgb_zero_tax(rgb, high_noise_lap_std=self.high_noise_lap_std)
 
         lab = cv2.cvtColor(rgb_match, cv2.COLOR_RGB2LAB).astype(np.float32)
         roi = lab[y0:y1, x0:x1]

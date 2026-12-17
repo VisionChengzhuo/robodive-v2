@@ -29,6 +29,8 @@ from robodive_v2.sys1 import (
     build_target_detail_composite,
     normalize_failure_cause,
     render_contact_zoom_rgb,
+    restore_degraded_rgb_zero_tax,
+    compute_residual_lag_flow,
     sanitize_error_text,
     validate_endpoint_url,
 )
@@ -1255,6 +1257,38 @@ def test_wave7_d11_all_freeze_d07_permanent_fallback_hysteresis_and_age_fence():
     hook.reset_episode()
     assert hook.is_cam_miscalibrated("agentview") is False
     assert hook.is_scene_nonstationary() is False
+
+    # 5. Zero-static-tax D09/S19 denoise+gamma restoration (clean=0-copy passthrough) & D12 residual lag flow
+    clean = np.full((128, 128, 3), 70, dtype=np.uint8)
+    cv2.rectangle(clean, (20, 20), (100, 100), (210, 200, 190), -1)
+    out_clean, tag_clean = restore_degraded_rgb_zero_tax(clean)
+    assert out_clean is clean and tag_clean == "clean_passthrough"
+
+    dark = np.clip((clean.astype(np.float32) * 0.22), 0, 255).astype(np.uint8)
+    out_dark, tag_dark = restore_degraded_rgb_zero_tax(dark)
+    assert "gamma(" in tag_dark and float(out_dark.mean()) > float(dark.mean()) + 40.0
+
+    rng = np.random.default_rng(0)
+    noisy = np.clip(clean.astype(np.int32) + rng.normal(0, 35, clean.shape).astype(np.int32), 0, 255).astype(np.uint8)
+    out_noisy, tag_noisy = restore_degraded_rgb_zero_tax(noisy)
+    assert "denoise(" in tag_noisy and float(np.std(cv2.Laplacian(cv2.cvtColor(out_noisy, cv2.COLOR_RGB2GRAY), cv2.CV_32F))) < float(np.std(cv2.Laplacian(cv2.cvtColor(noisy, cv2.COLOR_RGB2GRAY), cv2.CV_32F)))
+
+    # D12 residual lag flow: 0.0 on settled identical frames, >0.05 on lagging moving arm
+    assert compute_residual_lag_flow(clean, clean) == 0.0
+    moved = clean.copy()
+    cv2.rectangle(moved, (30, 30), (90, 90), (20, 20, 20), -1)
+    assert compute_residual_lag_flow(clean, moved) > 0.05
+
+    # Upstream Smith-predictor lag_steps > 0 flips is_scene_nonstationary() True cleanly
+    class _LagHost(_D07Host):
+        def proprio(self):
+            st = np.eye(4)
+            st[:3, 3] = (0.11, -0.05, 0.25)
+            return {"lag_steps": 2, "seen_tcp": st}
+
+    hook_lag = LiveSimSys1Hook(PureRGBMotionMonitor(), None, benchmark="liberopro2")
+    hook_lag.poll_host_frame(_LagHost(im_ref), sim_step=1)
+    assert hook_lag.last_lag_steps == 2 and hook_lag.is_scene_nonstationary() is True
 
 
 
