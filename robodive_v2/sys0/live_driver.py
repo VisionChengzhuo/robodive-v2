@@ -95,8 +95,10 @@ class LiveMotionHookConfig:
     enable_compliant_pull_ramp: bool = True
     compliant_pull_speed_mps: float = 0.09
     compliant_pull_reactive_only_step_limit: int = 350
-    # Wave-7c pure-geometry overhead overhang detector (1st-hit alert when pitch>=75 deg stops >2.5cm above target).
-    enable_overhead_blocked_guard: bool = True
+    # Wave-7c/7e pure-geometry overhead overhang detector (opt-in default False: empirical Galbot w7d
+    # 48-ep A/B showed prescriptive pitch 0-25 deg directives misfired on 8 non-overhang tabletop
+    # grasps under D01/D07/D10/D16/D17, causing 5/6 Dynamic losses vs w7b +4.17pp / 2.07x).
+    enable_overhead_blocked_guard: bool = False
     # Skip LIBERO 0.14 m/s loaded-lift slowdown when episode step_limit <= 350 (tight step budget).
     loaded_lift_min_step_limit_libero: int = 351
     corridor_cluster_xy_m: float = 0.05
