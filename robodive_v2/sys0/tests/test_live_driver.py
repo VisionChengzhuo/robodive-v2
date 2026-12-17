@@ -152,10 +152,20 @@ class TestSys0LiveMotionHook(unittest.TestCase):
         res = wrapped("gripper", ("close",), {})
         self.assertEqual(grip_calls[0], 0)
         self.assertEqual(hook.stats["pre_commit_intercepts"], 1)
+        # Returned object MUST be a real HexaShell Grip with .holding == False (never Waited!)
+        self.assertIs(res.holding, False)
+        self.assertGreater(res.width_m, 0.05)
         self.assertTrue(any("pre_commit_gate" in n for n in res.notes))
 
+        # Closing AGAIN at the same pose MUST obey System-2 immediately (once-only guard, never loop!)
+        res_retry = wrapped("gripper", ("close",), {})
+        self.assertEqual(grip_calls[0], 1)
+        self.assertEqual(hook.stats["pre_commit_intercepts"], 1)
+        self.assertIsInstance(res_retry, _MockGrip)
+
         # D17 consecutive grasp failures trigger backoff recommendation note on 2nd miss
-        hook_d17 = Sys0LiveMotionHook(eng, config=LiveMotionHookConfig(benchmark="liberopro2"), on_rgb_frame_cb=None)
+        eng_d17 = build_liberopro2_panda_sys0_engine()
+        hook_d17 = Sys0LiveMotionHook(eng_d17, config=LiveMotionHookConfig(benchmark="liberopro2"), on_rgb_frame_cb=None)
         w17 = hook_d17.wrap_dispatch(raw_dispatch, threading.RLock())
         w17("gripper", ("close",), {})
         g2 = w17("gripper", ("close",), {})
