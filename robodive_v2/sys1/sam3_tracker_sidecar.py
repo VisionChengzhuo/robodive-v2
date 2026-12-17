@@ -449,6 +449,16 @@ class Sam3TrackerEngine:
             existed = self._tracks.pop(str(track_id), None) is not None
             return {"ok": True, "cleared": 1 if existed else 0}
 
+    def warm_up(self, *, size: int = 512) -> float:
+        """Run one dummy init + step + reset before serving HTTP to eliminate cold CUDA compile spikes."""
+        t0 = time.perf_counter()
+        dummy = np.full((size, size, 3), 128, dtype=np.uint8)
+        cv2.circle(dummy, (size // 2, size // 2), 24, (210, 60, 40), -1)
+        self.init_track("__warmup__", dummy, point_uv=[float(size // 2), float(size // 2)], return_mask=False)
+        self.step_track("__warmup__", dummy, return_mask=False)
+        self.reset_track("__warmup__")
+        return round((time.perf_counter() - t0) * 1000.0, 1)
+
     def health(self) -> Dict[str, Any]:
         torch = self._torch
         with self._lock:
@@ -664,8 +674,12 @@ def main(argv: Optional[List[str]] = None) -> int:
         print(json.dumps(report, indent=2))
         return 0
 
+    warm_ms = engine.warm_up()
     srv = create_tracker_http_server(engine, host="127.0.0.1", port=args.port)
-    print(f"[sam3_tracker_sidecar] listening on http://127.0.0.1:{args.port} ({engine.gpu_name})", flush=True)
+    print(
+        f"[sam3_tracker_sidecar] ready (warmup={warm_ms}ms) on http://127.0.0.1:{args.port} ({engine.gpu_name})",
+        flush=True,
+    )
     try:
         srv.serve_forever()
     except KeyboardInterrupt:

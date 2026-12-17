@@ -1483,6 +1483,15 @@ def test_wave8_checkpoint_tracker_rle_http_sidecar_and_fail_open():
         obs2 = client.step_track("t1", rgb, robot_mask=rm_none)
         assert obs2.ok is True and obs2.occluded is True and obs2.centroid_uv is None
 
+        # Even if circuit breaker is open, reset_track() MUST bypass it to prevent active_tracks leaks!
+        client._circuit_open_until = time.monotonic() + 60.0
+        obs_blocked = client.step_track("t1", rgb, robot_mask=rm_none)
+        assert obs_blocked.ok is False and "circuit_open" in obs_blocked.reason
+        client.reset_track("t1")
+        assert "t1" in fake_eng.resets and len(fake_eng.tracks) == 0
+        # Successful reset also clears stale open circuit
+        assert client._circuit_open_until == 0.0
+
         client.reset_track(None)
         assert None in fake_eng.resets and len(fake_eng.tracks) == 0
         client.close()
