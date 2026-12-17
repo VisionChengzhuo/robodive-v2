@@ -129,26 +129,41 @@ def _fk_within_tolerance(
     h_ok, h_why = _holding_state_matches(predicted_fk, actual_fk)
     if not h_ok:
         return False, h_why
-    # Bimanual matching-arm validation (fixes Risk R2: prevents comparing right-arm target vs left-arm actual!)
+    # Bimanual matching-arm validation (Wave-9 Codex #2 P0-1 fix: holding-only sub-arm maps like
+    # `arms={"left": {"holding": True}}` must NEVER bypass top-level `at` position validation!).
     act_arms = actual_fk.get("arms") if isinstance(actual_fk.get("arms"), Mapping) else None
     pred_arms = predicted_fk.get("arms") if isinstance(predicted_fk.get("arms"), Mapping) else None
+    checked_arm_poses = False
     if act_arms and pred_arms:
         for arm_name, p_sub in pred_arms.items():
-            if arm_name in act_arms and isinstance(p_sub, Mapping) and isinstance(act_arms[arm_name], Mapping):
-                ok_a, why_a = _fk_within_tolerance(
-                    p_sub, act_arms[arm_name], pos_tol_m=pos_tol_m, rot_tol_deg=rot_tol_deg
-                )
-                if not ok_a:
-                    return False, f"{arm_name}:{why_a}"
-        return True, "ok"
+            if not isinstance(p_sub, Mapping):
+                continue
+            sub_p, sub_r = _extract_pos_rot(p_sub)
+            if sub_p is None and sub_r is None:
+                # Holding-only arm snapshot; holding was already checked above, keep checking poses.
+                continue
+            if arm_name not in act_arms or not isinstance(act_arms[arm_name], Mapping):
+                return False, f"{arm_name}:missing_actual_arm_fk"
+            ok_a, why_a = _fk_within_tolerance(
+                p_sub, act_arms[arm_name], pos_tol_m=pos_tol_m, rot_tol_deg=rot_tol_deg
+            )
+            if not ok_a:
+                return False, f"{arm_name}:{why_a}"
+            checked_arm_poses = True
+        if checked_arm_poses:
+            return True, "ok"
     if act_arms and isinstance(predicted_fk.get("arm"), str):
         arm_name = str(predicted_fk["arm"]).strip().lower()
         if arm_name in act_arms and isinstance(act_arms[arm_name], Mapping):
-            actual_fk = act_arms[arm_name]
+            sub_act_p, sub_act_r = _extract_pos_rot(act_arms[arm_name])
+            if sub_act_p is not None or sub_act_r is not None:
+                actual_fk = act_arms[arm_name]
 
     p_pred, r_pred = _extract_pos_rot(predicted_fk)
     p_act, r_act = _extract_pos_rot(actual_fk)
-    if p_pred is not None and p_act is not None:
+    if p_pred is not None:
+        if p_act is None:
+            return False, "missing_actual_fk_pos"
         dist = math.sqrt(
             (p_pred[0] - p_act[0]) ** 2
             + (p_pred[1] - p_act[1]) ** 2
@@ -156,7 +171,9 @@ def _fk_within_tolerance(
         )
         if dist > pos_tol_m:
             return False, f"fk_pos_drift_{dist:.4f}m_gt_{pos_tol_m:.3f}m"
-    if r_pred is not None and r_act is not None:
+    if r_pred is not None:
+        if r_act is None:
+            return False, "missing_actual_fk_rot"
         max_ang = max(abs(a - b) for a, b in zip(r_pred, r_act))
         if max_ang > rot_tol_deg:
             return False, f"fk_rot_drift_{max_ang:.1f}deg_gt_{rot_tol_deg:.1f}deg"
@@ -421,9 +438,12 @@ class DoubleBufferCoordinator:
         with self._lock:
             cand = self._standby
             fut = self._inflight_future
+            cancel_ev = self._inflight_cancel
+            started_mono = self._inflight_started_mono
             self._standby = None
             self._inflight_future = None
             self._inflight_cancel = None
+            self._inflight_started_mono = 0.0
             self._active_predicted_fk = None
 
         tail_wait_s = 0.0
@@ -440,8 +460,19 @@ class DoubleBufferCoordinator:
                     with self.tracker.span("cloud_wait"):
                         cand = fut.result(timeout=timeout_s)
                 except Exception:
-                    tail_wait_s = max(0.0, mono_now(self._clock) - t_w0)
-                    self.invalidate_standby("standby_wait_timeout_or_error")
+                    now_fail = mono_now(self._clock)
+                    tail_wait_s = max(0.0, now_fail - t_w0)
+                    # Wave-9 Codex #2 P1-2: retain & trigger cancel_ev + retire future + bill discard!
+                    if cancel_ev is not None:
+                        cancel_ev.set()
+                    if not fut.done():
+                        with self._lock:
+                            self._retiring_futures.add(fut)
+                            fut.add_done_callback(lambda f: self._retiring_futures.discard(f))
+                    if started_mono > 0.0:
+                        self.tracker.record_background_cloud_span(started_mono, now_fail, committed=False)
+                    self.tracker.record_k2_discard()
+                    self.safety.bump_generation()
                     return SwapDecision(
                         accepted=False,
                         reason="standby_wait_timeout_or_error",
@@ -454,6 +485,14 @@ class DoubleBufferCoordinator:
                         self._standby = None
 
         if cand is None:
+            if fut is not None:
+                if cancel_ev is not None:
+                    cancel_ev.set()
+                if started_mono > 0.0:
+                    self.tracker.record_background_cloud_span(
+                        started_mono, mono_now(self._clock), committed=False
+                    )
+                self.tracker.record_k2_discard()
             return SwapDecision(accepted=False, reason="no_standby_candidate", tail_wait_s=tail_wait_s)
 
         cand_key = (int(cand.generation), float(cand.plan_started_mono))

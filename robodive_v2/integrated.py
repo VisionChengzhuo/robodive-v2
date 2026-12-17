@@ -25,7 +25,7 @@ from __future__ import annotations
 
 import argparse
 from concurrent.futures import Future
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace as dc_replace
 import json
 import math
 import os
@@ -120,7 +120,8 @@ class IntegratedConfig:
     # Independent System-2 Duplex ablation switches
     enable_stream_ast_dispatch: bool = True
     enable_speculative_prefetch: bool = True
-    enable_k2_double_buffer: bool = True
+    # None -> auto default: True on LIBERO-Pro 2.0, False on RoboDojo (Wave-9 empirical ruling)
+    enable_k2_double_buffer: Optional[bool] = None
     enable_commit_lock_barrier: bool = True
     enable_compound_cell_prompt: bool = True
     enable_hysteresis_vision_window: bool = False
@@ -151,6 +152,13 @@ class IntegratedConfig:
     # Optional RoboDojo System-0 motion speed profile (e.g. "v3" per V-Ruling #349; strictly None in sync_baseline)
     robodojo_motion_profile: Optional[str] = None
 
+    def effective_k2_double_buffer(self) -> bool:
+        if self.mode != "robodive_v2":
+            return False
+        if self.enable_k2_double_buffer is not None:
+            return bool(self.enable_k2_double_buffer)
+        return self.benchmark != "robodojo"
+
     def effective_robodojo_two_hands(self) -> bool:
         if self.mode != "robodive_v2" or self.benchmark != "robodojo":
             return False
@@ -177,7 +185,7 @@ class IntegratedConfig:
             realtime_stress_hz=self.realtime_stress_hz * max(0.05, float(self.stress_clock_scale)),
             enable_stream_ast_dispatch=is_v2 and self.enable_stream_ast_dispatch,
             enable_speculative_prefetch=is_v2 and self.enable_speculative_prefetch,
-            enable_k2_double_buffer=is_v2 and self.enable_k2_double_buffer,
+            enable_k2_double_buffer=self.effective_k2_double_buffer(),
             enable_sys1_jev_verify=is_v2 and self.enable_sys1_jev_verify,
             enable_sys0_midmotion_preempt=is_v2 and self.enable_sys0_midmotion_preempt,
             enable_commit_lock_barrier=is_v2 and self.enable_commit_lock_barrier,
@@ -258,7 +266,7 @@ class IntegratedConfig:
             "switches": {
                 "stream_ast_dispatch": self.enable_stream_ast_dispatch,
                 "speculative_prefetch": self.enable_speculative_prefetch,
-                "k2_double_buffer": self.enable_k2_double_buffer,
+                "k2_double_buffer": self.effective_k2_double_buffer(),
                 "commit_lock_barrier": self.enable_commit_lock_barrier,
                 "compound_cell_prompt": self.enable_compound_cell_prompt,
                 "hysteresis_vision_window": self.enable_hysteresis_vision_window,
@@ -621,6 +629,13 @@ class Sys0ToDuplexBridge:
             fresh_frame_id=int(rec.fresh_frame_id),
             residual_goal=rec.residual_goal,
             reason=str(rec.reason or ""),
+            episode_uid=str(getattr(rec, "episode_uid", "") or ""),
+            arm=str(getattr(rec, "arm", "") or event.arm or ""),
+            grasp_rev=int(getattr(rec, "grasp_rev", -1)),
+            anchor_id=str(getattr(rec, "anchor_id", "") or event.anchor_id or ""),
+            goal_rev=int(getattr(rec, "goal_rev", -1)),
+            obs_step=int(getattr(rec, "obs_step", -1)),
+            generation=int(event.generation),
         )
 
 
@@ -665,7 +680,10 @@ class RoboDiveV2Runtime:
         self.sys0_bridge = Sys0ToDuplexBridge(self.sys0_engine)
 
         self._last_live_receipt: Optional[DuplexPreemptReceipt] = None
-        self._pending_pre_commit_receipt: Optional[Tuple[DuplexPreemptReceipt, float, str, Optional[str]]] = None
+        self._active_poll_obs_step: int = -1
+        # Wave-9 Codex #2 P0-2: per-arm pending receipt map keyed by arm so dual-arm receipts
+        # never cross-bleed and carry full immutable provenance `(episode_uid, arm, grasp_rev, anchor_id, goal_rev, obs_step, generation)`.
+        self._pending_pre_commit_receipts: Dict[str, Tuple[DuplexPreemptReceipt, float]] = {}
         if config.mode == "robodive_v2" and (
             config.enable_checkpoint_mask_tracker or config.enable_carry_receptacle_tracking
         ):
@@ -718,6 +736,8 @@ class RoboDiveV2Runtime:
             consume_pending_receipt_fn=self._consume_pending_live_receipt,
             is_tracking_armed_fn=self.live_sys1_hook.has_active_track,
             get_frame_id_fn=lambda: self.runner.current_frame_seq,
+            get_active_anchor_fn=self._get_active_anchor_id,
+            get_sim_step_fn=lambda: int(getattr(self.runner.active_session, "step", None) or 0),
             # ER-4 (#246): disable ReleaseFloorGuard by default so elevated receptacles
             # (drawers, stands, racks >18cm above tabletop cache) are never falsely blocked!
             get_support_surface_z_fn=None,
@@ -737,27 +757,98 @@ class RoboDiveV2Runtime:
             clock=clock,
         )
 
-    def _consume_pending_live_receipt(self) -> Optional[DuplexPreemptReceipt]:
-        """Pop any fresh post-goto `PreemptReceipt` bound to the current active track (never crosses targets)."""
+    def _get_active_anchor_id(self, arm: str = "single") -> str:
+        """Resolve the currently active pure-RGB tracked target/receptacle anchor_id for provenance binding."""
+        _ = arm
+        ckpt_meta = getattr(self.live_sys1_hook, "_ckpt_track_meta", None)
+        if isinstance(ckpt_meta, Mapping):
+            aid = str(ckpt_meta.get("anchor_id") or "").strip()
+            if aid:
+                return aid
+        tgt = getattr(self.motion_monitor, "_target", None)
+        if tgt is not None:
+            aid = str(getattr(tgt, "anchor_id", "") or "").strip()
+            if aid:
+                return aid
+        return ""
+
+    def _stamp_receipt_provenance(
+        self,
+        receipt: DuplexPreemptReceipt,
+        *,
+        arm: str,
+        anchor_id: Optional[str],
+        obs_step: int,
+        generation: int,
+    ) -> DuplexPreemptReceipt:
+        """Bind full immutable provenance `(episode_uid, arm, grasp_rev, anchor_id, goal_rev, obs_step, generation)`."""
+        ep_uid, b_arm, b_grasp_rev, b_anchor, b_goal_rev, b_obs_step = self.live_sys0_hook.get_binding_tuple(
+            arm, obs_step
+        )
+        eff_anchor = str(anchor_id or b_anchor or receipt.anchor_id or "").strip()
+        return dc_replace(
+            receipt,
+            episode_uid=ep_uid,
+            arm=b_arm,
+            grasp_rev=int(b_grasp_rev),
+            anchor_id=eff_anchor,
+            goal_rev=int(b_goal_rev),
+            obs_step=int(b_obs_step),
+            generation=int(generation),
+        )
+
+    def _consume_pending_live_receipt(self, arm: Optional[str] = None) -> Optional[DuplexPreemptReceipt]:
+        """Pop any fresh post-goto `PreemptReceipt` strictly bound to `(episode_uid, arm, grasp_rev, anchor_id, goal_rev, obs_step)`."""
         if not self.live_sys1_hook.has_active_track():
-            self._pending_pre_commit_receipt = None
-        item = self._pending_pre_commit_receipt
-        self._pending_pre_commit_receipt = None
+            self._pending_pre_commit_receipts.clear()
+            return None
+        if not self._pending_pre_commit_receipts:
+            return None
+        if arm is not None:
+            req_arm = str(arm).strip().lower()
+            item = self._pending_pre_commit_receipts.pop(req_arm, None)
+        elif "single" in self._pending_pre_commit_receipts:
+            req_arm = "single"
+            item = self._pending_pre_commit_receipts.pop("single", None)
+        elif len(self._pending_pre_commit_receipts) == 1:
+            req_arm, item = self._pending_pre_commit_receipts.popitem()
+        else:
+            # Ambiguous multi-arm pending map without explicit `arm` -> fail closed!
+            self._pending_pre_commit_receipts.clear()
+            return None
         if item is None:
             return None
-        rec, ts, _rec_arm, rec_anchor = item
+        rec, ts = item
         if (time.monotonic() - ts) > 5.0:
             return None
-        # Wave-8c Codex P0-2: ensure receipt matches the currently active track's anchor_id!
-        if rec_anchor is not None:
-            cur_anchor = None
-            tgt = getattr(self.motion_monitor, "_target", None)
-            if tgt is not None:
-                cur_anchor = getattr(tgt, "anchor_id", None)
-            ckpt_meta = getattr(self.live_sys1_hook, "_ckpt_track_meta", None)
-            ckpt_anchor = ckpt_meta.get("anchor_id") if isinstance(ckpt_meta, Mapping) else None
-            if cur_anchor not in (None, rec_anchor) and ckpt_anchor not in (None, rec_anchor):
-                return None
+        # Wave-9 Codex #2 P0-2 fail-closed provenance validation: NEVER accept missing/empty or mismatched bindings!
+        if (
+            not rec.episode_uid
+            or not rec.arm
+            or rec.grasp_rev < 0
+            or rec.goal_rev < 0
+            or not rec.anchor_id
+            or rec.obs_step < 0
+        ):
+            return None
+        if arm is not None and rec.arm != req_arm:
+            return None
+        cur_step_raw = getattr(self.runner.active_session, "step", None)
+        cur_sim_step = int(cur_step_raw) if isinstance(cur_step_raw, int) else -1
+        ep_uid, b_arm, b_grasp_rev, b_anchor, b_goal_rev, _ = self.live_sys0_hook.get_binding_tuple(
+            rec.arm, cur_sim_step
+        )
+        if rec.episode_uid != ep_uid or rec.arm != b_arm:
+            return None
+        if rec.grasp_rev != b_grasp_rev or rec.goal_rev != b_goal_rev:
+            return None
+        if cur_sim_step >= 0 and rec.obs_step > cur_sim_step:
+            return None
+        cur_anchor = str(b_anchor or self._get_active_anchor_id(rec.arm) or "").strip()
+        if not cur_anchor or rec.anchor_id != cur_anchor:
+            return None
+        if rec.generation >= 0 and rec.generation != self.runner.safety.generation:
+            return None
         return rec
 
     def _sync_sys0_post_goto_tcp(self, arm: str) -> None:
@@ -820,14 +911,23 @@ class RoboDiveV2Runtime:
         if not in_motion:
             self._sync_sys0_post_goto_tcp(arm_str)
 
+        raw_step = getattr(self.runner.active_session, "step", None)
+        sess_step = int(raw_step) if isinstance(raw_step, int) and raw_step >= 0 else -1
+        sig_step = int(getattr(preempt_sig, "sim_step", -1) if getattr(preempt_sig, "sim_step", None) is not None else -1)
+        poll_step = int(self._active_poll_obs_step)
+        obs_step = max(0, sess_step, sig_step, poll_step)
+        ep_uid, b_arm, b_grasp_rev, b_anchor, b_goal_rev, b_obs_step = self.live_sys0_hook.get_binding_tuple(
+            arm_str, obs_step
+        )
+        eff_anchor = str(preempt_sig.anchor_id or b_anchor or "").strip() or None
         event = DisturbanceEvent(
             event_id=int(getattr(preempt_sig, "frame_id", 0)),
-            generation=int(getattr(preempt_sig, "generation", 0)),
+            generation=int(getattr(preempt_sig, "generation", self.runner.safety.generation)),
             frame_id=int(getattr(preempt_sig, "frame_id", 0)),
             mono_ts=float(getattr(preempt_sig, "mono_ts", time.monotonic())),
             kind=preempt_sig.kind,
-            arm=preempt_sig.arm,
-            anchor_id=preempt_sig.anchor_id,
+            arm=b_arm,  # type: ignore[arg-type]
+            anchor_id=eff_anchor,
             displacement_m=eff_disp,
             delta_xyz_m=eff_delta,
             new_target_xyz=eff_new_target,
@@ -835,13 +935,24 @@ class RoboDiveV2Runtime:
             obstacle_aabb_world=preempt_sig.obstacle_aabb_world,
             obstacle_provenance=str(preempt_sig.obstacle_provenance),
             confidence=float(preempt_sig.confidence),
+            episode_uid=ep_uid,
+            grasp_rev=int(b_grasp_rev),
+            goal_rev=int(b_goal_rev),
+            obs_step=int(b_obs_step),
         )
         receipt = self.runner.handle_disturbance(event)
+        receipt = self._stamp_receipt_provenance(
+            receipt,
+            arm=b_arm,
+            anchor_id=eff_anchor,
+            obs_step=b_obs_step,
+            generation=self.runner.safety.generation,
+        )
         self._last_live_receipt = receipt
         if receipt.accepted:
             self.perception.on_motion_or_disturbance(event.frame_id + 1, anchor_id=event.anchor_id)
             if not in_motion:
-                self._pending_pre_commit_receipt = (receipt, time.monotonic(), arm_str, event.anchor_id)
+                self._pending_pre_commit_receipts[arm_str] = (receipt, time.monotonic())
         return receipt
 
     def _on_sys0_rgb_frame(self, payload: Mapping[str, Any]) -> Tuple[Any, Optional[DuplexPreemptReceipt]]:
@@ -849,14 +960,20 @@ class RoboDiveV2Runtime:
         host = getattr(self.runner.active_session, "host", None)
         if host is not None:
             self._last_live_receipt = None
-            val_rep, _sig = self.live_sys1_hook.poll_host_frame(
-                host,
-                sim_step=int(payload.get("sim_step", 0) or 0),
-                turn_id=0,
-                generation=self.runner.safety.generation,
-                commit_locked=self.runner.safety.is_commit_locked,
-                is_heartbeat=bool(payload.get("is_heartbeat", False)),
-            )
+            poll_step_in = int(payload.get("obs_step", payload.get("sim_step", 0)) or 0)
+            prev_poll_step = self._active_poll_obs_step
+            self._active_poll_obs_step = poll_step_in
+            try:
+                val_rep, _sig = self.live_sys1_hook.poll_host_frame(
+                    host,
+                    sim_step=poll_step_in,
+                    turn_id=0,
+                    generation=self.runner.safety.generation,
+                    commit_locked=self.runner.safety.is_commit_locked,
+                    is_heartbeat=bool(payload.get("is_heartbeat", False)),
+                )
+            finally:
+                self._active_poll_obs_step = prev_poll_step
             return val_rep, self._last_live_receipt
 
         rgb_raw = payload.get("rgb_by_cam") or {}
@@ -917,7 +1034,7 @@ class RoboDiveV2Runtime:
         self.sys1_verifier.reset_episode()
         self.live_sys1_hook.reset_episode()
         self._last_live_receipt = None
-        self._pending_pre_commit_receipt = None
+        self._pending_pre_commit_receipts.clear()
         if hasattr(self.live_sys0_hook, "reset_episode"):
             self.live_sys0_hook.reset_episode()
         else:
@@ -972,14 +1089,19 @@ class RoboDiveV2Runtime:
             return val_rep, None
 
         eff_new_target = None if preempt_sig.delta_xyz_m is not None else preempt_sig.new_target_xyz
+        arm_p = str(preempt_sig.arm or "single")
+        ep_uid, b_arm, b_grasp_rev, b_anchor, b_goal_rev, b_obs_step = self.live_sys0_hook.get_binding_tuple(
+            arm_p, int(snapshot.sim_step)
+        )
+        eff_anchor = str(preempt_sig.anchor_id or b_anchor or "").strip() or None
         event = DisturbanceEvent(
             event_id=int(snapshot.frame_id),
             generation=int(preempt_sig.generation),
             frame_id=int(preempt_sig.frame_id),
             mono_ts=float(preempt_sig.mono_ts),
             kind=preempt_sig.kind,  # type: ignore[arg-type]
-            arm=preempt_sig.arm,  # type: ignore[arg-type]
-            anchor_id=preempt_sig.anchor_id,
+            arm=b_arm,  # type: ignore[arg-type]
+            anchor_id=eff_anchor,
             displacement_m=float(preempt_sig.displacement_m),
             delta_xyz_m=preempt_sig.delta_xyz_m,
             new_target_xyz=eff_new_target,
@@ -987,8 +1109,19 @@ class RoboDiveV2Runtime:
             obstacle_aabb_world=preempt_sig.obstacle_aabb_world,
             obstacle_provenance=str(preempt_sig.obstacle_provenance),
             confidence=float(preempt_sig.confidence),
+            episode_uid=ep_uid,
+            grasp_rev=int(b_grasp_rev),
+            goal_rev=int(b_goal_rev),
+            obs_step=int(b_obs_step),
         )
         receipt = self.runner.handle_disturbance(event)
+        receipt = self._stamp_receipt_provenance(
+            receipt,
+            arm=b_arm,
+            anchor_id=eff_anchor,
+            obs_step=b_obs_step,
+            generation=self.runner.safety.generation,
+        )
         if receipt.accepted:
             self.perception.on_motion_or_disturbance(snapshot.frame_id + 1, anchor_id=event.anchor_id)
         return val_rep, receipt
@@ -1088,13 +1221,14 @@ def build_arg_parser() -> argparse.ArgumentParser:
     ap.add_argument("--disable-stream-ast", action="store_true")
     ap.add_argument("--disable-prefetch", action="store_true")
     ap.add_argument("--disable-k2", action="store_true")
+    ap.add_argument("--enable-k2", action="store_true")
     ap.add_argument("--disable-compound-prompt", action="store_true")
     ap.add_argument("--enable-hysteresis-window", action="store_true")
     ap.add_argument("--disable-hysteresis-window", action="store_true")
     ap.add_argument(
         "--prompt-profile",
         default="w5b_sweet",
-        choices=("off", "arm_a", "arm_b", "arm_c", "w4b_safe", "w4b_fast", "w5_light", "w5_med", "w5_safe", "w5_fast", "w5b_sweet", "w5b_gold", "w6b_gold", "w8_fast", "w8d_concise", "w8d_rd_concise"),
+        choices=("off", "arm_a", "arm_b", "arm_c", "w4b_safe", "w4b_fast", "w5_light", "w5_med", "w5_safe", "w5_fast", "w5b_sweet", "w5b_gold", "w6b_gold", "w8_fast", "w8d_concise", "w8d_rd_concise", "w9_concise_safe"),
         help="Static RoboDive v2 streaming execution harness profile (ignored in sync_baseline)",
     )
     ap.add_argument(
@@ -1146,7 +1280,7 @@ def config_from_args(args: argparse.Namespace) -> IntegratedConfig:
         eval_tier_tag=str(args.eval_tier_tag or ""),
         enable_stream_ast_dispatch=not args.disable_stream_ast,
         enable_speculative_prefetch=not args.disable_prefetch,
-        enable_k2_double_buffer=not args.disable_k2,
+        enable_k2_double_buffer=(True if getattr(args, "enable_k2", False) else (False if args.disable_k2 else None)),
         enable_compound_cell_prompt=(not args.disable_compound_prompt) and (args.prompt_profile != "off"),
         enable_hysteresis_vision_window=bool(args.enable_hysteresis_window) and (not args.disable_hysteresis_window),
         prompt_profile=args.prompt_profile,

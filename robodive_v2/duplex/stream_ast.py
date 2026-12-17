@@ -186,7 +186,9 @@ def code_is_read_only_observation(code: str) -> bool:
 
 _PARTIAL_LOOK_ONLY_RE = re.compile(r"""\brobot\.(?:look|look_from)\s*\(""")
 _PARTIAL_IRREVERSIBLE_RELEASE_RE = re.compile(
-    r"""\brobot\.gripper\s*\([^)\n]*['"]open['"]|\bgrip\s*=\s*['"]open['"]|['"]grip['"]\s*:\s*['"]open['"]""",
+    r"""\brobot\.gripper\s*\([^)\n]*(?:['"]open(?:ed)?['"]|\b(?:0\.(?:0[6-9]|[1-9]\d*)|1(?:\.0*)?)\b)"""
+    r"""|\bgrip\s*=\s*(?:['"]open(?:ed)?['"]|(?:0\.(?:0[6-9]|[1-9]\d*)|1(?:\.0*)?)\b)"""
+    r"""|['"]grip['"]\s*:\s*(?:['"]open(?:ed)?['"]|(?:0\.(?:0[6-9]|[1-9]\d*)|1(?:\.0*)?)\b)""",
     re.IGNORECASE,
 )
 
@@ -196,15 +198,16 @@ def _is_open_opening_expr(node: Optional[ast.AST]) -> bool:
         return False
     s = _const_str(node)
     if s is not None:
-        return s.strip().lower() == "open"
+        return s.strip().lower() in ("open", "opened")
     if isinstance(node, ast.Constant) and isinstance(node.value, (int, float)) and not isinstance(node.value, bool):
-        return float(node.value) >= 0.5
+        # Match upstream HexaShell `armhost.py:589` (`opening > 0.05` releases/opens the fingers)
+        return float(node.value) > 0.05
     return False
 
 
 def code_has_irreversible_release(code: str) -> bool:
-    """Return True if `code` calls an irreversible gripper open/release (`gripper(..., 'open')`,
-    `goto(..., grip='open')`, or `both(..., dict(grip='open'))`).
+    """Return True if `code` calls an irreversible gripper open/release (`gripper(..., 'open'/'opened'/>0.05)`,
+    `goto(..., grip=...)`, `arc(..., grip=...)`, or `both(..., dict(grip=...))`).
 
     Used by K=2 double-buffering to prevent speculative blind standbys from executing an
     irreversible release without inspecting a fresh visual frame first.
@@ -226,18 +229,20 @@ def code_has_irreversible_release(code: str) -> bool:
                 if _is_open_opening_expr(a):
                     return True
             for kw in node.keywords:
-                if kw.arg in ("opening", "grip") and _is_open_opening_expr(kw.value):
+                if kw.arg in ("opening", "grip", "action", "cmd", "state", "width") and _is_open_opening_expr(
+                    kw.value
+                ):
                     return True
-        elif rname == "goto":
+        elif rname in ("goto", "arc"):
             for kw in node.keywords:
-                if kw.arg == "grip" and _is_open_opening_expr(kw.value):
+                if kw.arg in ("grip", "gripper", "opening") and _is_open_opening_expr(kw.value):
                     return True
         elif rname == "both":
             for kw in node.keywords:
                 if kw.arg in ("left", "right"):
                     if isinstance(kw.value, ast.Dict):
                         for dk, dv in zip(kw.value.keys, kw.value.values):
-                            if _const_str(dk) == "grip" and _is_open_opening_expr(dv):
+                            if _const_str(dk) in ("grip", "gripper", "opening") and _is_open_opening_expr(dv):
                                 return True
                     elif (
                         isinstance(kw.value, ast.Call)
@@ -245,7 +250,7 @@ def code_has_irreversible_release(code: str) -> bool:
                         and kw.value.func.id == "dict"
                     ):
                         for dkw in kw.value.keywords:
-                            if dkw.arg == "grip" and _is_open_opening_expr(dkw.value):
+                            if dkw.arg in ("grip", "gripper", "opening") and _is_open_opening_expr(dkw.value):
                                 return True
     return False
 
@@ -1577,6 +1582,30 @@ def _extract_dict_kw_spec(node: Optional[ast.AST], env: Optional[Mapping[str, An
     return out
 
 
+def _invalidate_target_names(tgt: ast.AST, env: Dict[str, Any]) -> None:
+    """Remove assigned variable name(s) from `env` when an RHS cannot be resolved statically."""
+    if isinstance(tgt, ast.Name):
+        env.pop(tgt.id, None)
+    elif isinstance(tgt, (ast.Tuple, ast.List)):
+        for elt in tgt.elts:
+            _invalidate_target_names(elt, env)
+
+
+def _stmt_contains_non_dry_motion(node: ast.AST) -> bool:
+    for sub in ast.walk(node):
+        if not isinstance(sub, ast.Call) or not isinstance(sub.func, ast.Attribute):
+            continue
+        op = sub.func.attr.strip().lower()
+        if op in ("goto", "both", "arc"):
+            if op == "goto":
+                kw_map = {kw.arg: kw.value for kw in sub.keywords if kw.arg}
+                dry_node = kw_map.get("dry_run")
+                if isinstance(dry_node, ast.Constant) and bool(dry_node.value):
+                    continue
+            return True
+    return False
+
+
 def extract_cell_motion_ops(
     code: str,
     *,
@@ -1584,11 +1613,11 @@ def extract_cell_motion_ops(
 ) -> List[Dict[str, Any]]:
     """Extract statically verifiable `goto` / `both` motion ops for System-0 `dry_run_cell`.
 
-    Supports both literal coordinates and read-only pure-data variable/arithmetic resolution via
-    `env_snapshot` + in-cell top-level assignments (strictly fail-closed on unknown vars / calls).
-    Returns a list of `{"op_kind": "goto", "arm": ..., "xyz": ..., "by": ..., "contact": ..., "gentle": ...}`
-    dicts (skips `dry_run=True` calls). If a cell only uses dynamic/opaque expressions that cannot
-    be verified statically, returns `[]` so `Sys0ToDuplexBridge.dry_run_cell` fails closed.
+    Wave-9 Codex #2 fix: walks top-level statements SEQUENTIALLY in execution order so reassigned
+    variables (e.g. `p = (0.9, 0, 0.2); robot.goto(p); p = (0.4, 0, 0.2); robot.goto(p)`) are
+    resolved at the exact point of each call! Fails closed (`return []`) if any non-`dry_run`
+    motion call is inside control flow or cannot be statically resolved, or if an unresolvable
+    reassignment shadows a variable used later.
     """
     src = str(code or "").strip()
     if not src:
@@ -1599,34 +1628,61 @@ def extract_cell_motion_ops(
         return []
 
     local_env: Dict[str, Any] = dict(env_snapshot) if env_snapshot else {}
-    _apply_safe_assignments_from_stmts(tree.body, local_env)
-
     ops: List[Dict[str, Any]] = []
-    for node in ast.walk(tree):
-        if not isinstance(node, ast.Call) or not isinstance(node.func, ast.Attribute):
+
+    for stmt in tree.body:
+        # Control-flow / function / loop blocks: fail closed if they contain any motion call;
+        # invalidate any variables assigned inside branches so subsequent calls can't read stale values.
+        if isinstance(
+            stmt,
+            (ast.If, ast.For, ast.AsyncFor, ast.While, ast.With, ast.AsyncWith, ast.Try, ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef),
+        ):
+            if _stmt_contains_non_dry_motion(stmt):
+                return []
+            for sub in ast.walk(stmt):
+                if isinstance(sub, ast.Assign):
+                    for t in sub.targets:
+                        _invalidate_target_names(t, local_env)
+                elif isinstance(sub, (ast.AnnAssign, ast.AugAssign)):
+                    _invalidate_target_names(sub.target, local_env)
             continue
-        op = node.func.attr.strip().lower()
-        if op == "goto":
-            kw_map = {kw.arg: kw.value for kw in node.keywords if kw.arg}
-            dry_node = kw_map.get("dry_run")
-            if isinstance(dry_node, ast.Constant) and bool(dry_node.value):
+
+        # 1. Extract all motion calls in this statement using the CURRENT `local_env` BEFORE
+        #    applying any assignment target binding from this statement.
+        for node in ast.walk(stmt):
+            if not isinstance(node, ast.Call) or not isinstance(node.func, ast.Attribute):
                 continue
-            arm: Optional[str] = None
-            xyz = _eval_numeric_vec3(kw_map.get("xyz"), local_env)
-            by = _eval_numeric_vec3(kw_map.get("by"), local_env)
-            if len(node.args) >= 2:
-                a0 = _eval_safe_expr(node.args[0], local_env)
-                if isinstance(a0, str):
-                    arm = a0.strip().lower()
-                    if xyz is None:
-                        xyz = _eval_numeric_vec3(node.args[1], local_env)
-            elif len(node.args) >= 1 and xyz is None:
-                xyz = _eval_numeric_vec3(node.args[0], local_env)
-            if arm is None and "arm" in kw_map:
-                a_kw = _eval_safe_expr(kw_map.get("arm"), local_env)
-                if isinstance(a_kw, str):
-                    arm = a_kw.strip().lower()
-            if xyz is not None or by is not None:
+            op = node.func.attr.strip().lower()
+            if op == "arc":
+                kw_map = {kw.arg: kw.value for kw in node.keywords if kw.arg}
+                dry_node = kw_map.get("dry_run")
+                if not (isinstance(dry_node, ast.Constant) and bool(dry_node.value)):
+                    # Arc motion cannot be statically verified as linear goto -> fail closed
+                    return []
+                continue
+            if op == "goto":
+                kw_map = {kw.arg: kw.value for kw in node.keywords if kw.arg}
+                dry_node = kw_map.get("dry_run")
+                if isinstance(dry_node, ast.Constant) and bool(dry_node.value):
+                    continue
+                arm: Optional[str] = None
+                xyz = _eval_numeric_vec3(kw_map.get("xyz"), local_env)
+                by = _eval_numeric_vec3(kw_map.get("by"), local_env)
+                if len(node.args) >= 2:
+                    a0 = _eval_safe_expr(node.args[0], local_env)
+                    if isinstance(a0, str):
+                        arm = a0.strip().lower()
+                        if xyz is None:
+                            xyz = _eval_numeric_vec3(node.args[1], local_env)
+                elif len(node.args) >= 1 and xyz is None:
+                    xyz = _eval_numeric_vec3(node.args[0], local_env)
+                if arm is None and "arm" in kw_map:
+                    a_kw = _eval_safe_expr(kw_map.get("arm"), local_env)
+                    if isinstance(a_kw, str):
+                        arm = a_kw.strip().lower()
+                if xyz is None and by is None:
+                    # Fail closed if ANY non-dry_run goto in the cell cannot be statically resolved!
+                    return []
                 entry: Dict[str, Any] = {
                     "op_kind": "goto",
                     "contact": bool(isinstance(kw_map.get("contact"), ast.Constant) and kw_map["contact"].value),
@@ -1639,15 +1695,23 @@ def extract_cell_motion_ops(
                 if by is not None:
                     entry["by"] = by
                 ops.append(entry)
-        elif op == "both":
-            kw_map = {kw.arg: kw.value for kw in node.keywords if kw.arg}
-            arm_nodes: Dict[str, Optional[ast.AST]] = {
-                "left": kw_map.get("left") if "left" in kw_map else (node.args[0] if len(node.args) >= 1 else None),
-                "right": kw_map.get("right") if "right" in kw_map else (node.args[1] if len(node.args) >= 2 else None),
-            }
-            for arm_k in ("left", "right"):
-                spec = _extract_dict_kw_spec(arm_nodes.get(arm_k), local_env)
-                if "xyz" in spec or "by" in spec:
+            elif op == "both":
+                kw_map = {kw.arg: kw.value for kw in node.keywords if kw.arg}
+                arm_nodes: Dict[str, Optional[ast.AST]] = {
+                    "left": kw_map.get("left") if "left" in kw_map else (node.args[0] if len(node.args) >= 1 else None),
+                    "right": kw_map.get("right") if "right" in kw_map else (node.args[1] if len(node.args) >= 2 else None),
+                }
+                resolved_any = False
+                for arm_k in ("left", "right"):
+                    arm_node = arm_nodes.get(arm_k)
+                    if arm_node is None or (isinstance(arm_node, ast.Constant) and arm_node.value is None):
+                        continue
+                    spec = _extract_dict_kw_spec(arm_node, local_env)
+                    if bool(spec.get("dry_run", False)):
+                        continue
+                    if "xyz" not in spec and "by" not in spec:
+                        # Unresolvable arm spec in `both(...)` -> fail closed!
+                        return []
                     entry = {
                         "op_kind": "goto",
                         "arm": arm_k,
@@ -1659,6 +1723,31 @@ def extract_cell_motion_ops(
                     if "by" in spec:
                         entry["by"] = spec["by"]
                     ops.append(entry)
+                    resolved_any = True
+                if not resolved_any:
+                    return []
+
+        # 2. Update `local_env` sequentially after this statement (invalidating names whose RHS is dynamic).
+        if isinstance(stmt, ast.Assign):
+            val = _eval_safe_expr(stmt.value, local_env)
+            if val is None:
+                for tgt in stmt.targets:
+                    _invalidate_target_names(tgt, local_env)
+            else:
+                for tgt in stmt.targets:
+                    _bind_safe_target(tgt, val, local_env)
+        elif isinstance(stmt, ast.AnnAssign):
+            if stmt.value is not None:
+                val = _eval_safe_expr(stmt.value, local_env)
+                if val is None:
+                    _invalidate_target_names(stmt.target, local_env)
+                else:
+                    _bind_safe_target(stmt.target, val, local_env)
+            else:
+                _invalidate_target_names(stmt.target, local_env)
+        elif isinstance(stmt, ast.AugAssign):
+            _invalidate_target_names(stmt.target, local_env)
+
     return ops
 
 

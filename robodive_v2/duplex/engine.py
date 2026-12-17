@@ -85,6 +85,17 @@ _STREAM_EOF = object()
 # Static, immutable, 100% task/object/benchmark/disturbance-agnostic system-prompt addenda.
 # Appended ONCE at episode setup ONLY when `mode == "robodive_v2"` (never in `sync_baseline`)
 # to preserve prefix KV-cache stability and zero upstream `hexashell/` modification.
+ROBODIVE_V2_PROMPT_W9_CONCISE_SAFE = """
+
+# Full-Duplex Streaming Execution Runtime (Concise Step-Safe Execution)
+
+This runtime executes top-level Python statements incrementally as you stream them and prefetches perception queries concurrently with streaming:
+
+1. **Concise Move-First (zero empty-handed detours on `dest.found`)**: Place `robot.measure(...)` calls at the top of the cell and write compact direct calls (~5–10 lines, avoid verbose wrapper functions). Check `Thing` validity with `t.found` (never `t.ok`; only `Move` has `.ok`/`.reached` and `Grip` has `.holding`). Whenever the pick target is cleanly localized (`t.found and not t.warning`), immediately chain `approach -> descend -> gripper('close') -> if g.holding: lift` in the SAME cell—even if `dest` has a 1-view `dest.warning` (NEVER fly empty-handed to `dest` when `dest.found` is already True; refine `dest` after lifting when arriving above it). Only fly empty-handed to inspect the destination first when `not dest.found`.
+2. **Inline `dry_run=True` & safe release gating**: Never spend an entire reply solely on `dry_run=True` or `print(robot.state())`—if checking reachability with `dry_run=True`, execute the real move inline (`if robot.goto(p, dry_run=True).ok: robot.goto(p)`). Once `holding=True`: if the destination is cleanly localized (`dest.found and not dest.warning`) with an open, unobstructed landing zone, chain `transit -> descend -> gripper('open')` in one concise cell; if `dest.warning` remains or placement requires tight slot/compartment alignment, transit above the destination and call `robot.look()` first before descending to release. Keep wrist orientation consistent across hops to conserve step budget.
+3. **Stop cleanly on slip/anomaly & verify before finishing**: If a move reports `slipped out`, `BLOCKED`, `short of target`, or `NotExecuted`, stop blind chaining, read `notes`, and call `robot.look()` to recover cleanly. Before calling `finish()`, ensure all required objects are confirmed in their goal state.
+"""
+
 ROBODIVE_V2_PROMPT_W8D_RD_CONCISE = """
 
 # Full-Duplex Streaming Execution Runtime (Compact Coordinated Execution)
@@ -204,6 +215,8 @@ def build_robodive_v2_harness_addendum(
     parts: List[str] = []
     if prof == "w5_light":
         parts.append(ROBODIVE_V2_PROMPT_W5_LIGHT)
+    elif prof == "w9_concise_safe":
+        parts.append(ROBODIVE_V2_PROMPT_W9_CONCISE_SAFE)
     elif prof == "w8d_rd_concise":
         parts.append(ROBODIVE_V2_PROMPT_W8D_RD_CONCISE)
     elif prof == "w8d_concise":
@@ -600,6 +613,9 @@ class DuplexDispatchInterceptor:
         self.saw_runtime_close_in_cell: bool = False
         self.saw_runtime_home_in_cell: bool = False
         self.saw_runtime_contact_in_cell: bool = False
+        self.saw_runtime_slip_in_cell: bool = False
+        self._slip_blind_block_active: bool = False
+        self.last_slip_abort_reason: Optional[str] = None
 
     def reset_cell_flags(self) -> None:
         self.saw_motion_in_cell = False
@@ -618,10 +634,13 @@ class DuplexDispatchInterceptor:
         self.saw_runtime_close_in_cell = False
         self.saw_runtime_home_in_cell = False
         self.saw_runtime_contact_in_cell = False
+        self.saw_runtime_slip_in_cell = False
+        self._slip_blind_block_active = False
+        self.last_slip_abort_reason = None
 
     @staticmethod
     def _classify_runtime_grip_ops(op: str, args: tuple, kwargs: dict) -> Tuple[bool, bool, str]:
-        """Normalize gripper open/close across ALL motion APIs (`gripper`, `both`, AND `goto(..., grip=...)`)."""
+        """Normalize gripper open/close across ALL motion APIs (`gripper`, `both`, `goto`, AND `arc`)."""
         has_open = False
         has_close = False
         arm = "single"
@@ -630,12 +649,13 @@ class DuplexDispatchInterceptor:
             nonlocal has_open, has_close
             if isinstance(val, str):
                 s = val.strip().lower()
-                if s == "open":
+                if s in ("open", "opened"):
                     has_open = True
-                elif s == "close":
+                elif s in ("close", "closed", "light"):
                     has_close = True
             elif isinstance(val, (int, float)) and not isinstance(val, bool):
-                if float(val) > 0.1:
+                # Match upstream HexaShell `armhost.py:589` (`opening > 0.05` opens/releases fingers)
+                if float(val) > 0.05:
                     has_open = True
                 else:
                     has_close = True
@@ -648,10 +668,10 @@ class DuplexDispatchInterceptor:
                     _check_val(a)
             if isinstance(kwargs.get("arm"), str) and kwargs["arm"].strip().lower() in ("left", "right"):
                 arm = kwargs["arm"].strip().lower()
-            for kw_k in ("action", "cmd", "state", "width", "grip"):
+            for kw_k in ("action", "cmd", "state", "width", "grip", "opening"):
                 if kw_k in kwargs:
                     _check_val(kwargs.get(kw_k))
-        elif op == "goto":
+        elif op in ("goto", "arc"):
             if len(args) >= 1 and isinstance(args[0], str) and args[0].strip().lower() in ("left", "right"):
                 arm = args[0].strip().lower()
             elif isinstance(kwargs.get("arm"), str) and kwargs["arm"].strip().lower() in ("left", "right"):
@@ -671,6 +691,61 @@ class DuplexDispatchInterceptor:
                                 arm = arm_k
         return has_open, has_close, arm
 
+    @staticmethod
+    def _detect_move_slip(
+        op: str,
+        res: Any,
+        pre_fk: Optional[Mapping[str, Any]],
+        post_fk: Optional[Mapping[str, Any]],
+        *,
+        intentional_release: bool,
+    ) -> Tuple[bool, str]:
+        """Wave-9 Codex #2 P0-A: detect live carry slip via `Move.notes` AND unexpected `holding: True->False`.
+
+        Upstream LIBERO `ArmHost._slipped()` reports slips in `Move.notes` (`"what they held slipped out"`)
+        and clears `ArmHost.holding` without setting any `.dropped` attribute on `R.Move`!
+        """
+        moves_to_check: List[Any] = []
+        if res is not None:
+            if op == "both":
+                sub_l = getattr(res, "left", None)
+                sub_r = getattr(res, "right", None)
+                if sub_l is not None or sub_r is not None:
+                    moves_to_check = [m for m in (sub_l, sub_r) if m is not None]
+                else:
+                    moves_to_check = [res]
+            else:
+                moves_to_check = [res]
+        for mv in moves_to_check:
+            if bool(getattr(mv, "dropped", False)):
+                return True, "move_dropped_flag"
+            for n_txt in (getattr(mv, "notes", None) or ()):
+                nl = str(n_txt).lower()
+                if (
+                    "slipped out" in nl
+                    or "lost grasp" in nl
+                    or "no longer holding" in nl
+                    or "object dropped" in nl
+                    or "fell out" in nl
+                ):
+                    return True, "move_notes_slipped_out"
+        if (not intentional_release) and isinstance(pre_fk, Mapping) and isinstance(post_fk, Mapping):
+            pre_arms = pre_fk.get("arms") if isinstance(pre_fk.get("arms"), Mapping) else None
+            post_arms = post_fk.get("arms") if isinstance(post_fk.get("arms"), Mapping) else None
+            if pre_arms and post_arms:
+                for ak, pv in pre_arms.items():
+                    av = post_arms.get(ak)
+                    if (
+                        isinstance(pv, Mapping)
+                        and isinstance(av, Mapping)
+                        and pv.get("holding") is True
+                        and av.get("holding") is False
+                    ):
+                        return True, f"holding_lost:{ak}"
+            elif pre_fk.get("holding") is True and post_fk.get("holding") is False:
+                return True, "holding_lost:single"
+        return False, ""
+
     def dispatch(self, name: str, args: tuple, kwargs: dict) -> Any:
         op = str(name or "").strip().lower()
 
@@ -683,6 +758,7 @@ class DuplexDispatchInterceptor:
 
         # Perception calls: enforce sync_settle_barrier after motion + check speculative SAM 3 prefetch
         if op in ("find", "measure"):
+            self._slip_blind_block_active = False
             self.saw_settle_barrier_in_cell = True
             self.saw_any_measure_or_find_in_cell = True
             if self.saw_motion_in_cell:
@@ -708,6 +784,7 @@ class DuplexDispatchInterceptor:
 
         # Render / camera image capture calls
         if op in ("look", "look_from", "image"):
+            self._slip_blind_block_active = False
             self.saw_settle_barrier_in_cell = True
             if self.saw_motion_in_cell:
                 self.saw_post_motion_barrier_in_cell = True
@@ -729,6 +806,17 @@ class DuplexDispatchInterceptor:
 
         # Motion calls
         if op in ("goto", "gripper", "home", "wait", "arc", "both"):
+            # Wave-9 Codex #2 P0-A intra-statement slip guard: if a held object already slipped out
+            # earlier inside the same compound statement (`if`/`for`/`def`) without a fresh look()/measure(),
+            # fail cleanly via CallFailed so blind Descend+Open+Retract never burn 43+ sim steps!
+            if self._slip_blind_block_active and op in ("goto", "gripper", "arc", "both"):
+                from hexashell.kernel.host import CallFailed
+
+                raise CallFailed(
+                    "RobotError",
+                    "carry_slip_detected: the held object slipped out during the previous move; "
+                    "subsequent blind motions in this cell were aborted — look() to locate it first.",
+                )
             # Wave-7b Bug 3 + Wave-8c Codex P0-1: runtime hard-block against irreversible release
             # across ALL motion APIs (`gripper`, `both`, AND `goto(..., grip=...)`, including helpers!).
             rt_open, rt_close, rt_arm = self._classify_runtime_grip_ops(op, args, kwargs)
@@ -833,15 +921,26 @@ class DuplexDispatchInterceptor:
                 elif isinstance(kwargs.get("arm"), str) and kwargs["arm"].strip().lower() in ("left", "right"):
                     self.last_motion_arm = kwargs["arm"].strip().lower()
             if op == "gripper" and result is not None:
-                is_close_cmd = False
-                for a in args:
-                    if isinstance(a, str) and a.strip().lower() == "close":
-                        is_close_cmd = True
-                    elif isinstance(a, (int, float)) and not isinstance(a, bool) and float(a) <= 0.1:
-                        is_close_cmd = True
-                if is_close_cmd and getattr(result, "holding", None) is False:
+                if rt_close and getattr(result, "holding", None) is False:
                     self.last_grasp_empty = True
-            if op in ("goto", "both", "home") and result is not None:
+            post_fk: Optional[Mapping[str, Any]] = None
+            if op in ("goto", "both", "home", "arc", "wait") and self._get_current_fk is not None:
+                try:
+                    post_fk = self._get_current_fk()
+                except Exception:
+                    post_fk = None
+            if op in ("goto", "both", "home", "arc", "wait") and result is not None:
+                slipped, slip_why = self._detect_move_slip(
+                    op, result, cur_fk, post_fk, intentional_release=rt_open
+                )
+                if slipped:
+                    self.last_motion_clean = False
+                    self.last_turn_hard_anomaly = True
+                    self.saw_runtime_slip_in_cell = True
+                    self._slip_blind_block_active = True
+                    self.last_slip_abort_reason = f"carry_slip_detected:{slip_why}"
+                    if self._on_runtime_state_mutation is not None:
+                        self._on_runtime_state_mutation("slip", rt_arm)
                 moves_to_check = [result]
                 if op == "both":
                     sub_l = getattr(result, "left", None)
@@ -862,7 +961,7 @@ class DuplexDispatchInterceptor:
                     notes_r = getattr(mv_r, "notes", None) or ()
                     for n_txt in notes_r:
                         nl = str(n_txt).lower()
-                        if "blocked" in nl or "jammed" in nl or "notexecuted" in nl:
+                        if "blocked" in nl or "jammed" in nl or "notexecuted" in nl or "slipped out" in nl:
                             self.last_motion_clean = False
                             self.last_turn_hard_anomaly = True
                             break
@@ -1888,7 +1987,16 @@ class DuplexEpisodeRunner:
             if (not interceptor.last_motion_clean) or interceptor.last_grasp_empty:
                 if self.double_buffer.has_standby_or_inflight:
                     self.double_buffer.invalidate_all("action_failed_in_cell")
-            # Wave-7 ReKep path-invariant abort (#365): if Sys0 detected carry drop (`Move.dropped`),
+            # Wave-9 Codex #2 P0-A: immediately halt remaining unsafe statements in the active streamed cell
+            # when Duplex detects live carry slip (`Move.notes` "slipped out" or `holding: True->False`)!
+            if interceptor.last_slip_abort_reason:
+                slip_abort_why = interceptor.last_slip_abort_reason
+                interceptor.last_slip_abort_reason = None
+                self.double_buffer.invalidate_all(str(slip_abort_why))
+                act_ex = inflight_ctx.get("active_executor")
+                if act_ex is not None and hasattr(act_ex, "notify_preempted"):
+                    act_ex.notify_preempted(str(slip_abort_why))
+            # Wave-7 ReKep path-invariant abort (#365): if Sys0 detected carry drop (`Move.notes` / holding loss),
             # immediately halt remaining statements in the active streamed cell & cancel K=2!
             if self.live_sys0_hook is not None and hasattr(self.live_sys0_hook, "consume_cell_abort_reason"):
                 try:
@@ -2077,11 +2185,12 @@ class DuplexEpisodeRunner:
 
     @staticmethod
     def _recover_from_413_payload_too_large(ep: Any) -> int:
-        """Wave-8b reactive HTTP 413 recovery (ZERO premature trimming / ZERO KV-cache bust on normal turns).
+        """Wave-8b/Wave-9 reactive HTTP 413 recovery (ZERO premature trimming / ZERO KV-cache bust).
 
-        Only invoked when a gateway actually rejects a request with 413 / `request_body_too_large`.
-        Tightens `ep.conv.bytes_max` relative to current `live_counts()[1]` and invokes HexaShell's
-        native pinned-initial-picture `conv.trim()`, returning the number of dropped images.
+        Only invoked when a gateway actually rejects a request with 413 / `request_body_too_large`
+        BEFORE any streamed delta or physical action occurred. Tightens `ep.conv.bytes_max`, calls
+        HexaShell's native pinned-initial-picture `conv.trim()`, and verifies that actual serialized
+        wire JSON byte size strictly shrunk before authorizing a retry.
         """
         conv = getattr(ep, "conv", None)
         if conv is None or not hasattr(conv, "trim"):
@@ -2089,6 +2198,12 @@ class DuplexEpisodeRunner:
         cur_max = getattr(conv, "bytes_max", None)
         if not isinstance(cur_max, (int, float)) or int(cur_max) <= 700_000:
             return 0
+        wire_before_bytes = 0
+        if hasattr(conv, "wire"):
+            try:
+                wire_before_bytes = len(json.dumps(conv.wire(), ensure_ascii=False).encode("utf-8"))
+            except Exception:
+                wire_before_bytes = 0
         live_bytes = int(cur_max)
         if hasattr(conv, "live_counts"):
             try:
@@ -2101,7 +2216,17 @@ class DuplexEpisodeRunner:
             new_max = max(700_000, int(int(cur_max) * 0.70))
         conv.bytes_max = new_max
         dropped = conv.trim()
-        return len(dropped) if dropped else 0
+        dropped_n = len(dropped) if dropped else 0
+        if dropped_n <= 0:
+            return 0
+        if wire_before_bytes > 0 and hasattr(conv, "wire"):
+            try:
+                wire_after_bytes = len(json.dumps(conv.wire(), ensure_ascii=False).encode("utf-8"))
+                if wire_after_bytes >= wire_before_bytes:
+                    return 0
+            except Exception:
+                pass
+        return dropped_n
 
     def _maybe_wrap_responses_gateway(self, ep: Any) -> None:
         """Swap HexaShell's Chat Completions Gateway to `/v1/responses` when explicitly configured."""
@@ -2421,6 +2546,7 @@ class DuplexEpisodeRunner:
         prev_stdout = ""
         verify_finish_pending = False
         verify_finish_used_once = False
+        last_413_retry_turn = -1
 
         while True:
             if ep.session.over:
@@ -2805,6 +2931,7 @@ class DuplexEpisodeRunner:
                         )
                 except GatewayError as exc:
                     # Cleanly shut down any partially spawned statement executors on gateway error
+                    had_streamed_exec = bool(exec_by_idx) or bool(interceptor.saw_motion_in_cell)
                     for ex in exec_by_idx.values():
                         ex.notify_preempted(f"gateway_error:{exc.kind}")
                         ex.finish_stream(mono_now(self._clock))
@@ -2813,14 +2940,21 @@ class DuplexEpisodeRunner:
                             continue
                         return
                     exc_low = str(exc).lower()
+                    # Wave-9 Codex #2 P0-5: strictly max 1 reactive 413 retry per turn, ONLY when
+                    # zero streamed statements or physical actions executed, and ONLY if wire JSON shrunk!
                     if (
-                        "413" in exc_low
-                        or "request_body_too_large" in exc_low
-                        or "too large" in exc_low
-                        or "请求体过大" in exc_low
+                        (not had_streamed_exec)
+                        and last_413_retry_turn != ep.turns
+                        and (
+                            "413" in exc_low
+                            or "request_body_too_large" in exc_low
+                            or "too large" in exc_low
+                            or "请求体过大" in exc_low
+                        )
                     ):
                         dropped_n = self._recover_from_413_payload_too_large(ep)
                         if dropped_n > 0:
+                            last_413_retry_turn = ep.turns
                             ep.rec.event(
                                 {
                                     "kind": "robodive_v2_413_trim_retry",
@@ -3120,13 +3254,16 @@ class DuplexEpisodeRunner:
                 ep.end = "finish"
                 return
             if self.double_buffer.has_standby_or_inflight and not ep.session.over:
-                # Hard fail-closed floor (V-W4-1 + Wave-4b): NEVER commit a K=2 standby if this turn
-                # executed zero physical motion OR ran any post-motion `measure`/`find` whose 3D
-                # output K=2 never saw (pre-motion `measure()` output IS forwarded via `partial_stdout`).
+                # Hard fail-closed floor (V-W4-1 + Wave-4b + Wave-9 Codex #2 P0-1/P0-A):
+                # NEVER commit a K=2 standby if this turn executed zero physical motion, ran any
+                # post-motion `measure`/`find`, failed FrameValidityGate (`not last_frame_valid`),
+                # or saw a carry slip (`saw_runtime_slip_in_cell`).
                 effective_barrier = (
                     interceptor.saw_post_motion_barrier_in_cell
                     or (not interceptor.saw_motion_in_cell)
                     or interceptor.saw_post_motion_measure_in_cell
+                    or (not interceptor.last_frame_valid)
+                    or interceptor.saw_runtime_slip_in_cell
                 )
                 cur_fk_now = get_current_fk()
                 if (

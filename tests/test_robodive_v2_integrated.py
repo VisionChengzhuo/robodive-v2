@@ -1453,13 +1453,14 @@ def test_wave2_semicolon_ast_point_prompt_prefetch_k2_barrier_guard_and_d01_prec
         if name == "measure":
             return _FakeThing()
         if name == "state":
-            return _MockState(at=tuple(host.tcp), step=50)
+            return _MockState(at=tuple(host.tcp), step=50 + len(sent_gotos) * 5)
         if name == "image":
             return host.cur_img
         if name == "goto":
             tgt = tuple(float(v) for v in args[0])
             sent_gotos.append(tgt)
             host.tcp = list(tgt)
+            rt.runner.active_session.step = 50 + len(sent_gotos) * 5
             if len(sent_gotos) == 1:
                 host.cur_img = img_d01_8cm  # D01 bowl shifts +8.25cm right as descent finishes!
             return _MockMove(at=tgt)
@@ -1483,7 +1484,7 @@ def test_wave2_semicolon_ast_point_prompt_prefetch_k2_barrier_guard_and_d01_prec
         sys1_perception=rt.perc_bridge,
         on_before_dispatch=lambda op, a, kw, lk: rt.live_sys1_hook.on_before_dispatch(op, a, kw, host=host, commit_locked=lk),
         on_after_dispatch=lambda op, a, kw, r, lk: rt.live_sys1_hook.on_after_dispatch(
-            op, a, kw, r, host=host, sim_step=50, turn_id=3, generation=rt.runner.safety.generation, commit_locked=lk
+            op, a, kw, r, host=host, sim_step=rt.runner.active_session.step, turn_id=3, generation=rt.runner.safety.generation, commit_locked=lk
         ),
         sys0_manages_gripper_commit_lock=True,
         dispatch_lock=lock,

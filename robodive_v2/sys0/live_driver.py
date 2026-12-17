@@ -324,6 +324,7 @@ class Sys0LiveMotionHook:
         get_support_surface_z_fn: Optional[Callable[[Tuple[float, float]], Optional[float]]] = None,
         is_dynamic_motion_detected_fn: Optional[Callable[[], bool]] = None,
         get_active_anchor_fn: Optional[Callable[[str], Optional[str]]] = None,
+        get_sim_step_fn: Optional[Callable[[], int]] = None,
     ) -> None:
         self.engine = engine
         self.cfg = config if config is not None else LiveMotionHookConfig()
@@ -335,6 +336,7 @@ class Sys0LiveMotionHook:
         self._get_support_surface_z_fn = get_support_surface_z_fn
         self._is_dynamic_motion_detected_fn = is_dynamic_motion_detected_fn
         self._get_active_anchor_fn = get_active_anchor_fn
+        self._get_sim_step_fn = get_sim_step_fn
         self._pending_cell_abort_reason: Optional[str] = None
         self._episode_uid: str = uuid.uuid4().hex[:12]
         self._frame_seq: int = 0
@@ -614,6 +616,19 @@ class Sys0LiveMotionHook:
                 return int(val)
         return 0
 
+    def _current_sim_step(self, state_obj: Any = None) -> int:
+        """Read true monotonic absolute sim step (supports LIBERO `R.Status` which omits `.step`)."""
+        st_step = self._extract_step(state_obj)
+        fn_step = 0
+        if self._get_sim_step_fn is not None:
+            try:
+                val = self._get_sim_step_fn()
+                if isinstance(val, (int, float)) and val >= 0:
+                    fn_step = int(val)
+            except Exception:
+                fn_step = 0
+        return max(st_step, fn_step)
+
     @staticmethod
     def _extract_joints(state_obj: Any, arm: str) -> Optional[np.ndarray]:
         if state_obj is None:
@@ -684,7 +699,7 @@ class Sys0LiveMotionHook:
             return None
 
         at = self._sync_engine_state(state_obj, arm)
-        sim_step = self._extract_step(state_obj)
+        sim_step = self._current_sim_step(state_obj)
         ep_uid, _, g_rev, anc_id, goal_rev, _ = self.get_binding_tuple(arm, sim_step)
         fid = self._next_frame_id()
         self.stats["midmotion_rgb_polls"] += 1
@@ -1181,7 +1196,7 @@ class Sys0LiveMotionHook:
                     st0 = raw_dispatch("state", (), {})
                 cur_at = self._sync_engine_state(st0, arm)
                 cur_angles_deg = self._extract_arm_angles_deg(st0, arm)
-                sim_step_before = self._extract_step(st0)
+                sim_step_before = self._current_sim_step(st0)
                 holding_before = self._extract_holding(st0, arm)
                 sl = getattr(st0, "step_limit", None)
                 if isinstance(sl, (int, float)) and sl > 0:
@@ -1547,7 +1562,7 @@ class Sys0LiveMotionHook:
                         st_seg = raw_dispatch("state", (), {})
                     self._sync_engine_state(st_seg, arm)
                     seg_holding_after = self._extract_holding(st_seg, arm)
-                    seg_step_after = max(seg_step_after, self._extract_step(st_seg))
+                    seg_step_after = max(seg_step_after, self._current_sim_step(st_seg))
                 except Exception as exc_seg:
                     if self._is_episode_termination_exc(exc_seg):
                         raise
@@ -1697,12 +1712,13 @@ class Sys0LiveMotionHook:
                     st_after = raw_dispatch("state", (), {})
                 self._sync_engine_state(st_after, arm)
                 holding_after = self._extract_holding(st_after, arm)
-                sim_step_after = max(sim_step_after, self._extract_step(st_after))
+                sim_step_after = max(sim_step_after, self._current_sim_step(st_after))
             except Exception as exc:
                 if self._is_episode_termination_exc(exc):
                     raise
 
         # P0-2 / P0-3: ALWAYS store TRUE absolute sim step (NEVER bare `Move.steps` duration!).
+        sim_step_after = max(sim_step_after, self._current_sim_step(None))
         move_dur = int(getattr(move_obj, "steps", 0) or 0) if move_obj is not None else 0
         abs_end_step = sim_step_after if sim_step_after > 0 else (
             (sim_step_before + move_dur) if st0_present else 0
@@ -1890,7 +1906,7 @@ class Sys0LiveMotionHook:
             try:
                 with dispatch_lock:
                     st_chk = raw_dispatch("state", (), {})
-                cur_sim_step = self._extract_step(st_chk)
+                cur_sim_step = self._current_sim_step(st_chk)
                 at_chk = self._sync_engine_state(st_chk, arm)
                 ch_chk = self.engine.dual_arm.channels.get(arm)
                 is_holding_pre = bool(ch_chk.is_holding) if ch_chk is not None else False

@@ -51,6 +51,7 @@ PromptProfile = Literal[
     "w8_fast",
     "w8d_concise",
     "w8d_rd_concise",
+    "w9_concise_safe",
 ]
 SimClockMode = Literal["official_stepped", "realtime_hold_still_20hz"]
 StreamCancelMode = Literal["logical_drain", "hard_close"]
@@ -403,6 +404,11 @@ class DisturbanceEvent:
     obstacle_aabb_world: Optional[Tuple[float, float, float, float, float, float]] = None
     obstacle_provenance: str = "pure_rgb_triangulation"
     confidence: float = 1.0
+    # Wave-9 Codex #2 P0-2 provenance binding fields passed through to Sys0 `PreemptSignal.from_any`:
+    episode_uid: str = ""
+    grasp_rev: int = -1
+    goal_rev: int = -1
+    obs_step: int = -1
 
     def __post_init__(self) -> None:
         if self.obstacle_aabb_world is not None or self.kind == "sudden_obstacle":
@@ -425,6 +431,14 @@ class PreemptReceipt:
     fresh_frame_id: int = 0
     residual_goal: Optional[Mapping[str, Any]] = None
     reason: str = ""
+    # Codex #2 P0-2 immutable provenance binding fields (preserved end-to-end across Duplex <-> Sys0):
+    episode_uid: str = ""
+    arm: str = ""
+    grasp_rev: int = -1
+    anchor_id: str = ""
+    goal_rev: int = -1
+    obs_step: int = -1
+    generation: int = -1
 
     def __post_init__(self) -> None:
         _assert_no_leak_keys(self.actual_fk, context="PreemptReceipt.actual_fk")

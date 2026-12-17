@@ -1401,8 +1401,273 @@ def test_wave8c_codex_p0_store_laptop_numpy_413_and_tracker_config() -> None:
         assert forbidden not in ROBODIVE_V2_PROMPT_W8D_RD_CONCISE.lower()
     rd_g = build_robodojo_integrated_config({"robodive_prompt_profile": "w8d_rd_concise"})
     assert rd_g.prompt_profile == "w8d_rd_concise"
+    assert rd_g.to_duplex_config().enable_k2_double_buffer is False  # Wave-9 RoboDojo K=2 default OFF
     rd_g_sync = build_robodojo_integrated_config({"robodive_mode": "sync_baseline", "robodive_prompt_profile": "w8d_rd_concise"})
     assert rd_g_sync.to_duplex_config().prompt_profile == "off"
+
+
+def test_wave9_codex2_hardening_all_p0_p1() -> None:
+    """Wave-9 Codex Audit #2 regression tests covering P0-A, P0-2, P0-1(A/B/C), P0-5, P1-2,
+    effort_router LOCKED_BASE stickiness, sequential extract_cell_motion_ops, and compaction safety.
+    """
+    from types import SimpleNamespace
+    from robodive_v2.duplex.contracts import DuplexConfig, PreemptReceipt
+    from robodive_v2.duplex.double_buffer import (
+        DoubleBufferCoordinator,
+        StandbyCandidate,
+        _fk_within_tolerance,
+    )
+    from robodive_v2.duplex.effort_router import AdaptiveEffortRouter, EffortRoutingContext, RouterPhase
+    from robodive_v2.duplex.engine import (
+        DuplexDispatchInterceptor,
+        DuplexEpisodeRunner,
+        ROBODIVE_V2_PROMPT_W9_CONCISE_SAFE,
+        build_robodive_v2_harness_addendum,
+    )
+    from robodive_v2.duplex.latency_tracker import LatencyBreakdownTracker
+    from robodive_v2.duplex.responses_gateway import ResponsesApiGateway
+    from robodive_v2.duplex.safety_boundary import SafetyBoundaryController
+    from robodive_v2.duplex.stream_ast import code_has_irreversible_release, extract_cell_motion_ops
+    from robodive_v2.integrated import IntegratedConfig, RoboDiveV2Runtime, build_arg_parser, config_from_args
+
+    # 0) Wave-9 `w9_concise_safe` prompt profile: zero forbidden task/object/benchmark words
+    add_w9 = build_robodive_v2_harness_addendum(
+        prompt_profile="w9_concise_safe", enable_compound_cell_prompt=True, two_hands=False
+    )
+    assert add_w9 == ROBODIVE_V2_PROMPT_W9_CONCISE_SAFE
+    for forbidden in ("book", "caddy", "bowl", "basket", "pudding", "drawer", "mug", "libero", "robodojo", "target.ok"):
+        assert forbidden not in add_w9.lower()
+    ns_w9 = config_from_args(
+        build_arg_parser().parse_args(
+            ["--bench", "liberopro2", "--task", "t0", "--seed", "1", "--out", "/tmp/x", "--prompt-profile", "w9_concise_safe"]
+        )
+    )
+    assert ns_w9.prompt_profile == "w9_concise_safe" and ns_w9.effective_k2_double_buffer() is True
+
+    # 1) P0-A: Move.notes slip detection & unexpected holding: True->False transition (NO .dropped attr!)
+    import threading
+    cfg = DuplexConfig(enable_k2_double_buffer=True)
+    safety = SafetyBoundaryController(cfg)
+    tracker = LatencyBreakdownTracker(mode="robodive_v2", clock_mode="official_stepped")
+    tracker.start_episode()
+    mutations: List[Tuple[str, str]] = []
+    fk_state = {"holding": True, "at": (0.2, 0.0, 0.3)}
+
+    def _raw_slip_dispatch(op: str, args: tuple, kwargs: dict):
+        if op == "goto":
+            fk_state["holding"] = False
+            return SimpleNamespace(
+                reached=True,
+                blocked=False,
+                notes=["the fingers closed fully: what they held slipped out - look where it went"],
+            )
+        return "ok"
+
+    ic = DuplexDispatchInterceptor(
+        _raw_slip_dispatch,
+        config=cfg,
+        safety=safety,
+        tracker=tracker,
+        get_current_fk=lambda: dict(fk_state),
+        on_runtime_state_mutation=lambda kind, arm: mutations.append((kind, arm)),
+    )
+    ic.dispatch("goto", ((0.3, 0.0, 0.3),), {})
+    assert ic.saw_runtime_slip_in_cell is True
+    assert ic.last_motion_clean is False
+    assert ic.last_turn_hard_anomaly is True
+    assert ic.last_slip_abort_reason is not None and "carry_slip_detected" in ic.last_slip_abort_reason
+    assert ("slip", "single") in mutations
+
+    # Intentional release (`goto(..., grip='open')`) must NOT falsely fire carry_slip_detected
+    ic.reset_cell_flags()
+    fk_state["holding"] = True
+
+    def _raw_rel_dispatch(op: str, args: tuple, kwargs: dict):
+        fk_state["holding"] = False
+        return SimpleNamespace(reached=True, blocked=False, notes=[])
+
+    ic._raw_dispatch = _raw_rel_dispatch
+    ic.dispatch("goto", ((0.3, 0.0, 0.3),), {"grip": "open"})
+    assert ic.saw_runtime_slip_in_cell is False
+    assert ic.saw_runtime_release_in_cell is True
+
+    # 2) P0-1 (A): holding-only `arms` dict MUST NOT bypass top-level `at` 30cm mismatch!
+    ok_fk, why_fk = _fk_within_tolerance(
+        {"at": (0.10, 0.00, 0.20), "holding": True, "arms": {"left": {"holding": True}}},
+        {"at": (0.40, 0.00, 0.20), "holding": True, "arms": {"left": {"at": (0.40, 0.00, 0.20), "holding": True}}},
+        pos_tol_m=0.05,
+        rot_tol_deg=15.0,
+    )
+    assert ok_fk is False and "fk_pos_drift" in why_fk
+    ok_miss, why_miss = _fk_within_tolerance(
+        {"at": (0.10, 0.00, 0.20)},
+        {"holding": False},
+        pos_tol_m=0.05,
+        rot_tol_deg=15.0,
+    )
+    assert ok_miss is False and why_miss == "missing_actual_fk_pos"
+
+    # 3) P0-1 (B): `grip='opened'`, numeric `0.08` (> 0.05), and `arc(..., grip=...)` ALL caught!
+    for op_name, args_t, kw_d in (
+        ("gripper", ("opened",), {}),
+        ("gripper", (0.08,), {}),
+        ("goto", ((0.2, 0.0, 0.2),), {"grip": "opened"}),
+        ("goto", ((0.2, 0.0, 0.2),), {"grip": 0.08}),
+        ("arc", (), {"grip": "open"}),
+        ("arc", (), {"grip": 0.10}),
+    ):
+        has_open, _has_close, _arm = DuplexDispatchInterceptor._classify_runtime_grip_ops(op_name, args_t, kw_d)
+        assert has_open is True, f"Missed open for {(op_name, args_t, kw_d)}"
+    assert code_has_irreversible_release("robot.gripper('opened')") is True
+    assert code_has_irreversible_release("robot.gripper(0.08)") is True
+    assert code_has_irreversible_release("robot.arc(via=(0.1,0,0.2), to=(0.2,0,0.2), grip='open')") is True
+    assert code_has_irreversible_release("robot.goto((0.2,0,0.2), grip=0.04)") is False
+
+    # 4) Effort Router: `LOCKED_BASE` must NEVER demote back to `BASE_WARM` on a later hard anomaly!
+    er = AdaptiveEffortRouter(mode="adaptive_v2_safe", base_effort="xhigh")
+    er.select_effort(EffortRoutingContext(turn_index=1, verify_finish_escalation=True))
+    assert er._phase == RouterPhase.LOCKED_BASE
+    er.select_effort(EffortRoutingContext(turn_index=2, prev_hard_anomaly=True))
+    assert er._phase == RouterPhase.LOCKED_BASE
+
+    # 5) Sequential `extract_cell_motion_ops`: reassigned variables evaluate in execution order,
+    #    and unresolvable/dynamic motion calls fail closed (`return []`)!
+    ops_seq = extract_cell_motion_ops(
+        "p = (0.9, 0.0, 0.2)\nrobot.goto(p)\np = (0.4, 0.0, 0.2)\nrobot.goto(p)\n"
+    )
+    assert len(ops_seq) == 2
+    assert ops_seq[0]["xyz"] == (0.9, 0.0, 0.2)
+    assert ops_seq[1]["xyz"] == (0.4, 0.0, 0.2)
+    assert extract_cell_motion_ops("p = (0.4, 0.0, 0.2)\np = dynamic_fn()\nrobot.goto(p)\n") == []
+    assert extract_cell_motion_ops("robot.goto((0.4, 0.0, 0.2))\nrobot.goto(unknown_var)\n") == []
+
+    # 6) P0-2: Production-path `RoboDiveV2Runtime._on_live_preempt` & `_consume_pending_live_receipt`
+    #    populate full provenance & reject missing/mismatched arm, anchor_id, episode_uid, or grasp_rev!
+    rt = RoboDiveV2Runtime(IntegratedConfig(benchmark="liberopro2", mode="robodive_v2"))
+    try:
+        # Arm a synthetic track so has_active_track() and _get_active_anchor_id() are live
+        rt.live_sys1_hook._ckpt_track_meta = {"anchor_id": "target_A", "active": True}
+        rt.motion_monitor._target = SimpleNamespace(anchor_id="target_A")
+        sig = SimpleNamespace(
+            kind="target_moved",
+            arm="single",
+            frame_id=5,
+            sim_step=12,
+            generation=rt.runner.safety.generation,
+            mono_ts=time.monotonic(),
+            anchor_id="target_A",
+            displacement_m=0.05,
+            delta_xyz_m=(0.05, 0.0, 0.0),
+            new_target_xyz=None,
+            occluded=False,
+            obstacle_aabb_world=None,
+            obstacle_provenance="pure_rgb_triangulation",
+            confidence=0.95,
+        )
+        rec = rt._on_live_preempt(sig)
+        assert rec is not None and rec.accepted is True
+        assert rec.episode_uid == rt.live_sys0_hook._episode_uid and rec.episode_uid != ""
+        assert rec.arm == "single" and rec.anchor_id == "target_A"
+        assert rec.grasp_rev == 0 and rec.goal_rev == 0 and rec.obs_step == 12
+        # Wrong arm rejected fail-closed:
+        assert rt._consume_pending_live_receipt(arm="right") is None
+        # Re-insert and verify wrong anchor_id rejected fail-closed:
+        rt._pending_pre_commit_receipts["single"] = (rec, time.monotonic())
+        rt.live_sys1_hook._ckpt_track_meta = {"anchor_id": "target_B", "active": True}
+        assert rt._consume_pending_live_receipt(arm="single") is None
+        # Matching anchor & arm succeeds:
+        rt.live_sys1_hook._ckpt_track_meta = {"anchor_id": "target_A", "active": True}
+        rt._pending_pre_commit_receipts["single"] = (rec, time.monotonic())
+        popped = rt._consume_pending_live_receipt(arm="single")
+        assert popped is not None and popped.anchor_id == "target_A" and popped.episode_uid == rec.episode_uid
+        # Empty/unpopulated provenance receipt rejected fail-closed:
+        bare = PreemptReceipt(accepted=True, action_taken="hot_swap", deferred_commit_lock=False, preempt_latency_ms=0.2)
+        rt._pending_pre_commit_receipts["single"] = (bare, time.monotonic())
+        assert rt._consume_pending_live_receipt(arm="single") is None
+    finally:
+        rt.close()
+
+    # 7) P1-2: DoubleBuffer timeout cancels inflight cancel_ev and records k2_discard waste!
+    db = DoubleBufferCoordinator(cfg, safety, tracker)
+    try:
+        cancel_seen = [False]
+        gate_ev = threading.Event()
+
+        def _slow_planner(_msgs, _fk, _fb, cancel_ev):
+            gate_ev.wait(timeout=1.0)
+            cancel_seen[0] = cancel_ev.is_set()
+            return None
+
+        ok_sp, _ = db.spawn_standby(
+            planner_fn=_slow_planner,
+            messages_snapshot=[{"role": "user", "content": "hi"}],
+            predicted_start_fk={"at": (0.2, 0.0, 0.2)},
+            remaining_est_s=10.0,
+            progress_frac=0.2,
+        )
+        assert ok_sp is True
+        dec_to = db.await_and_validate_swap({"at": (0.2, 0.0, 0.2)}, cell_ok=True, timeout_s=0.05)
+        gate_ev.set()
+        time.sleep(0.05)
+        assert dec_to.accepted is False and dec_to.reason == "standby_wait_timeout_or_error"
+        assert cancel_seen[0] is True
+        assert tracker.finalize().k2_standby_discards >= 1
+    finally:
+        db.close()
+
+    # 8) ResponsesApiGateway clears stale `_preserved_outputs` if conversation compacted (shrank)!
+    rgw = ResponsesApiGateway(
+        base_url="http://127.0.0.1:9/v1",
+        api_key="test",
+        model="gpt-6.2-astra",
+        preserve_reasoning_output=True,
+    )
+    try:
+        rgw.record_assistant_output(0, [{"type": "reasoning", "id": "rs_0", "encrypted_content": "abc"}])
+        rgw.record_assistant_output(1, [{"type": "reasoning", "id": "rs_1", "encrypted_content": "def"}])
+        rgw.body(
+            [
+                {"role": "user", "content": "u0"},
+                {"role": "assistant", "content": "a0"},
+                {"role": "user", "content": "u1"},
+                {"role": "assistant", "content": "a1"},
+            ],
+            [],
+        )
+        assert len(rgw._preserved_outputs) == 2
+        # Simulate compaction shrinking assistant turns from 2 -> 1
+        rgw.body([{"role": "user", "content": "summary"}, {"role": "assistant", "content": "a_new"}], [])
+        assert len(rgw._preserved_outputs) == 0
+    finally:
+        rgw.close()
+
+    # 9) P0-5: `_recover_from_413_payload_too_large` verifies actual serialized wire JSON shrunk!
+    class _FakeConvNoShrink:
+        bytes_max = 4_000_000
+        def live_counts(self):
+            return (10, 3_000_000)
+        def wire(self):
+            return [{"role": "user", "content": "x" * 1000}]
+        def trim(self):
+            return [1]  # pretends it dropped an image, but wire() didn't shrink!
+
+    ep_no_shrink = SimpleNamespace(conv=_FakeConvNoShrink())
+    assert DuplexEpisodeRunner._recover_from_413_payload_too_large(ep_no_shrink) == 0
+
+    class _FakeConvShrink:
+        bytes_max = 4_000_000
+        trimmed = False
+        def live_counts(self):
+            return (10, 3_000_000)
+        def wire(self):
+            return [{"role": "user", "content": "x" * (200 if self.trimmed else 2000)}]
+        def trim(self):
+            self.trimmed = True
+            return [1, 2]
+
+    ep_shrink = SimpleNamespace(conv=_FakeConvShrink())
+    assert DuplexEpisodeRunner._recover_from_413_payload_too_large(ep_shrink) == 2
+
 
 
 

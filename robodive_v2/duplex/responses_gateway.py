@@ -386,6 +386,7 @@ class ResponsesApiGateway(Gateway):
         self.preserve_reasoning_output = bool(preserve_reasoning_output)
         self._preserved_outputs: Dict[int, List[Dict[str, Any]]] = {}
         self._stripped_reasoning_ids: set[str] = set()
+        self._last_assistant_count: int = 0
 
     @classmethod
     def from_hexashell_gateway(
@@ -493,6 +494,16 @@ class ResponsesApiGateway(Gateway):
         tools: List[Dict[str, Any]],
         tool_choice: str = "auto",
     ) -> Dict[str, Any]:
+        # Wave-9 compaction guard: if conversation history was compacted (assistant count shrank),
+        # clear stale ordinal `_preserved_outputs` so old reasoning items are never replayed onto
+        # wrong post-compaction assistant turns.
+        cur_a_count = sum(1 for m in messages if isinstance(m, Mapping) and m.get("role") == "assistant")
+        if cur_a_count < self._last_assistant_count:
+            self._preserved_outputs.clear()
+        elif self._preserved_outputs:
+            for k in [k for k in self._preserved_outputs if k >= cur_a_count]:
+                self._preserved_outputs.pop(k, None)
+        self._last_assistant_count = cur_a_count
         instructions, input_items = chat_messages_to_responses_input(
             messages,
             preserved_outputs=(self._preserved_outputs if self.preserve_reasoning_output else None),

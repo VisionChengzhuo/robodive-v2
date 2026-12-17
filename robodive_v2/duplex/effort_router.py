@@ -295,6 +295,10 @@ class AdaptiveEffortRouter:
     def _escalate_v2(self, reason: str, *, lock_episode: bool = False) -> EffortDecision:
         self._clean_streak = 0
         self._short_code_streak = 0
+        if self._phase == RouterPhase.LOCKED_BASE:
+            # Wave-9 Codex #2 fix: LOCKED_BASE is permanently sticky for the remainder of the episode;
+            # a later hard anomaly must NEVER demote LOCKED_BASE back to BASE_WARM!
+            return EffortDecision(effort=self.base_effort, reason=reason, escalated=True)
         if self._phase == RouterPhase.CRUISE_DOWN:
             self._backoff_stage += 1
         max_stage = 6 if self.base_effort == "xhigh" else 3

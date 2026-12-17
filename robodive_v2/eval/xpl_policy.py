@@ -67,7 +67,7 @@ def build_robodojo_integrated_config(cfg: Mapping[str, Any] | None = None) -> In
         raise ValueError(f"Invalid ROBODIVE_MOTION_PROFILE={motion_prof!r}")
 
     prompt_profile = str(_env_or_cfg(raw, "prompt_profile", "w5b_sweet")).strip().lower()
-    if prompt_profile not in ("off", "arm_a", "arm_b", "arm_c", "w4b_safe", "w4b_fast", "w5_light", "w5_med", "w5_safe", "w5_fast", "w5b_sweet", "w5b_gold", "w6b_gold", "w8_fast", "w8d_concise", "w8d_rd_concise"):
+    if prompt_profile not in ("off", "arm_a", "arm_b", "arm_c", "w4b_safe", "w4b_fast", "w5_light", "w5_med", "w5_safe", "w5_fast", "w5b_sweet", "w5b_gold", "w6b_gold", "w8_fast", "w8d_concise", "w8d_rd_concise", "w9_concise_safe"):
         raise ValueError(f"Invalid ROBODIVE_PROMPT_PROFILE={prompt_profile!r}")
     eff_mode_raw = str(_env_or_cfg(raw, "effort_routing_mode", _env_or_cfg(raw, "adaptive_effort", "fixed"))).strip().lower()
     if eff_mode_raw == "off":
@@ -97,7 +97,9 @@ def build_robodojo_integrated_config(cfg: Mapping[str, Any] | None = None) -> In
         eval_tier_tag=str(_env_or_cfg(raw, "eval_tier_tag", "") or ""),
         enable_stream_ast_dispatch=_as_bool(_env_or_cfg(raw, "enable_stream_ast_dispatch", True), True),
         enable_speculative_prefetch=_as_bool(_env_or_cfg(raw, "enable_speculative_prefetch", True), True),
-        enable_k2_double_buffer=_as_bool(_env_or_cfg(raw, "enable_k2_double_buffer", True), True),
+        # Wave-9: RoboDojo K=2 defaults OFF (empirically net-negative tail wait on long xhigh turns;
+        # explicitly opt-in via ROBODIVE_ENABLE_K2_DOUBLE_BUFFER=1 if needed).
+        enable_k2_double_buffer=_as_bool(_env_or_cfg(raw, "enable_k2_double_buffer", False), False),
         enable_commit_lock_barrier=_as_bool(_env_or_cfg(raw, "enable_commit_lock_barrier", True), True),
         enable_compound_cell_prompt=enable_compound,
         enable_hysteresis_vision_window=enable_hysteresis,
