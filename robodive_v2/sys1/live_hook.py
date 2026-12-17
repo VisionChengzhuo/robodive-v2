@@ -154,6 +154,67 @@ def _extract_host_lag_steps(host: Any) -> int:
     return 0
 
 
+def _extract_host_all_arms_fk(host: Any) -> Dict[str, Dict[str, Any]]:
+    """Extract per-arm `(pos_xyz, rot_3x3, gripper)` FK snapshot for BOTH single-arm and bimanual hosts."""
+    out: Dict[str, Dict[str, Any]] = {}
+    if host is None:
+        return out
+    try:
+        snap = getattr(host, "snap", None)
+        arms = getattr(snap, "arms", None) if snap is not None else None
+        if isinstance(arms, Mapping) and arms:
+            for name, arm_r in arms.items():
+                rec: Dict[str, Any] = {}
+                fl = getattr(arm_r, "flange", None)
+                if fl is not None:
+                    arr = np.asarray(fl, dtype=np.float64)
+                    if arr.shape == (4, 4):
+                        rec["pos"] = (float(arr[0, 3]), float(arr[1, 3]), float(arr[2, 3]))
+                        rec["rot"] = arr[:3, :3].copy()
+                for g_attr in ("gripper", "grip", "width", "opening"):
+                    gv = getattr(arm_r, g_attr, None)
+                    if gv is not None and math.isfinite(float(gv)):
+                        rec["grip"] = float(gv)
+                        break
+                if rec:
+                    out[str(name)] = rec
+            if out:
+                return out
+        # Single-arm LIBERO / ArmHost fallback
+        rec_s: Dict[str, Any] = {}
+        if hasattr(host, "_tcp") and callable(host._tcp):
+            arr = np.asarray(host._tcp(), dtype=np.float64)
+            if arr.shape == (4, 4):
+                rec_s["pos"] = (float(arr[0, 3]), float(arr[1, 3]), float(arr[2, 3]))
+                rec_s["rot"] = arr[:3, :3].copy()
+        sim_obj = getattr(host, "sim", None)
+        prop_fn = getattr(sim_obj, "proprio", None) if sim_obj is not None else getattr(host, "proprio", None)
+        if callable(prop_fn):
+            prop = prop_fn()
+            if isinstance(prop, Mapping) and prop.get("width") is not None:
+                rec_s["grip"] = float(prop["width"])
+        elif hasattr(host, "gripper_width") and callable(host.gripper_width):
+            rec_s["grip"] = float(host.gripper_width())
+        if rec_s:
+            out["single"] = rec_s
+    except Exception:
+        pass
+    return out
+
+
+def _rot_geodesic_deg(r_a: Any, r_b: Any) -> float:
+    if r_a is None or r_b is None:
+        return 0.0
+    try:
+        ra = np.asarray(r_a, dtype=np.float64).reshape(3, 3)
+        rb = np.asarray(r_b, dtype=np.float64).reshape(3, 3)
+        tr = float(np.trace(ra.T @ rb))
+        cos_a = max(-1.0, min(1.0, 0.5 * (tr - 1.0)))
+        return math.degrees(math.acos(cos_a))
+    except Exception:
+        return 0.0
+
+
 def _extract_goto_xyz_and_arm(args: tuple, kwargs: dict, default_arm: ArmName) -> Tuple[Optional[Tuple[float, float, float]], ArmName]:
     arm: ArmName = default_arm
     xyz = kwargs.get("xyz")
@@ -417,8 +478,15 @@ class LiveSimSys1Hook:
         *,
         visual_l1_eps: float = 0.004,
         tcp_delta_eps_m: float = 0.004,
+        rot_delta_eps_deg: float = 2.0,
+        grip_delta_eps: float = 0.03,
     ) -> Tuple[bool, str]:
-        """<0.5ms off-robot pure-RGB check for single-step `NO EFFECT` factual feedback (0 bytes on progress)."""
+        """<0.5ms off-robot pure-RGB + full-arm FK check for single-step `NO EFFECT` feedback (0 bytes on progress).
+
+        Checks ALL arms (left + right on bimanual hosts) for translation (`>4mm`), SO(3) wrist
+        rotation (`>2 deg`), or gripper opening/width change (`>0.03`) so pure gripper open/close,
+        in-place wrist turns, and right-arm motions NEVER false-trigger `[obs] NO EFFECT`.
+        """
         with self._lock:
             before_env = self._cell_before_frame
             outage = self._last_sensor_outage
@@ -438,14 +506,38 @@ class LiveSimSys1Hook:
             elif robot_mask is not None:
                 excl = np.asarray(robot_mask, dtype=bool)
             vis_l1 = compute_rgb_delta_l1(before_rgb, rgb, exclude_mask=excl)
-            tcp_prev = before_env.fk_state.get("tcp_xyz")
-            tcp_delta = 0.0
-            if tcp_prev is not None and tcp_xyz is not None and len(tcp_prev) >= 3 and len(tcp_xyz) >= 3:
-                tcp_delta = math.dist(
-                    (float(tcp_prev[0]), float(tcp_prev[1]), float(tcp_prev[2])),
-                    (float(tcp_xyz[0]), float(tcp_xyz[1]), float(tcp_xyz[2])),
-                )
-            if vis_l1 <= float(visual_l1_eps) and tcp_delta <= float(tcp_delta_eps_m):
+
+            # Check max physical motion across ALL arms (translation, SO(3) rotation, gripper width)
+            max_tcp_delta = 0.0
+            max_rot_deg = 0.0
+            max_grip_delta = 0.0
+            prev_arms = before_env.fk_state.get("arms_fk")
+            curr_arms = _extract_host_all_arms_fk(host)
+            if isinstance(prev_arms, Mapping) and curr_arms:
+                for aname, c_rec in curr_arms.items():
+                    p_rec = prev_arms.get(aname)
+                    if not isinstance(p_rec, Mapping):
+                        continue
+                    if p_rec.get("pos") is not None and c_rec.get("pos") is not None:
+                        max_tcp_delta = max(max_tcp_delta, math.dist(p_rec["pos"], c_rec["pos"]))
+                    if p_rec.get("rot") is not None and c_rec.get("rot") is not None:
+                        max_rot_deg = max(max_rot_deg, _rot_geodesic_deg(p_rec["rot"], c_rec["rot"]))
+                    if p_rec.get("grip") is not None and c_rec.get("grip") is not None:
+                        max_grip_delta = max(max_grip_delta, abs(float(c_rec["grip"]) - float(p_rec["grip"])))
+            else:
+                tcp_prev = before_env.fk_state.get("tcp_xyz")
+                if tcp_prev is not None and tcp_xyz is not None and len(tcp_prev) >= 3 and len(tcp_xyz) >= 3:
+                    max_tcp_delta = math.dist(
+                        (float(tcp_prev[0]), float(tcp_prev[1]), float(tcp_prev[2])),
+                        (float(tcp_xyz[0]), float(tcp_xyz[1]), float(tcp_xyz[2])),
+                    )
+
+            if (
+                vis_l1 <= float(visual_l1_eps)
+                and max_tcp_delta <= float(tcp_delta_eps_m)
+                and max_rot_deg <= float(rot_delta_eps_deg)
+                and max_grip_delta <= float(grip_delta_eps)
+            ):
                 with self._lock:
                     self._telemetry["no_effect_notes"] += 1
                     self._turn_visual_anomaly_reason = "no_effect"
@@ -503,11 +595,15 @@ class LiveSimSys1Hook:
             with self._lock:
                 if self._cell_before_frame is None:
                     self._frame_seq += 1
+                    arms_fk = _extract_host_all_arms_fk(host)
+                    fk_d: Dict[str, Any] = {"tcp_xyz": tcp_xyz} if tcp_xyz is not None else {}
+                    if arms_fk:
+                        fk_d["arms_fk"] = arms_fk
                     self._cell_before_frame = FrameEnvelope(
                         frame_id=self._frame_seq,
                         mono_ts=time.monotonic(),
                         rgb_by_cam={cam: rgb.copy()},
-                        fk_state={"tcp_xyz": tcp_xyz} if tcp_xyz is not None else {},
+                        fk_state=fk_d,
                         robot_masks_by_cam={cam: robot_mask.copy()} if robot_mask is not None else {},
                         is_heartbeat=False,
                     )
@@ -904,6 +1000,10 @@ class LiveSimSys1Hook:
         if cam is None or rgb is None:
             return None
         self.motion_monitor.validity_gate.check(cam, rgb, robot_mask=rm, tcp_xyz=tcp_xyz, is_heartbeat=False)
+        arms_fk = _extract_host_all_arms_fk(host)
+        fk_d: Dict[str, Any] = {"tcp_xyz": tcp_xyz} if tcp_xyz is not None else {}
+        if arms_fk:
+            fk_d["arms_fk"] = arms_fk
         with self._lock:
             self._frame_seq = max(self._frame_seq + 1, int(sim_step))
             env = FrameEnvelope(
@@ -913,7 +1013,7 @@ class LiveSimSys1Hook:
                 turn_id=int(turn_id),
                 generation=int(generation),
                 rgb_by_cam={cam: rgb.copy()},
-                fk_state={"tcp_xyz": tcp_xyz} if tcp_xyz is not None else {},
+                fk_state=fk_d,
                 robot_masks_by_cam={cam: rm.copy()} if rm is not None else {},
                 is_heartbeat=False,
             )
