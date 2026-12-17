@@ -23,7 +23,7 @@ from typing import Any, Callable, Dict, Mapping, Optional, Sequence, Tuple
 import numpy as np
 
 from .motion_monitor import FrameValidityReport, PureRGBMotionMonitor
-from .types import ArmName, FrameEnvelope, PreemptSignal
+from .types import ActionCandidate, ArmName, FrameEnvelope, JevVerdict, PreemptSignal, SubgoalVerifyRequest
 
 
 def _extract_host_pure_rgb(
@@ -143,12 +143,14 @@ class LiveSimSys1Hook:
         motion_monitor: PureRGBMotionMonitor,
         perception_facade: Any = None,
         *,
+        sys1_verifier: Any = None,
         on_preempt: Optional[Callable[[PreemptSignal], Any]] = None,
         benchmark: str = "liberopro2",
         enable_motion_monitor: bool = True,
     ) -> None:
         self.motion_monitor = motion_monitor
         self.perception_facade = perception_facade
+        self.sys1_verifier = sys1_verifier
         self.on_preempt = on_preempt
         self.benchmark = str(benchmark or "liberopro2").strip().lower()
         self.enable_motion_monitor = bool(enable_motion_monitor)
@@ -158,6 +160,7 @@ class LiveSimSys1Hook:
         self._measured_targets: Dict[str, Dict[str, Any]] = {}
         self._frame_seq: int = 0
         self._pending_preempt: Optional[PreemptSignal] = None
+        self._cell_before_frame: Optional[FrameEnvelope] = None
         self._telemetry: Dict[str, int] = {
             "thing_cache_recorded": 0,
             "tracks_armed": 0,
@@ -167,6 +170,11 @@ class LiveSimSys1Hook:
             "d10_frozen": 0,
             "d07_viewpoint": 0,
             "preempt_emitted": 0,
+            "jev_k2_checks": 0,
+            "jev_k2_swaps_approved": 0,
+            "jev_k2_fallbacks": 0,
+            "pre_descend_shots": 0,
+            "pre_descend_applied": 0,
             "hook_errors": 0,
         }
 
@@ -175,6 +183,7 @@ class LiveSimSys1Hook:
             self._measured_targets.clear()
             self._frame_seq = 0
             self._pending_preempt = None
+            self._cell_before_frame = None
             for k in self._telemetry:
                 self._telemetry[k] = 0
         self.motion_monitor.reset()
@@ -228,6 +237,17 @@ class LiveSimSys1Hook:
             cam, rgb, camera, robot_mask, tcp_xyz = _extract_host_pure_rgb(host, self._preferred_cams)
             if cam is None or rgb is None or camera is None:
                 return
+            # Preserve pre-action non-heartbeat frame for Wave-2b JEV K=2 verification
+            with self._lock:
+                if self._cell_before_frame is None:
+                    self._frame_seq += 1
+                    self._cell_before_frame = FrameEnvelope(
+                        frame_id=self._frame_seq,
+                        mono_ts=time.monotonic(),
+                        rgb_by_cam={cam: rgb.copy()},
+                        fk_state={"tcp_xyz": tcp_xyz} if tcp_xyz is not None else {},
+                        is_heartbeat=False,
+                    )
             # Match nearest measured target within 12cm XY of goto target (object-agnostic!)
             matched = None
             best_d = 0.12
@@ -385,6 +405,181 @@ class LiveSimSys1Hook:
             if self.on_preempt is not None:
                 self.on_preempt(sig)
         return val_rep, sig
+
+    def capture_cell_before_frame(
+        self,
+        host: Any,
+        *,
+        sim_step: int = 0,
+        turn_id: int = 0,
+        generation: int = 0,
+    ) -> Optional[FrameEnvelope]:
+        """Capture a clean non-heartbeat pre-action pure-RGB frame at the start of a cell."""
+        cam, rgb, _camera, _rm, tcp_xyz = _extract_host_pure_rgb(host, self._preferred_cams)
+        if cam is None or rgb is None:
+            return None
+        with self._lock:
+            self._frame_seq = max(self._frame_seq + 1, int(sim_step))
+            env = FrameEnvelope(
+                frame_id=self._frame_seq,
+                mono_ts=time.monotonic(),
+                sim_step=int(sim_step),
+                turn_id=int(turn_id),
+                generation=int(generation),
+                rgb_by_cam={cam: rgb.copy()},
+                fk_state={"tcp_xyz": tcp_xyz} if tcp_xyz is not None else {},
+                is_heartbeat=False,
+            )
+            self._cell_before_frame = env
+            return env
+
+    def verify_k2_standby_with_jev(
+        self,
+        host: Any,
+        *,
+        subgoal_desc: str,
+        holding_now: Optional[bool] = None,
+        verify_mode: str = "subgoal_verify",
+        sim_step: int = 0,
+        turn_id: int = 0,
+        generation: int = 0,
+        candidates: Sequence[ActionCandidate] = (),
+        budget_s: Optional[float] = None,
+    ) -> Tuple[bool, Optional[JevVerdict]]:
+        """Wave-2b modular A/B gate: verify K=2 optimistic continuation with 0% FPR JEV `silent_finish`.
+
+        Strictly OFF unless `--enable-jev` is enabled (`sys1_verifier.config.enable_silent_finish=True`).
+        Enforces asymmetric authority (ZERO hard veto): returns `(True, verdict)` ONLY on high-conf
+        `silent_finish`; on timeout/abstain/diverge/invalid/corrupted frame returns `(False, verdict)`
+        so Duplex discards K=2 standby cleanly and falls back to normal System-2 `look()`.
+        """
+        v = self.sys1_verifier
+        if v is None or not getattr(v.config, "enable_silent_finish", False):
+            return False, None
+        if v.config.normalized_backend() == "disabled":
+            return False, None
+        try:
+            cam, rgb, _camera, robot_mask, tcp_xyz = _extract_host_pure_rgb(host, self._preferred_cams)
+            if cam is None or rgb is None:
+                return False, None
+            # Reject corrupted frames (D07–D11) before calling JEV
+            val_rep = self.motion_monitor.validity_gate.check(
+                cam, rgb, robot_mask=robot_mask, tcp_xyz=tcp_xyz, is_heartbeat=False
+            )
+            if not val_rep.valid:
+                with self._lock:
+                    self._telemetry["jev_k2_fallbacks"] += 1
+                return False, None
+
+            with self._lock:
+                self._frame_seq = max(self._frame_seq + 1, int(sim_step))
+                fid = self._frame_seq
+                before_env = self._cell_before_frame
+                self._cell_before_frame = None
+
+            rgb_by_cam = {cam: rgb}
+            # Attach wrist camera if available (pure RGB only) for close-up grasp/place confirmation
+            wrist_cams = ("wrist",) if self.benchmark == "liberopro2" else ("left_wrist", "right_wrist")
+            w_cam, w_rgb, _, _, _ = _extract_host_pure_rgb(host, wrist_cams)
+            if w_cam is not None and w_rgb is not None and w_cam not in rgb_by_cam:
+                rgb_by_cam[w_cam] = w_rgb
+
+            after_env = FrameEnvelope(
+                frame_id=fid,
+                mono_ts=time.monotonic(),
+                sim_step=int(sim_step),
+                turn_id=int(turn_id),
+                generation=int(generation),
+                rgb_by_cam=rgb_by_cam,
+                fk_state={"tcp_xyz": tcp_xyz} if tcp_xyz is not None else {},
+                is_heartbeat=False,
+            )
+            metrics: Dict[str, Any] = {"verify_mode": str(verify_mode)}
+            if holding_now is not None:
+                metrics["holding_now"] = bool(holding_now)
+            req = SubgoalVerifyRequest(
+                req_id=f"k2_jev_{turn_id}_{fid}",
+                turn_id=int(turn_id),
+                step_id=str(sim_step),
+                generation=int(generation),
+                frame_id=fid,
+                mono_ts=after_env.mono_ts,
+                subgoal=str(subgoal_desc or "confirm subgoal completed"),
+                kind=str(verify_mode or "subgoal_verify"),
+                before_frame=before_env,
+                after_frame=after_env,
+                metrics=metrics,
+                candidates=tuple(candidates),
+                budget_s=budget_s,
+            )
+            with self._lock:
+                self._telemetry["jev_k2_checks"] += 1
+            verdict = v.verify_subgoal_sync(req)
+            approved = bool(verdict.silent_finish and verdict.status == "pass" and not verdict.stale_discarded)
+            with self._lock:
+                if approved:
+                    self._telemetry["jev_k2_swaps_approved"] += 1
+                else:
+                    self._telemetry["jev_k2_fallbacks"] += 1
+            return approved, verdict
+        except Exception:
+            with self._lock:
+                self._telemetry["hook_errors"] += 1
+                self._telemetry["jev_k2_fallbacks"] += 1
+            return False, None
+
+    def maybe_run_pre_descend(
+        self,
+        host: Any,
+        *,
+        grasp_id: str,
+        planned_xyz: Sequence[float],
+        target_z_top: float,
+        arm: Optional[str] = None,
+        ref_lab_color: Optional[Sequence[float]] = None,
+        commit_locked: bool = False,
+    ) -> Optional[Any]:
+        """Wave-2b modular A/B hook: strictly 1-shot pre-descend wrist top-down XY refinement (~20ms CPU).
+
+        OFF by default unless `--enable-pre-descend` (`enable_pre_descend_refinement=True`).
+        Pure wrist RGB + FK Camera + `RobotPixels` only; zero sim depth, zero continuous IBVS.
+        """
+        pf = self.perception_facade
+        if pf is None or commit_locked:
+            return None
+        if not getattr(getattr(pf, "config", None), "enable_pre_descend_refinement", False):
+            return None
+        try:
+            arm_l = str(arm or self._default_arm).strip().lower()
+            if self.benchmark == "liberopro2":
+                wrist_cams: Tuple[str, ...] = ("wrist",)
+            elif arm_l == "right":
+                wrist_cams = ("right_wrist", "wrist")
+            else:
+                wrist_cams = ("left_wrist", "wrist")
+            w_cam, w_rgb, w_camera, w_rmask, _ = _extract_host_pure_rgb(host, wrist_cams)
+            if w_cam is None or w_rgb is None or w_camera is None:
+                return None
+            with self._lock:
+                self._telemetry["pre_descend_shots"] += 1
+            res = pf.run_pre_descend_refinement(
+                grasp_id=str(grasp_id),
+                wrist_rgb=w_rgb,
+                wrist_camera=w_camera,
+                planned_xyz=planned_xyz,
+                target_z_top=float(target_z_top),
+                robot_mask=w_rmask,
+                ref_lab_color=ref_lab_color,
+                commit_locked=commit_locked,
+            )
+            if res is not None and bool(getattr(res, "applied", False)):
+                with self._lock:
+                    self._telemetry["pre_descend_applied"] += 1
+            return res
+        except Exception:
+            with self._lock:
+                self._telemetry["hook_errors"] += 1
+            return None
 
     def telemetry_snapshot(self) -> Dict[str, int]:
         with self._lock:

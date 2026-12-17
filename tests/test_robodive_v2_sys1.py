@@ -514,4 +514,108 @@ def test_live_hook_tall_object_zero_parallax_and_unarmed_validity_and_monochrome
     assert hook.has_active_track() is False
 
 
+def test_wave2b_live_hook_jev_k2_gate_and_one_shot_pre_descend():
+    from types import SimpleNamespace
+    from robodive_v2.perception import PerceptionConfig, RoboDivePerceptionFacade
+
+    # Top-down wrist camera at (0, 0, 0.30) looking straight down at z=0.05
+    pose_gl = np.eye(4)
+    pose_gl[:3, 3] = [0.0, 0.0, 0.30]
+    w_cam = Camera("wrist", focal=320.0, pose=pose_gl, width=320, height=240)
+    h_cam = Camera("agentview", focal=320.0, pose=pose_gl, width=320, height=240)
+
+    def _wrist_scene(ox_m: float, oy_m: float) -> np.ndarray:
+        im = np.full((240, 320, 3), 130, dtype=np.uint8)
+        im[:30, :] = (70, 75, 80)
+        px = w_cam.pixel((ox_m, oy_m, 0.05))
+        u, v = int(round(px[0])), int(round(px[1]))
+        cv2.circle(im, (u, v), 28, (220, 45, 45), -1)
+        return im
+
+    class _DualViewHost:
+        def __init__(self, img):
+            self.img = img
+            self.depth = False
+
+        def views(self):
+            rm = np.zeros((240, 320), dtype=bool)
+            return {
+                "agentview": SimpleNamespace(image=self.img, camera=h_cam, robot=rm),
+                "wrist": SimpleNamespace(image=self.img, camera=w_cam, robot=rm),
+            }
+
+        def _tcp(self):
+            t = np.eye(4)
+            t[2, 3] = 0.30
+            return t
+
+    host = _DualViewHost(_wrist_scene(0.015, 0.0))
+
+    # 1. Default-OFF toggles are zero-cost no-ops
+    hook_off = LiveSimSys1Hook(
+        PureRGBMotionMonitor(),
+        RoboDivePerceptionFacade(config=PerceptionConfig()),
+        sys1_verifier=AsyncSys1Verifier(Sys1Config()),
+        benchmark="liberopro2",
+    )
+    assert hook_off.verify_k2_standby_with_jev(host, subgoal_desc="place bowl", holding_now=False) == (False, None)
+    assert hook_off.maybe_run_pre_descend(host, grasp_id="g1", planned_xyz=(0.0, 0.0, 0.05), target_z_top=0.05) is None
+
+    # 2. Wave-2b enabled: JEV K=2 gate + 1-shot pre-descend
+    def pass_transport(url, headers, payload, timeout_s):
+        return 200, {}, json.dumps(
+            {
+                "answers": {
+                    "is_occluded": {"type": "noul", "noul": 0.05},
+                    "subgoal_achieved": {"type": "noul", "noul": 0.92},
+                    "state_changed": {"type": "noul", "noul": 0.90},
+                    "verdict": {"type": "choice", "choice": "PASS", "probabilities": {"PASS": 0.93, "FAIL": 0.03, "AMBIGUOUS": 0.04}},
+                }
+            }
+        )
+
+    v_on = AsyncSys1Verifier(Sys1Config(backend="jev", enable_silent_finish=True), transport_fn=pass_transport)
+    pf_on = RoboDivePerceptionFacade(config=PerceptionConfig(enable_pre_descend_refinement=True))
+    hook_on = LiveSimSys1Hook(PureRGBMotionMonitor(), pf_on, sys1_verifier=v_on, benchmark="liberopro2")
+    hook_on.capture_cell_before_frame(host, sim_step=10, turn_id=1, generation=1)
+
+    # Placement with holding_now=False -> JEV approves K=2 swap!
+    ok_place, verd_place = hook_on.verify_k2_standby_with_jev(
+        host, subgoal_desc="place bowl on plate", holding_now=False, verify_mode="placement_verify", sim_step=20, turn_id=1, generation=1
+    )
+    assert ok_place is True and verd_place is not None and verd_place.silent_finish is True
+
+    # Universal release guard: placement_verify with holding_now=True MUST NOT approve!
+    ok_still_held, verd_held = hook_on.verify_k2_standby_with_jev(
+        host, subgoal_desc="place bowl on plate", holding_now=True, verify_mode="placement_verify", sim_step=21, turn_id=1, generation=1
+    )
+    assert ok_still_held is False and verd_held is not None and verd_held.directive == "continue"
+
+    # D08 blackout frame -> rejected BEFORE calling JEV (zero hard veto, safe fallback)
+    host.img = np.zeros((240, 320, 3), dtype=np.uint8)
+    ok_d08, verd_d08 = hook_on.verify_k2_standby_with_jev(
+        host, subgoal_desc="grasp bowl", holding_now=True, sim_step=22, turn_id=1, generation=1
+    )
+    assert ok_d08 is False and verd_d08 is None
+
+    # 1-Shot Pre-Descend wrist refinement (~15mm X shift) applies once and refuses duplicate shot
+    host.img = _wrist_scene(0.015, 0.0)
+    res1 = hook_on.maybe_run_pre_descend(host, grasp_id="grasp_1", planned_xyz=(0.0, 0.0, 0.05), target_z_top=0.05)
+    assert res1 is not None and res1.applied is True and abs(res1.refined_xy[0] - 0.015) < 0.005
+    res2 = hook_on.maybe_run_pre_descend(host, grasp_id="grasp_1", planned_xyz=(0.0, 0.0, 0.05), target_z_top=0.05)
+    assert res2 is not None and res2.applied is False and "already_consumed" in res2.reason
+
+    tel = hook_on.telemetry_snapshot()
+    assert tel["jev_k2_checks"] == 2
+    assert tel["jev_k2_swaps_approved"] == 1
+    assert tel["jev_k2_fallbacks"] == 2
+    assert tel["pre_descend_shots"] == 2
+    assert tel["pre_descend_applied"] == 1
+    v_on.close()
+    pf_on.close()
+    hook_off.perception_facade.close()
+    hook_off.sys1_verifier.close()
+
+
+
 
