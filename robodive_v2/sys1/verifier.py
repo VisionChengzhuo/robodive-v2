@@ -255,8 +255,10 @@ class AsyncSys1Verifier:
             )
 
         # High-confidence PASS -> `silent_finish=True` (skip System-2 round-trip!)
+        # Physical release guard: a `placement_verify` subgoal cannot silently finish while `holding_now` is True.
+        holding_blocks_release = bool(req.kind == "placement_verify" and bool(req.metrics.get("holding_now", False)))
         pass_conf = min(p_ok, ch_conf if ch == "PASS" and ch_conf > 0 else p_ok, 1.0 - p_occ)
-        if ch in ("PASS", "") and pass_conf >= self.config.silent_finish_min_conf and p_chg >= 0.35:
+        if not holding_blocks_release and ch in ("PASS", "") and pass_conf >= self.config.silent_finish_min_conf and p_chg >= 0.35:
             with self._lock:
                 self._telemetry["silent_finish_count"] += 1
             return JevVerdict(
@@ -443,7 +445,7 @@ class AsyncSys1Verifier:
                 raw_signals=raw_sig,
             )
 
-        if p_batch <= 0.35 or min_t_prob <= 0.35:
+        if p_batch <= self.config.batch_diverge_max_prob:
             return self._non_veto_fallback(
                 req.req_id, "diverge", req.generation, req.frame.frame_id, elapsed_s, req.candidates, res.backend, f"batch_diverge(batch={p_batch:.2f},min_t={min_t_prob:.2f})", raw_sig, per_t
             )

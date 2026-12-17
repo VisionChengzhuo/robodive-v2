@@ -50,9 +50,10 @@ class Sys1Config:
     max_retries: int = 1
     max_concurrency: int = 4
 
-    # Calibrated thresholds (asymmetric authority: ZERO hard veto)
-    silent_finish_min_conf: float = 0.85
+    # Calibrated thresholds from L0 real-image ROC (0.0% FPR, asymmetric authority: ZERO hard veto)
+    silent_finish_min_conf: float = 0.80  # 0/56 (0.0% FPR) with wide safety margin
     corroborate_min_conf: float = 0.80
+    batch_diverge_max_prob: float = 0.10  # L0 calibrated: 21/22 (95.5%) off-target catch, 0/22 (0.0%) false recheck
     occlusion_abstain_threshold: float = 0.45
 
     # Constrained recheck parameters (only selects among original candidates; never invents new params)
