@@ -659,4 +659,67 @@ def test_wave5_doppio_frame_hub_bimanual_fk_arrival_gate_and_reasoning_replay(tm
         gw_on.close()
 
 
+def test_wave6_duplex_interrupt_tail_soft_hold_and_invalidate_all() -> None:
+    """Verify Wave-6 (#263/#264) duplex_core upgrades: explicit interrupt tail marker,
+    1-2 frame soft-freeze `hold(may_act=False)` / `release_hold()`, and `invalidate_all()`.
+    """
+    import threading
+    from robodive_v2.duplex.double_buffer import DoubleBufferCoordinator
+    from robodive_v2.duplex.engine import StatementExecOutcome, StreamedCellExecutor
+    from robodive_v2.duplex.latency_tracker import LatencyBreakdownTracker
+    from robodive_v2.duplex.safety_boundary import (
+        ExecutedStatementLedger,
+        ExecutedStatementRecord,
+        SafetyBoundaryController,
+    )
+
+    # 1) Explicit interrupt tail marker in ExecutedStatementLedger
+    ledger = ExecutedStatementLedger(cell_id=7)
+    ledger.record(ExecutedStatementRecord(index=1, code="m = robot.goto((0.5, 0.2, 0.2))", status="executed"))
+    ledger.record(ExecutedStatementRecord(index=2, code="g = robot.gripper('close')", status="preempted", error="target_moved"))
+    ledger.record(ExecutedStatementRecord(index=3, code="robot.goto((0.5, 0.2, 0.3))", status="skipped_after_preempt"))
+    txt = ledger.format_for_system2()
+    assert "(interrupted after 1/3 statements; remaining NOT executed)" in txt
+
+    # 2) Soft-freeze `hold(may_act=False)` pauses next AST statement cleanly without aborting
+    cfg = DuplexConfig(mode="robodive_v2")
+    safety = SafetyBoundaryController(cfg)
+    tracker = LatencyBreakdownTracker(mode="robodive_v2")
+    tracker.start_episode()
+    ran_times: List[float] = []
+
+    def _run_stmt(code: str) -> StatementExecOutcome:
+        ran_times.append(time.monotonic())
+        return StatementExecOutcome(output=f"ran:{code.strip()}\n")
+
+    ex = StreamedCellExecutor(
+        cell_id=1,
+        run_statement=_run_stmt,
+        config=cfg,
+        safety=safety,
+        tracker=tracker,
+    )
+    ex.hold(may_act=False)
+    ex.start()
+    t0 = time.monotonic()
+    ex.on_arg_delta('{"code": "x = 1\\ny = 2"}')
+    time.sleep(0.05)
+    assert len(ran_times) == 0, "Statement should remain soft-frozen while hold(may_act=False)"
+    ex.release_hold()
+    out, led = ex.finish_stream(time.monotonic())
+    assert len(ran_times) == 2
+    assert ran_times[0] - t0 >= 0.045
+    assert led.executed_count == 2 and led.interrupted_reason is None
+
+    # 3) `invalidate_all()` alias works cleanly
+    db = DoubleBufferCoordinator(cfg, safety, tracker)
+    try:
+        g0 = safety.generation
+        db.invalidate_all("action_failed_in_cell")
+        assert safety.generation == g0 + 1
+    finally:
+        db.close()
+
+
+
 

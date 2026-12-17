@@ -463,6 +463,7 @@ class DuplexDispatchInterceptor:
         self.saw_post_motion_measure_in_cell: bool = False
         self.saw_any_measure_or_find_in_cell: bool = False
         self.last_motion_clean: bool = True
+        self.last_grasp_empty: bool = False
         self.last_frame_valid: bool = True
         self.last_motion_arm: Optional[str] = None
         self.motion_goto_count: int = 0
@@ -474,6 +475,7 @@ class DuplexDispatchInterceptor:
         self.saw_post_motion_measure_in_cell = False
         self.saw_any_measure_or_find_in_cell = False
         self.last_motion_clean = True
+        self.last_grasp_empty = False
         self.last_frame_valid = True
         self.last_motion_arm = None
         self.motion_goto_count = 0
@@ -567,6 +569,15 @@ class DuplexDispatchInterceptor:
                     self.last_motion_arm = args[0].strip().lower()
                 elif isinstance(kwargs.get("arm"), str) and kwargs["arm"].strip().lower() in ("left", "right"):
                     self.last_motion_arm = kwargs["arm"].strip().lower()
+            if op == "gripper" and result is not None:
+                is_close_cmd = False
+                for a in args:
+                    if isinstance(a, str) and a.strip().lower() == "close":
+                        is_close_cmd = True
+                    elif isinstance(a, (int, float)) and not isinstance(a, bool) and float(a) <= 0.1:
+                        is_close_cmd = True
+                if is_close_cmd and getattr(result, "holding", None) is False:
+                    self.last_grasp_empty = True
             if op in ("goto", "both", "home") and result is not None:
                 moves_to_check = [result]
                 if op == "both":
@@ -697,6 +708,10 @@ class StreamedCellExecutor:
 
         self._q: "queue.Queue[Any]" = queue.Queue()
         self._stop_on_error = threading.Event()
+        # Wave-6 soft-freeze debounce gate (`hold(may_act=False)` pauses next AST statement
+        # for 1–2 frames during disturbance debounce without aborting on false alarms).
+        self._may_act = threading.Event()
+        self._may_act.set()
         self._preempted_reason: Optional[str] = None
         self._first_exec_start_mono: Optional[float] = None
         self._last_exec_end_mono: Optional[float] = None
@@ -736,9 +751,21 @@ class StreamedCellExecutor:
             for stmt in stmts:
                 self._q.put(stmt)
 
+    def hold(self, *, may_act: bool = False) -> None:
+        """Soft-freeze (`may_act=False`) or resume (`may_act=True`) dispatch of subsequent AST statements."""
+        if may_act:
+            self._may_act.set()
+        else:
+            self._may_act.clear()
+
+    def release_hold(self) -> None:
+        """Resume statement dispatch after debounce clears."""
+        self._may_act.set()
+
     def notify_preempted(self, reason: str) -> None:
         self._preempted_reason = reason
         self._stop_on_error.set()
+        self._may_act.set()
 
     def finish_stream(self, stream_done_mono: float) -> Tuple[StatementExecOutcome, ExecutedStatementLedger]:
         """Flush final statements, join worker, compute exact `stream_ast_lead_s`, return merged outcome."""
@@ -824,6 +851,9 @@ class StreamedCellExecutor:
             if item is _STREAM_EOF:
                 break
             stmt: StreamedStatement = item
+            # Wait briefly if soft-frozen during 1–2 frame disturbance debounce (0.15s fail-safe cap)
+            if not self._may_act.is_set() and not self._stop_on_error.is_set():
+                self._may_act.wait(timeout=0.15)
             if self._stop_on_error.is_set() or self._stopped:
                 status = "skipped_after_preempt" if self._preempted_reason else "skipped_after_error"
                 self.ledger.record(
@@ -1318,6 +1348,34 @@ class DuplexEpisodeRunner:
                 has_pending_barrier=interceptor.saw_post_motion_barrier_in_cell,
             )
 
+        def _is_non_idempotent_contact_impulse(
+            kw: Mapping[str, Any],
+            cur_fk_m: Mapping[str, Any],
+            pred_fk_m: Mapping[str, Any],
+            trav_m: Optional[float],
+        ) -> bool:
+            """Wave-6 P0-2 guard: skip early K=2 on non-idempotent contact impulses (contact/gentle,
+            closed-gripper short push/pull <20cm, or pure in-place rotation >25 deg & <8cm travel).
+            """
+            if bool(kw.get("contact", False)) or bool(kw.get("gentle", False)):
+                return True
+            if bool(cur_fk_m.get("holding", False)) and (trav_m is None or trav_m < 0.20):
+                return True
+            cur_ang = cur_fk_m.get("angles")
+            pred_ang = pred_fk_m.get("angles")
+            if (
+                isinstance(cur_ang, (list, tuple))
+                and len(cur_ang) >= 3
+                and isinstance(pred_ang, (list, tuple))
+                and len(pred_ang) >= 3
+                and trav_m is not None
+                and trav_m < 0.08
+            ):
+                max_rot = max(abs(float(a) - float(b)) for a, b in zip(cur_ang[:3], pred_ang[:3]))
+                if max_rot > 25.0:
+                    return True
+            return False
+
         def _maybe_launch_cell_start_k2(code_txt: str) -> None:
             """Wave-4 early cell-start K=2 launch for eligible E-grasp & long D cells.
 
@@ -1450,6 +1508,8 @@ class DuplexEpisodeRunner:
                     + (float(pa[1]) - start_xyz[1]) ** 2
                     + (float(pa[2]) - start_xyz[2]) ** 2
                 ) ** 0.5
+            if _is_non_idempotent_contact_impulse(kwargs, cur_fk, pred_fk, travel_m):
+                return
             if holding_now and not has_grip_close:
                 if travel_m is None or travel_m < 0.35:
                     return
@@ -1477,6 +1537,10 @@ class DuplexEpisodeRunner:
                 pass
 
         def _on_after_disp(op: str, args: tuple, kwargs: dict, res: Any, commit_locked: bool) -> None:
+            # Wave-6 P0-2: immediately cancel any in-flight/ready K=2 standby upon motion/grasp failure!
+            if (not interceptor.last_motion_clean) or interceptor.last_grasp_empty:
+                if self.double_buffer.has_standby_or_inflight:
+                    self.double_buffer.invalidate_all("action_failed_in_cell")
             if self.live_sys1_hook is None:
                 return
             try:
@@ -2113,6 +2177,21 @@ class DuplexEpisodeRunner:
                         ep.conv.tool(call["id"], text)
                     else:
                         ep.conv.tool(call["id"], ep._answer(call))
+
+            # Wave-6 P0-1 hook: ONLY on failed/blocked/empty-grasp turns (0 bytes / 0ms on smooth turns!),
+            # attach raw 2.5x pure-RGB FK contact zoom if `live_sys1_hook` provides it.
+            if (
+                (turn_had_error or (not interceptor.last_motion_clean) or interceptor.last_grasp_empty)
+                and (not ep.session.over)
+                and self.live_sys1_hook is not None
+                and hasattr(self.live_sys1_hook, "maybe_render_contact_zoom")
+            ):
+                try:
+                    cz = self.live_sys1_hook.maybe_render_contact_zoom(getattr(ep.session, "host", None))
+                    if cz is not None and isinstance(cz, tuple) and len(cz) == 2 and cz[0] is not None:
+                        ep._attach(cz[0], str(cz[1] or "contact zoom (2.5x pure RGB)"))
+                except Exception:
+                    pass
 
             if ep.turn_pictures:
                 from hexashell.runtime.episode import PICTURES_PER_TURN

@@ -325,6 +325,10 @@ class DoubleBufferCoordinator:
             self._inflight_future = fut
         return True, "launched"
 
+    def invalidate_all(self, reason: str) -> None:
+        """Cancel and discard any in-flight or ready K=2 standby immediately (alias for `invalidate_standby`)."""
+        self.invalidate_standby(reason)
+
     def invalidate_standby(self, reason: str) -> None:
         """Immediately cancel in-flight standby stream (`<1 ms`), retire slot cleanly, bump generation."""
         self.safety.bump_generation()

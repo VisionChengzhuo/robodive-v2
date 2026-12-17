@@ -421,4 +421,8 @@ class ExecutedStatementLedger:
                 lines.append(f"[stmt {r.index} {r.status.upper()}] {first_line} -> {r.error or ''}")
             else:
                 lines.append(f"[stmt {r.index} NOT_RUN] {first_line}")
+        if self.interrupted_reason is not None:
+            lines.append(
+                f"(interrupted after {self.executed_count}/{len(self.records)} statements; remaining NOT executed)"
+            )
         return "\n".join(lines)
