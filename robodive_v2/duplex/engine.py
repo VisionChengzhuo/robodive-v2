@@ -90,7 +90,7 @@ ROBODIVE_V2_PROMPT_W8_FAST = """
 
 This runtime executes top-level Python statements incrementally as you stream them and prefetches perception queries concurrently with streaming:
 
-1. **Move-First on Turn 1 (zero idle first turns)**: Place `robot.measure(...)` calls at the top of the cell so they prefetch while streaming. Check `Thing` validity with `t.found` (never `t.ok`; only `Move` has `.ok`/`.reached` and `Grip` has `.holding`). Whenever the pick target has `t.found` (without `t.warning`) and the destination is also `t.found`, chain `approach -> descend -> gripper close -> if g.holding: lift -> transit above destination` in the SAME concise cell (~6–12 lines). If the destination is `not found`, move empty-handed above the destination region in the SAME Turn-1 cell to localize it with an unobstructed wrist view BEFORE closing the gripper (a held object can occlude the wrist camera).
+1. **Move-First on Turn 1 (zero idle first turns)**: Place `robot.measure(...)` calls at the top of the cell so they prefetch while streaming. Check `Thing` validity with `t.found` (never `t.ok`; only `Move` has `.ok`/`.reached` and `Grip` has `.holding`). Whenever the pick target has `t.found` (without `t.warning`) and the destination is also cleanly localized (`dest.found` without `t.warning`), chain `approach -> descend -> gripper close -> if g.holding: lift -> transit above destination` in the SAME concise cell (~6–12 lines). If the destination has `t.warning` (rough localization), grasp and lift cleanly first before verifying the destination. If the destination is `not found`, move empty-handed above the destination region in the SAME Turn-1 cell to localize it with an unobstructed wrist view BEFORE closing the gripper (a held object can occlude the wrist camera).
 2. **Preserve precision on tight contacts & releases**: For tight/articulated contact alignment, uncertain targets (`not t.found` or `t.warning`), or before an unverified release, use `dry_run=True` to verify reachability and call `robot.look()` before committing. Keep wrist orientation consistent across consecutive moves to conserve step budget.
 3. **Skip redundant confirmation turns & follow motion notes**: Never spend a reply solely to call `robot.look()` or `print(robot.state())` after a clean free-space move (`m.ok` / `g.holding`)—the runtime already appends post-motion state. If a motion returns `BLOCKED`, `short of target`, or `NotExecuted`, read its `notes` and adjust clearance or approach angle rather than repeating the identical move.
 """
@@ -101,7 +101,7 @@ ROBODIVE_V2_PROMPT_W6B_GOLD = """
 
 This runtime executes top-level Python statements incrementally as you stream them and prefetches perception queries concurrently with streaming:
 
-1. **Move-First with unobstructed destination view**: Place `robot.measure(...)` calls near the top of the cell so they prefetch while streaming. Check `Thing` validity with `t.found` (never `t.ok`; only `Move` has `.ok`/`.reached` and `Grip` has `.holding`). Chain `approach -> descend -> gripper close -> if g.holding: lift` (and transit above the destination) in the SAME concise cell (~5–12 lines) when the pick target has `t.found` (without `t.warning`) and the destination is also `t.found`; if the destination is `not found`, move empty-handed above the destination region to localize it with an unobstructed wrist view BEFORE closing the gripper (a held object can occlude the wrist camera).
+1. **Move-First with unobstructed destination view**: Place `robot.measure(...)` calls near the top of the cell so they prefetch while streaming. Check `Thing` validity with `t.found` (never `t.ok`; only `Move` has `.ok`/`.reached` and `Grip` has `.holding`). Chain `approach -> descend -> gripper close -> if g.holding: lift` (and transit above the destination only when the destination is also cleanly localized: `dest.found` without `t.warning`) in the SAME concise cell (~5–12 lines) when the pick target has `t.found` (without `t.warning`); if the destination has `t.warning`, grasp and lift cleanly first before verifying the destination; if the destination is `not found`, move empty-handed above the destination region to localize it with an unobstructed wrist view BEFORE closing the gripper (a held object can occlude the wrist camera).
 2. **Preserve precision on tight contacts & releases**: For tight/articulated contact alignment, uncertain targets (`not t.found` or `t.warning`), or before an unverified release, use `dry_run=True` to verify reachability and call `robot.look()` before committing. Keep wrist orientation consistent across consecutive moves to conserve step budget.
 3. **Skip redundant confirmation turns & follow motion notes**: Never spend a reply solely to call `robot.look()` or `print(robot.state())` after a clean free-space move (`m.ok` / `g.holding`). If a motion returns `BLOCKED`, `short of target`, or `NotExecuted`, read its `notes` and adjust clearance or approach angle rather than repeating the identical move.
 """
@@ -1500,6 +1500,17 @@ class DuplexEpisodeRunner:
                     else None
                 )
                 trav = estimate_cell_goto_travel_m(code_txt, s_xyz)
+                if trav is None and s_xyz is not None:
+                    pa_k2 = pred_fk.get("at")
+                    if isinstance(pa_k2, (list, tuple)) and len(pa_k2) >= 3:
+                        try:
+                            trav = (
+                                (float(pa_k2[0]) - s_xyz[0]) ** 2
+                                + (float(pa_k2[1]) - s_xyz[1]) ** 2
+                                + (float(pa_k2[2]) - s_xyz[2]) ** 2
+                            ) ** 0.5
+                        except Exception:
+                            trav = None
                 # ER-11 (#380): use online observed `wall_s_per_m_ema` (falls back to pure hardware
                 # capability prior: ~25 s/m when `two_hands` bimanual vs ~7.1 s/m single-arm)
                 # instead of hardcoded LIBERO `0.14 m/s` that killed 100% of RoboDojo K=2 launches!
@@ -1610,7 +1621,9 @@ class DuplexEpisodeRunner:
             """
             if bool(kw.get("contact", False)) or bool(kw.get("gentle", False)):
                 return True
-            if bool(cur_fk_m.get("holding", False)) and (trav_m is None or trav_m < 0.20):
+            is_bimanual_ci = isinstance(cur_fk_m.get("arms"), Mapping) and len(cur_fk_m["arms"]) >= 2
+            min_hold_trav = 0.08 if is_bimanual_ci else 0.20
+            if bool(cur_fk_m.get("holding", False)) and (trav_m is None or trav_m < min_hold_trav):
                 return True
             cur_ang = cur_fk_m.get("angles")
             pred_ang = pred_fk_m.get("angles")
@@ -1691,13 +1704,13 @@ class DuplexEpisodeRunner:
             # K=2 cannot legally include `gripper('open')` and would split a 1-turn place into 2 turns!
             holding_now = bool(cur_fk.get("holding", False))
             travel_m = estimate_cell_goto_travel_m(code_txt, start_xyz)
-            if holding_now and not has_grip_close:
+            is_bimanual_cs = isinstance(cur_fk.get("arms"), Mapping) and len(cur_fk["arms"]) >= 2
+            if holding_now and not has_grip_close and not is_bimanual_cs:
                 if travel_m is None or travel_m < 0.35:
                     return
             if not has_grip_close and code_has_post_motion_barrier(code_txt):
                 if travel_m is not None and travel_m < 0.14:
                     return
-            is_bimanual_cs = isinstance(cur_fk.get("arms"), Mapping) and len(cur_fk["arms"]) >= 2
             eff_spm_cs = (
                 interceptor.wall_s_per_m_ema
                 if interceptor.wall_s_per_m_ema > 0.0
@@ -1768,15 +1781,55 @@ class DuplexEpisodeRunner:
                     + (float(pa[1]) - start_xyz[1]) ** 2
                     + (float(pa[2]) - start_xyz[2]) ** 2
                 ) ** 0.5
+            if travel_m is None and str(name or "").strip().lower() == "both":
+                # Runtime distance for variable-based bimanual `both(left=..., right=...)` (`xyz` or `by`)
+                arms_cur = cur_fk.get("arms") if isinstance(cur_fk.get("arms"), Mapping) else {}
+                best_d = 0.0
+                for ak in ("left", "right"):
+                    sp = kwargs.get(ak)
+                    if not isinstance(sp, Mapping):
+                        continue
+                    by_v = sp.get("by") or sp.get("hand_by")
+                    if isinstance(by_v, (list, tuple)) and len(by_v) >= 3:
+                        try:
+                            best_d = max(best_d, (float(by_v[0]) ** 2 + float(by_v[1]) ** 2 + float(by_v[2]) ** 2) ** 0.5)
+                        except Exception:
+                            pass
+                    xyz_v = sp.get("xyz")
+                    arm_at = (arms_cur.get(ak) or {}).get("at") if isinstance(arms_cur.get(ak), Mapping) else None
+                    if isinstance(xyz_v, (list, tuple)) and len(xyz_v) >= 3 and isinstance(arm_at, (list, tuple)) and len(arm_at) >= 3:
+                        try:
+                            best_d = max(
+                                best_d,
+                                (
+                                    (float(xyz_v[0]) - float(arm_at[0])) ** 2
+                                    + (float(xyz_v[1]) - float(arm_at[1])) ** 2
+                                    + (float(xyz_v[2]) - float(arm_at[2])) ** 2
+                                )
+                                ** 0.5,
+                            )
+                        except Exception:
+                            pass
+                if best_d > 0.0:
+                    travel_m = best_d
+            is_bimanual_ac = isinstance(cur_fk.get("arms"), Mapping) and len(cur_fk["arms"]) >= 2
             if _is_non_idempotent_contact_impulse(kwargs, cur_fk, pred_fk, travel_m):
                 return
-            if holding_now and not has_grip_close:
+            if holding_now and not has_grip_close and not is_bimanual_ac:
                 if travel_m is None or travel_m < 0.35:
                     return
             if not has_grip_close and code_has_post_motion_barrier(code_txt):
                 if travel_m is not None and travel_m < 0.14:
                     return
-            _launch_k2_if_clear(name, args, kwargs, pred_fk)
+            eff_spm_ac = (
+                interceptor.wall_s_per_m_ema
+                if interceptor.wall_s_per_m_ema > 0.0
+                else (25.0 if is_bimanual_ac else (1.0 / 0.14))
+            )
+            k2_kwargs = dict(kwargs)
+            if travel_m is not None and travel_m > 0.0 and "_est_duration_s" not in k2_kwargs:
+                k2_kwargs["_est_duration_s"] = float(travel_m) * float(eff_spm_ac)
+            _launch_k2_if_clear(name, args, k2_kwargs, pred_fk)
 
         inflight_ctx["launch_k2_if_clear"] = _launch_k2_if_clear
         inflight_ctx["maybe_launch_cell_start_k2"] = _maybe_launch_cell_start_k2
@@ -1872,6 +1925,7 @@ class DuplexEpisodeRunner:
             ep._setup()
             self._maybe_append_streaming_harness_note(ep)
             self._maybe_apply_hysteresis_vision_window(ep)
+            self._maybe_apply_payload_byte_budget(ep)
             self._maybe_wrap_responses_gateway(ep)
             adapter.gateway = ep.gateway
             # Bind live HexaShell dispatch to perception prefetcher once session.open() has run
@@ -1984,6 +2038,23 @@ class DuplexEpisodeRunner:
             )
         except Exception:
             pass
+
+    def _maybe_apply_payload_byte_budget(self, ep: Any) -> None:
+        """Wave-8 Fix-3 (#456/#458): bound live image bytes under 2 MiB gateway limits (robodive_v2 only).
+
+        Uses HexaShell's native `Conversation.bytes_max` + hysteresis `trim()` (pins Turn-0 images,
+        leaves normal <1.65 MiB episodes 100% untouched for zero KV-cache impact, and eliminates
+        413 `request_body_too_large` crashes on long/noisy episodes).
+        """
+        if self.cfg.mode != "robodive_v2" or ep.conv is None:
+            return
+        cur_max = getattr(ep.conv, "bytes_max", None)
+        if isinstance(cur_max, (int, float)) and cur_max > 1_650_000:
+            ep.conv.bytes_max = 1_650_000
+            try:
+                ep.rec.event({"kind": "robodive_v2_payload_byte_budget", "bytes_max": 1_650_000})
+            except Exception:
+                pass
 
     def _maybe_wrap_responses_gateway(self, ep: Any) -> None:
         """Swap HexaShell's Chat Completions Gateway to `/v1/responses` when explicitly configured."""
@@ -2499,6 +2570,14 @@ class DuplexEpisodeRunner:
                     )
                 verify_finish_pending = False
 
+                # Wave-8 Fix-3 (#456/#458): honor native Conversation byte budget before wire()
+                # so long/noisy episodes never cross 2 MiB gateway limits (0 impact on <1.65 MiB turns).
+                if hasattr(ep.conv, "trim"):
+                    try:
+                        ep.conv.trim()
+                    except Exception:
+                        pass
+
                 # Wave-7 ephemeral wrap-up reminder (Agent-S4 pattern, #335): appended ONLY to outgoing
                 # wire copy when <=2 turns or <=40 sim steps remain — NEVER persisted to ep.conv.messages!
                 wire_msgs = ep.conv.wire()
@@ -2543,6 +2622,25 @@ class DuplexEpisodeRunner:
                         if ep._compact("context_refused"):
                             continue
                         return
+                    exc_low = str(exc).lower()
+                    if (
+                        ("413" in exc_low or "request_body_too_large" in exc_low or "too large" in exc_low)
+                        and ep.conv is not None
+                        and hasattr(ep.conv, "trim")
+                        and isinstance(getattr(ep.conv, "bytes_max", None), (int, float))
+                        and int(ep.conv.bytes_max) > 700_000
+                    ):
+                        ep.conv.bytes_max = max(700_000, int(int(ep.conv.bytes_max) * 0.70))
+                        dropped_413 = ep.conv.trim()
+                        if dropped_413:
+                            ep.rec.event(
+                                {
+                                    "kind": "robodive_v2_413_trim_retry",
+                                    "new_bytes_max": int(ep.conv.bytes_max),
+                                    "dropped": len(dropped_413),
+                                }
+                            )
+                            continue
                     ep.end = {"time": "time_limit", "stopped": "episode_over"}.get(exc.kind, "gateway_error")
                     if exc.kind in ("refused", "context", "failing"):
                         ep.errors.append(str(exc))
@@ -2740,10 +2838,18 @@ class DuplexEpisodeRunner:
 
             # Wave-6/6b P0-1 (#290-3/#292-2): ONLY on hard failed/blocked/NO-EFFECT/empty-grasp turns
             # (excludes benign 5mm `short of target`; <=3/ep + 1.5cm pose cooldown in live_sys1_hook;
-            # 0 bytes / 0ms on smooth turns!), attach 1 raw 2.5x pure-RGB FK contact macro crop.
+            # 0 bytes / 0ms on smooth turns!), attach 1 raw 2.5x pure-RGB FK contact macro crop
+            # (skipped if live image bytes already approach the 2 MiB gateway limit).
+            live_img_bytes = 0
+            if ep.conv is not None and hasattr(ep.conv, "live_counts"):
+                try:
+                    live_img_bytes = int(ep.conv.live_counts()[1])
+                except Exception:
+                    live_img_bytes = 0
             if (
                 (turn_had_error or interceptor.last_turn_hard_anomaly or interceptor.last_grasp_empty)
                 and (not ep.session.over)
+                and live_img_bytes < 1_450_000
                 and self.live_sys1_hook is not None
                 and hasattr(self.live_sys1_hook, "render_contact_zoom_for_host")
             ):

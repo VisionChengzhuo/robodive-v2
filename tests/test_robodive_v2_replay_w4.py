@@ -766,9 +766,11 @@ def test_wave6b_adaptive_effort_router_and_dual_protocol_override() -> None:
     assert r_safe.select_effort(EffortRoutingContext(turn_index=1, measured_thing_count=2, low_budget_urgency=True)).effort == "xhigh"
     assert r_safe.select_effort(EffortRoutingContext(turn_index=1, measured_thing_count=2, verify_finish_escalation=True)).effort == "xhigh"
 
-    # Clean localized empty-hand turns downshift to medium and trigger periodic full-effort check after interval;
-    # ER-12 (#390/#392): holding_now=True ALWAYS stays at base_effort for precision alignment & release!
-    assert r_safe.select_effort(EffortRoutingContext(turn_index=2, measured_thing_count=2, holding_now=True)).effort == "xhigh"
+    # Clean localized turns downshift to medium and trigger periodic full-effort check after interval;
+    # ER-12/ER-17 (#390/#456): `high` ceiling locks `holding_now=True` to base_effort, while `xhigh`
+    # ceiling cruises cleanly at `medium` even while holding a tool!
+    assert r_safe_h.select_effort(EffortRoutingContext(turn_index=2, measured_thing_count=2, holding_now=True)).effort == "high"
+    assert r_safe.select_effort(EffortRoutingContext(turn_index=2, measured_thing_count=2, holding_now=True)).effort == "medium"
     clean_ctx = EffortRoutingContext(turn_index=2, measured_thing_count=2, holding_now=False)
     for _ in range(3):
         dec = r_safe.select_effort(clean_ctx)
@@ -1112,6 +1114,39 @@ def test_wave8_phase2_opt_in_ablation_switches() -> None:
 
     rd_ltf = build_robodojo_integrated_config({"robodive_late_turn_frac": "0.80"})
     assert rd_ltf.effort_late_turn_frac == 0.80
+
+    # Wave-8 Fix-1..4 (#456/#458):
+    # 1) Merged sys0@e369dd0 keeps overhead_blocked OFF and reactive-only pull ramp <= 350 steps
+    assert rt_p2.live_sys0_hook.cfg.enable_overhead_blocked_guard is False
+    assert rt_p2.live_sys0_hook.cfg.compliant_pull_reactive_only_step_limit == 350
+    # 2) Both w6b_gold and w8_fast guard against chaining straight to destination when `dest` has `t.warning`
+    from robodive_v2.duplex.engine import DuplexEpisodeRunner, ROBODIVE_V2_PROMPT_W6B_GOLD
+    assert "without `t.warning`" in ROBODIVE_V2_PROMPT_W6B_GOLD
+    assert "without `t.warning`" in ROBODIVE_V2_PROMPT_W8_FAST
+    # 3) Payload byte budget caps robodive_v2 conv.bytes_max <= 1.65 MiB while leaving sync_baseline untouched
+    class _ByteConv:
+        def __init__(self) -> None:
+            self.bytes_max = 10_000_000
+    class _ByteRec:
+        def event(self, _e) -> None:
+            pass
+    ep_b_sync = type("Ep", (), {"conv": _ByteConv(), "rec": _ByteRec()})()
+    DuplexEpisodeRunner(DuplexConfig(mode="sync_baseline"))._maybe_apply_payload_byte_budget(ep_b_sync)
+    assert ep_b_sync.conv.bytes_max == 10_000_000
+    ep_b_v2 = type("Ep", (), {"conv": _ByteConv(), "rec": _ByteRec()})()
+    DuplexEpisodeRunner(DuplexConfig(mode="robodive_v2"))._maybe_apply_payload_byte_budget(ep_b_v2)
+    assert ep_b_v2.conv.bytes_max == 1_650_000
+    # 4) xhigh allows holding-phase medium & midstream K=2 while high still locks holding_precision_base
+    from robodive_v2.duplex.effort_router import AdaptiveEffortRouter, EffortRoutingContext, OnlineLatencyWindow
+    lw8 = OnlineLatencyWindow(maxlen=8)
+    for _ in range(3):
+        lw8.observe("xhigh", 13.0)
+        lw8.observe("medium", 5.5)
+    r_xh = AdaptiveEffortRouter(mode="adaptive_v2_safe", base_effort="xhigh", latency_window=lw8)
+    assert r_xh.select_effort(EffortRoutingContext(turn_index=2, measured_thing_count=2, holding_now=True)).effort == "medium"
+    ok_xh_k2, eff_xh_k2, _ = r_xh.should_spawn_k2(12.0, holding_now=True, stream_done=False)
+    assert ok_xh_k2 and eff_xh_k2 == "medium"
+
 
 
 
