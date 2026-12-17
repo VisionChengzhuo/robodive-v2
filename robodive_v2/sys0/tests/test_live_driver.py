@@ -83,7 +83,11 @@ class TestSys0LiveMotionHook(unittest.TestCase):
                 )
             return None, None
 
-        hook = Sys0LiveMotionHook(eng, config=LiveMotionHookConfig(benchmark="liberopro2"), on_rgb_frame_cb=on_rgb_hotswap)
+        hook = Sys0LiveMotionHook(
+            eng,
+            config=LiveMotionHookConfig(benchmark="liberopro2", enable_segmented_preempt=True),
+            on_rgb_frame_cb=on_rgb_hotswap,
+        )
         wrapped = hook.wrap_dispatch(raw_dispatch, threading.RLock())
         mv = wrapped("goto", ((0.54, 0.00, 0.30),), {})
         self.assertFalse(depth_called[0])
@@ -108,7 +112,11 @@ class TestSys0LiveMotionHook(unittest.TestCase):
                 reason="sudden_obstacle_in_path",
             )
 
-        hook2 = Sys0LiveMotionHook(eng, config=LiveMotionHookConfig(benchmark="liberopro2"), on_rgb_frame_cb=on_rgb_abort)
+        hook2 = Sys0LiveMotionHook(
+            eng,
+            config=LiveMotionHookConfig(benchmark="liberopro2", enable_segmented_preempt=True),
+            on_rgb_frame_cb=on_rgb_abort,
+        )
         wrapped2 = hook2.wrap_dispatch(raw_dispatch, threading.RLock())
         mv2 = wrapped2("goto", ((0.62, 0.00, 0.30),), {})
         # Aborted right after segment 1 instead of executing all 4 segments!
@@ -281,10 +289,16 @@ class TestSys0LiveMotionHook(unittest.TestCase):
         self.assertEqual(len(goto_calls), 2)
         self.assertEqual(hook.stats["segmented_gotos"], 0)
 
-        # 2b. Even a 30cm move MUST NOT be segmented when tracking is NOT armed!
+        # 2b. Even a 35cm cross-table move MUST NOT be segmented under default config (0 extra settle steps!)
+        pos[:] = [0.596, 0.241, 0.194]
+        w("goto", ((0.646, -0.103, 0.110),), {})
+        self.assertEqual(len(goto_calls), 3)
+        self.assertEqual(hook.stats["segmented_gotos"], 0)
+
+        # 2c. Even when opt-in enable_segmented_preempt=True, 30cm move MUST NOT split if tracking is unarmed!
         hook_unarmed = Sys0LiveMotionHook(
             eng,
-            config=LiveMotionHookConfig(benchmark="liberopro2"),
+            config=LiveMotionHookConfig(benchmark="liberopro2", enable_segmented_preempt=True),
             on_rgb_frame_cb=lambda _p: (None, None),
             is_tracking_armed_fn=lambda: False,
         )

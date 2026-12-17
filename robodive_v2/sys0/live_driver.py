@@ -42,7 +42,10 @@ class LiveMotionHookConfig:
     """Configuration for `Sys0LiveMotionHook` (100% object-agnostic, benchmark-general)."""
 
     benchmark: str = "liberopro2"  # "liberopro2" | "robodojo"
-    enable_segmented_preempt: bool = True
+    # Opt-in mid-motion goto splitting (default False: 31-ep LIBERO-Pro 2.0 telemetry showed
+    # 55 splits -> 0 midmotion swaps/aborts while adding ~12 settle steps per split; real D01
+    # shifts are caught with 0 static step tax via post-goto on_after_dispatch + Pre-Close chase).
+    enable_segmented_preempt: bool = False
     enable_pre_commit_gate: bool = True
     enable_pre_commit_chase: bool = True
     enable_d17_grasp_backoff: bool = True
