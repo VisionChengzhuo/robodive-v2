@@ -216,6 +216,9 @@ def test_episode_thing_cache_and_speculative_prefetcher():
     assert pref.prefetch_perception(PrefetchRequest("p2", "blue bowl", "find", frame_id=11, mono_ts=time.monotonic(), cam="head")) is True
     pref.invalidate_before(12)
     assert pref.consume_prefetched("blue bowl", min_frame_id=11, op_kind="find", cam="head", timeout_s=0.5) is None
+    # Bogus camera-name query (e.g. `measure(('agentview', (x, y)))` mis-parsed as `'agentview'`) MUST be rejected!
+    assert pref.prefetch_perception(PrefetchRequest("p_bad", "agentview", "measure", frame_id=13, mono_ts=time.monotonic(), cam="agentview")) is False
+    assert pref.stats_snapshot()["rejected_cam_query"] == 1
     pref.close()
 
 

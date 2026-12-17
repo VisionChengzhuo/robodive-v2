@@ -25,6 +25,7 @@ from .crops import (
     encode_rgb_jpeg_safe,
 )
 from .frame_tracker import SameTimestampFrameTracker
+from .live_hook import LiveSimSys1Hook
 from .motion_monitor import (
     FrameValidityGate,
     FrameValidityReport,
@@ -59,6 +60,7 @@ __all__ = [
     "FrameValidityGate",
     "FrameValidityReport",
     "JevVerdict",
+    "LiveSimSys1Hook",
     "MIN_JEV_IMAGE_SIDE_PX",
     "ObjectAgnosticStallGuard",
     "PreemptSignal",
