@@ -1964,6 +1964,21 @@ class DuplexEpisodeRunner:
                             self.double_buffer.invalidate_standby("dynamic_instruction_changed")
                         if outcome.stopped or ep.session.over:
                             text += "\n" + ep._over_text()
+                        elif (
+                            interceptor.saw_motion_in_cell
+                            and not outcome.error
+                            and self.live_sys1_hook is not None
+                            and hasattr(self.live_sys1_hook, "check_single_step_no_effect")
+                        ):
+                            try:
+                                ne_flag, ne_note = self.live_sys1_hook.check_single_step_no_effect(
+                                    getattr(ep.session, "host", None)
+                                )
+                                if ne_flag and ne_note:
+                                    text += "\n" + ne_note
+                                    interceptor.last_motion_clean = False
+                            except Exception:
+                                pass
                         ep.rec.cell(
                             cid,
                             k2_code,
@@ -2174,6 +2189,21 @@ class DuplexEpisodeRunner:
                             self.double_buffer.invalidate_standby("dynamic_instruction_changed")
                         if outcome.stopped or ep.session.over:
                             text += "\n" + ep._over_text()
+                        elif (
+                            interceptor.saw_motion_in_cell
+                            and not outcome.error
+                            and self.live_sys1_hook is not None
+                            and hasattr(self.live_sys1_hook, "check_single_step_no_effect")
+                        ):
+                            try:
+                                ne_flag, ne_note = self.live_sys1_hook.check_single_step_no_effect(
+                                    getattr(ep.session, "host", None)
+                                )
+                                if ne_flag and ne_note:
+                                    text += "\n" + ne_note
+                                    interceptor.last_motion_clean = False
+                            except Exception:
+                                pass
                         ep.rec.cell(
                             ex.cell_id,
                             ex.json_extractor.full_code,
@@ -2194,18 +2224,23 @@ class DuplexEpisodeRunner:
                     else:
                         ep.conv.tool(call["id"], ep._answer(call))
 
-            # Wave-6 P0-1 hook: ONLY on failed/blocked/empty-grasp turns (0 bytes / 0ms on smooth turns!),
-            # attach raw 2.5x pure-RGB FK contact zoom if `live_sys1_hook` provides it.
+            # Wave-6 P0-1: ONLY on failed/blocked/empty-grasp turns (0 bytes / 0ms on smooth turns!),
+            # attach 1 raw 2.5x pure-RGB FK contact macro crop (320x320, zero overlays, <1ms CPU).
             if (
                 (turn_had_error or (not interceptor.last_motion_clean) or interceptor.last_grasp_empty)
                 and (not ep.session.over)
                 and self.live_sys1_hook is not None
-                and hasattr(self.live_sys1_hook, "maybe_render_contact_zoom")
+                and hasattr(self.live_sys1_hook, "render_contact_zoom_for_host")
             ):
                 try:
-                    cz = self.live_sys1_hook.maybe_render_contact_zoom(getattr(ep.session, "host", None))
-                    if cz is not None and isinstance(cz, tuple) and len(cz) == 2 and cz[0] is not None:
-                        ep._attach(cz[0], str(cz[1] or "contact zoom (2.5x pure RGB)"))
+                    cz_cam, cz_rgb = self.live_sys1_hook.render_contact_zoom_for_host(
+                        getattr(ep.session, "host", None),
+                        zoom_factor=2.5,
+                        out_size=320,
+                        as_jpeg=False,
+                    )
+                    if cz_cam is not None and cz_rgb is not None:
+                        ep._attach("contact_zoom", cz_rgb, f"{cz_cam} contact zoom (2.5x pure RGB)")
                 except Exception:
                     pass
 
