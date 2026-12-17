@@ -802,6 +802,91 @@ def test_wave3_lookalike_distractor_zero_false_preempt_and_sam3_confirm_and_d07_
     v_hf.close()
 
 
+def test_wave4_check_scene_changed_outside_robot_d02_vs_base_and_d09():
+    from types import SimpleNamespace
+
+    pose_gl = np.eye(4)
+    pose_gl[:3, 3] = [0.0, 0.0, 1.0]
+    cam = Camera("agentview", focal=320.0, pose=pose_gl, width=320, height=240)
+
+    def _scene(
+        arm_rect: tuple[int, int, int, int],
+        obj_present: bool,
+        basket_uv: tuple[int, int],
+        luma_delta: int = 0,
+    ) -> tuple[np.ndarray, np.ndarray]:
+        im = np.full((240, 320, 3), 135, dtype=np.uint8)
+        im[:30, :] = (65, 70, 80)
+        im[210:, :] = (90, 85, 75)
+        # Static background tabletop texture & fixtures (realistic scene edge structure)
+        for gx in range(20, 310, 45):
+            cv2.line(im, (gx, 32), (gx, 208), (45, 50, 55), 3)
+        for gy in (65, 115, 165):
+            cv2.line(im, (10, gy), (310, gy), (50, 55, 60), 3)
+        cv2.rectangle(im, (15, 170), (55, 205), (40, 180, 70), -1)
+        cv2.circle(im, (175, 55), 14, (40, 60, 210), -1)
+        # Target object at grasp zone (110, 130)
+        if obj_present:
+            cv2.circle(im, (110, 130), 12, (210, 180, 40), -1)
+        # Distant receptacle (basket) far from grasp zone
+        bu, bv = basket_uv
+        cv2.rectangle(im, (bu - 26, bv - 20), (bu + 26, bv + 20), (165, 95, 45), -1)
+        cv2.rectangle(im, (bu - 20, bv - 14), (bu + 20, bv + 14), (40, 30, 25), -1)
+        # Robot arm body + matching FK RobotPixels mask
+        rm = np.zeros((240, 320), dtype=bool)
+        x0, y0, x1, y1 = arm_rect
+        cv2.rectangle(im, (x0, y0), (x1, y1), (225, 225, 230), -1)
+        rm[y0:y1, x0:x1] = True
+        if luma_delta != 0:
+            im = np.clip(im.astype(np.int32) + int(luma_delta), 0, 255).astype(np.uint8)
+        return im, rm
+
+    class _Host:
+        def __init__(self, img, rmask, tcp_xyz):
+            self.img = img
+            self.rmask = rmask
+            self.tcp_xyz = tcp_xyz
+            self.depth = False
+
+        def views(self):
+            return {"agentview": SimpleNamespace(image=self.img, camera=cam, robot=self.rmask)}
+
+        def _tcp(self):
+            t = np.eye(4)
+            t[:3, 3] = self.tcp_xyz
+            return t
+
+    hook = LiveSimSys1Hook(PureRGBMotionMonitor(), None, benchmark="liberopro2")
+    obj_pt = tuple(float(v) for v in cam.on_plane([(110.0, 130.0)], 0.0)[0])
+
+    # 1. Static BASE: arm moves across table & picks up target at (110, 130); basket stays at (240, 120) -> MUST BE False!
+    im0, rm0 = _scene((10, 40, 60, 150), obj_present=True, basket_uv=(240, 120))
+    host = _Host(im0, rm0, (obj_pt[0], obj_pt[1], 0.15))
+    hook.capture_cell_before_frame(host, sim_step=10)
+    im_base_after, rm_base_after = _scene((70, 50, 125, 160), obj_present=False, basket_uv=(240, 120))
+    host.img, host.rmask, host.tcp_xyz = im_base_after, rm_base_after, (obj_pt[0], obj_pt[1], 0.05)
+    changed_base, reason_base = hook.check_scene_changed_outside_robot(host)
+    assert changed_base is False and reason_base == "ok"
+
+    # 2. D09 global illumination jump (+55 brightness) -> ignored by FrameValidityGate (MUST BE False!)
+    host.img, host.rmask = im0, rm0
+    hook.capture_cell_before_frame(host, sim_step=20)
+    im_d09, rm_d09 = _scene((10, 40, 60, 150), obj_present=True, basket_uv=(240, 120), luma_delta=55)
+    host.img, host.rmask = im_d09, rm_d09
+    changed_d09, reason_d09 = hook.check_scene_changed_outside_robot(host)
+    assert changed_d09 is False and "d09" in reason_d09
+
+    # 3. Real D02 receptacle teleport: basket jumps from (240, 120) -> (265, 175) outside robot_mask & grasp zone -> MUST BE True!
+    host.img, host.rmask = im0, rm0
+    hook.capture_cell_before_frame(host, sim_step=30)
+    im_d02, rm_d02 = _scene((70, 50, 125, 160), obj_present=False, basket_uv=(265, 175))
+    host.img, host.rmask = im_d02, rm_d02
+    changed_d02, reason_d02 = hook.check_scene_changed_outside_robot(host)
+    assert changed_d02 is True and "scene_changed_outside_robot" in reason_d02
+    assert hook.telemetry_snapshot()["scene_change_k2_blocks"] == 1
+
+
+
 
 
 

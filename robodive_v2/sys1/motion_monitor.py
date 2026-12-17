@@ -81,8 +81,8 @@ class FrameValidityGate:
         exposure_luma_jump: float = 22.0,
         exposure_edge_cos_min: float = 0.72,
         viewpoint_bg_l1_thresh: float = 0.025,
-        viewpoint_edge_cos_max: float = 0.45,
-        viewpoint_norm_l1_min: float = 0.65,
+        viewpoint_edge_cos_max: float = 0.52,
+        viewpoint_norm_l1_min: float = 0.48,
         frozen_tcp_move_m: float = 0.010,
     ) -> None:
         self.min_std = float(min_std)
