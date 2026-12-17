@@ -177,3 +177,5 @@ class StallVerdict:
     gripper_delta: float = 0.0
     frame_id: int = 0
     mono_ts: float = field(default_factory=time.monotonic)
+    no_effect: bool = False
+    no_effect_note: str = ""

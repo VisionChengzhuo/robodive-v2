@@ -23,6 +23,7 @@ from .crops import (
     TargetDetailComposite,
     build_target_detail_composite,
     encode_rgb_jpeg_safe,
+    render_contact_zoom_rgb,
 )
 from .frame_tracker import SameTimestampFrameTracker
 from .live_hook import LiveSimSys1Hook
@@ -32,7 +33,13 @@ from .motion_monitor import (
     PureRGBMotionMonitor,
     TrackedTargetSpec,
 )
-from .stall_guard import ObjectAgnosticStallGuard, compute_rgb_delta_l1
+from .stall_guard import (
+    FailureDedupeResult,
+    FailureDeduplicator,
+    ObjectAgnosticStallGuard,
+    compute_rgb_delta_l1,
+    normalize_failure_cause,
+)
 from .types import (
     ALLOWED_PURE_RGB_PROVENANCE,
     ActionCandidate,
@@ -56,6 +63,8 @@ __all__ = [
     "DEFAULT_KLINK_URL",
     "DEFAULT_LUNA_MODEL",
     "DEFAULT_TERRA_MODEL",
+    "FailureDedupeResult",
+    "FailureDeduplicator",
     "FrameEnvelope",
     "FrameValidityGate",
     "FrameValidityReport",
@@ -80,7 +89,9 @@ __all__ = [
     "build_target_detail_composite",
     "compute_rgb_delta_l1",
     "encode_rgb_jpeg_safe",
+    "normalize_failure_cause",
     "parse_strict_klink_verdict",
+    "render_contact_zoom_rgb",
     "sanitize_error_text",
     "validate_endpoint_url",
 ]
