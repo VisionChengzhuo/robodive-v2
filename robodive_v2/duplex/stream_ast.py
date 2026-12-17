@@ -231,13 +231,24 @@ def estimate_cell_goto_travel_m(
         if rname not in ("goto", "both") or _is_dry_run_true(node):
             continue
         if rname == "both":
+            best_d = 0.0
+            last_nxt: Optional[Tuple[float, float, float]] = None
             for kw in node.keywords:
                 if kw.arg in ("left", "right") and isinstance(kw.value, ast.Dict):
                     for dk, dv in zip(kw.value.keys, kw.value.values):
                         if _const_str(dk) == "xyz":
                             nums = _const_float_tuple(dv)
                             if nums is not None and len(nums) >= 3:
-                                cur_xyz = (nums[0], nums[1], nums[2])
+                                nxt = (nums[0], nums[1], nums[2])
+                                last_nxt = nxt
+                                if cur is not None:
+                                    d_arm = ((nxt[0] - cur[0]) ** 2 + (nxt[1] - cur[1]) ** 2 + (nxt[2] - cur[2]) ** 2) ** 0.5
+                                    best_d = max(best_d, d_arm)
+                                    saw_goto = True
+            if best_d > 0.0:
+                total += best_d
+            if last_nxt is not None:
+                cur = last_nxt
             continue
         xyz_node = None
         by_node = None

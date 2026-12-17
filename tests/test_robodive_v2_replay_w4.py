@@ -236,3 +236,98 @@ def test_wave4_k2_early_readonly_cancel_microhop_and_robodojo_both_fk() -> None:
         ["--bench", "liberopro2", "--task", "libero_spatial_t0_base", "--seed", "152", "--out", "/tmp/o", "--sim-socket", "/tmp/lp2.sock"]
     )
     assert ns.sim_socket == "/tmp/lp2.sock"
+
+    # 5) `estimate_cell_goto_travel_m` handles RoboDojo `both()` cleanly
+    d_both = estimate_cell_goto_travel_m(
+        "robot.both(left={'xyz':(-0.22,-0.12,0.88)}, right={'xyz':(0.24,-0.10,0.88)})",
+        (0.0, -0.10, 0.88),
+    )
+    assert d_both is not None and abs(d_both - 0.24) < 1e-6
+
+
+def test_wave4_never_launches_or_swaps_k2_on_measure_or_zero_motion_turn1(tmp_path: Path) -> None:
+    """V-W4-1 regression: Turn 1 pure `measure(); measure(); look()` MUST launch 0 K=2 standbys and swap 0."""
+    import numpy as np
+    from hexashell.runtime.episode import Settings
+    from hexashell.runtime.session import Session
+
+    class _Turn1MeasureSession(Session):
+        bench = "liberopro2"
+
+        def __init__(self) -> None:
+            self.info = {"task_name": "libero_spatial_t0_base", "eval_seed": 152}
+            self.errors: List[str] = []
+            self._over = False
+            self._step = 0
+
+        @property
+        def over(self) -> bool:
+            return self._over
+
+        def open(self, rec) -> None:
+            pass
+
+        def close(self) -> None:
+            pass
+
+        def tools_text(self) -> str:
+            return "robot.measure(q), robot.look()"
+
+        def dispatch(self, name: str, args: tuple, kwargs: dict) -> Any:
+            if name == "measure":
+                return {"id": 1, "found": True, "center": (0.60, 0.20, 0.03)}
+            if name == "look":
+                self._over = True
+                return None
+            if name == "state":
+                return {"at": (0.25, 0.0, 0.35), "angles": (90.0, 0.0, 0.0), "holding": False}
+            return {}
+
+        def card(self, settings) -> tuple[str, dict]:
+            return "# Task card\nPick up the bowl.\n", {"task": "libero_spatial_t0_base"}
+
+        def start_pictures(self) -> list[tuple[str, np.ndarray]]:
+            return [("agentview", np.zeros((32, 32, 3), dtype=np.uint8))]
+
+        @property
+        def step(self) -> int:
+            return self._step
+
+        @property
+        def step_limit(self) -> int:
+            return 200
+
+        @property
+        def instruction(self) -> str:
+            return "pick up the bowl"
+
+        def over_text(self) -> str:
+            return "Episode complete."
+
+    script = tmp_path / "t1_measure.py"
+    script.write_text(
+        "b=robot.measure(('agentview',(384,300))); p=robot.measure(('agentview',(395,368))); robot.look('all')\n",
+        encoding="utf-8",
+    )
+    rt = RoboDiveV2Runtime(
+        IntegratedConfig(
+            benchmark="liberopro2",
+            mode="robodive_v2",
+            clock_mode="official_stepped",
+            reasoning_effort="high",
+            eval_tier_tag="L0_REPLAY_MOCK",
+        )
+    )
+    settings = Settings(
+        model="gpt-6.2-astra",
+        reasoning_effort="high",
+        script=str(script),
+        stream=False,
+        depth=False,
+        skills=False,
+    )
+    bd = rt.run_episode(_Turn1MeasureSession(), settings, tmp_path / "out")
+    assert bd.k2_standby_launches == 0
+    assert bd.k2_zero_wait_swaps == 0
+    assert bd.overlap_saved_s == 0.0
+

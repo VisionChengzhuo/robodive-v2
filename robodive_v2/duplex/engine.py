@@ -54,7 +54,9 @@ from .stream_ast import (
     IncrementalASTStreamSplitter,
     IncrementalJsonCodeExtractor,
     SpeculativePerceptionIntent,
+    SpeculativePerceptionScanner,
     StreamedStatement,
+    _PARTIAL_MEASURE_OR_FIND_RE,
     code_has_leading_look_without_motion,
     code_has_post_motion_barrier,
     code_has_post_motion_measure_or_find,
@@ -308,6 +310,7 @@ class DuplexDispatchInterceptor:
         self.saw_settle_barrier_in_cell: bool = False
         self.saw_post_motion_barrier_in_cell: bool = False
         self.saw_post_motion_measure_in_cell: bool = False
+        self.saw_any_measure_or_find_in_cell: bool = False
         self.last_motion_clean: bool = True
         self.last_frame_valid: bool = True
         self.last_motion_arm: Optional[str] = None
@@ -317,6 +320,7 @@ class DuplexDispatchInterceptor:
         self.saw_settle_barrier_in_cell = False
         self.saw_post_motion_barrier_in_cell = False
         self.saw_post_motion_measure_in_cell = False
+        self.saw_any_measure_or_find_in_cell = False
         self.last_motion_clean = True
         self.last_frame_valid = True
         self.last_motion_arm = None
@@ -334,6 +338,7 @@ class DuplexDispatchInterceptor:
         # Perception calls: enforce sync_settle_barrier after motion + check speculative SAM 3 prefetch
         if op in ("find", "measure"):
             self.saw_settle_barrier_in_cell = True
+            self.saw_any_measure_or_find_in_cell = True
             if self.saw_motion_in_cell:
                 self.saw_post_motion_barrier_in_cell = True
                 self.saw_post_motion_measure_in_cell = True
@@ -922,6 +927,7 @@ class DuplexEpisodeRunner:
             "code": "",
             "stream_done": True,
             "deferred_k2": None,
+            "consecutive_k2_swaps": 0,
         }
 
         interceptor_ref: List[Optional[DuplexDispatchInterceptor]] = [None]
@@ -975,6 +981,10 @@ class DuplexEpisodeRunner:
         def _k2_blocked_by_code(code_txt: str) -> bool:
             if not code_has_post_motion_barrier(code_txt):
                 return False
+            # Never chain >1 consecutive blind K=2 swap across `goto; look()` barriers:
+            # ensures Astra always inspects a fresh `look()` image at least every other turn!
+            if int(inflight_ctx.get("consecutive_k2_swaps", 0)) >= 1:
+                return True
             # Wave-3c Layer-0 Proprioceptive + Pure-RGB FrameValidityGate 0ms K=2 gate (#147/#148):
             # - Never launch optimistic K=2 on `C`-class cells (`measure`/`find` after motion)
             # - Never launch optimistic K=2 on `E-place` cells (`gripper('open')`; if episode didn't
@@ -1070,10 +1080,13 @@ class DuplexEpisodeRunner:
         def _maybe_launch_cell_start_k2(code_txt: str) -> None:
             """Wave-4 early cell-start K=2 launch for eligible E-grasp & long D cells.
 
-            Launches K=2 BEFORE `descend -> gripper('close') -> lift` begins so the background
-            cloud call overlaps 100% of `descend + close + lift + look()` instead of waiting
-            until `lift` starts (doubling `overlap_saved_s` on grasp turns with zero safety risk).
-            Skips tiny `<12cm` non-holding pre-grasp hops to avoid negative-EV tail waits.
+            Strict fail-closed guards (V-W4-1):
+            1. Cell MUST contain real non-dry-run motion (`_find_first_motion_pos is not None`) —
+               NEVER launches on Turn 1 pure perception / read-only cells!
+            2. Cell MUST NOT contain ANY `measure`/`find` anywhere (so K=2 never runs blind to
+               unseen 3D measurements from this cell).
+            3. `EpisodeThingCache` MUST already have `>= 2` measured objects (independent of barrier).
+            4. Cell MUST NOT be `E-place` (`gripper('open')`).
             """
             if (
                 not self.cfg.enable_k2_double_buffer
@@ -1081,6 +1094,30 @@ class DuplexEpisodeRunner:
                 or self.double_buffer.has_standby_or_inflight
                 or not code_txt
             ):
+                return
+            # Guard 1: Must have real non-dry-run motion in this cell!
+            if SpeculativePerceptionScanner._find_first_motion_pos(code_txt) is None:
+                return
+            # Guard 2: Never launch cell-start K=2 if cell performs ANY `measure`/`find`
+            if _PARTIAL_MEASURE_OR_FIND_RE.search(code_txt) is not None:
+                return
+            # Guard 3: Never launch on E-place (`gripper('open')`)
+            if "gripper(" in code_txt and ("'open'" in code_txt or '"open"' in code_txt):
+                return
+            # Guard 4: Independently require EpisodeThingCache >= 2 measured objects
+            recorded = 0
+            if self.live_sys1_hook is not None:
+                if hasattr(self.live_sys1_hook, "measured_thing_count"):
+                    try:
+                        recorded = int(self.live_sys1_hook.measured_thing_count())
+                    except Exception:
+                        recorded = 0
+                elif hasattr(self.live_sys1_hook, "telemetry_snapshot"):
+                    try:
+                        recorded = int(self.live_sys1_hook.telemetry_snapshot().get("thing_cache_recorded", 0))
+                    except Exception:
+                        recorded = 0
+            if recorded < 2:
                 return
             if _k2_blocked_by_code(code_txt):
                 return
@@ -1351,6 +1388,7 @@ class DuplexEpisodeRunner:
                 cand_used = pending_standby
                 reply = cand_used.reply
                 pending_standby = None
+                inflight_ctx["consecutive_k2_swaps"] = int(inflight_ctx.get("consecutive_k2_swaps", 0)) + 1
                 ep.turns += 1
                 self.tracker.record_turn(1)
                 for k in ep.tokens:
@@ -1384,6 +1422,7 @@ class DuplexEpisodeRunner:
                     ep.conv.tool(call["id"], ep._answer(call))
             else:
                 # Stream live SSE turn with statement-level AST dispatch & speculative SAM 3 prefetch
+                inflight_ctx["consecutive_k2_swaps"] = 0
                 exec_by_idx: Dict[int, StreamedCellExecutor] = {}
                 exec_lock = threading.Lock()
                 ticker: Optional[RealtimeHoldStillTicker] = None
@@ -1584,10 +1623,18 @@ class DuplexEpisodeRunner:
                 ep.end = "finish"
                 return
             if self.double_buffer.has_standby_or_inflight and not ep.session.over:
-                effective_barrier = interceptor.saw_post_motion_barrier_in_cell
+                # Hard fail-closed floor (V-W4-1): NEVER commit a K=2 standby if this turn executed
+                # zero physical motion OR ran any `measure`/`find` whose 3D output K=2 never saw!
+                effective_barrier = (
+                    interceptor.saw_post_motion_barrier_in_cell
+                    or (not interceptor.saw_motion_in_cell)
+                    or interceptor.saw_any_measure_or_find_in_cell
+                )
                 cur_fk_now = get_current_fk()
                 if (
                     effective_barrier
+                    and interceptor.saw_motion_in_cell
+                    and not interceptor.saw_any_measure_or_find_in_cell
                     and not interceptor.saw_post_motion_measure_in_cell
                     and not turn_had_error
                     and not turn_note_changed
