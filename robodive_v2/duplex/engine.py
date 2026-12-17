@@ -85,6 +85,17 @@ _STREAM_EOF = object()
 # Static, immutable, 100% task/object/benchmark/disturbance-agnostic system-prompt addenda.
 # Appended ONCE at episode setup ONLY when `mode == "robodive_v2"` (never in `sync_baseline`)
 # to preserve prefix KV-cache stability and zero upstream `hexashell/` modification.
+ROBODIVE_V2_PROMPT_W9G_GOLD_INLINE = """
+
+# Full-Duplex Streaming Execution Runtime (Balanced Move-First + Inline Dry-Run)
+
+This runtime executes top-level Python statements incrementally as you stream them and prefetches perception queries concurrently with streaming:
+
+1. **Move-First with unobstructed destination view**: Place `robot.measure(...)` calls near the top of the cell so they prefetch while streaming. Check `Thing` validity with `t.found` (never `t.ok`; only `Move` has `.ok`/`.reached` and `Grip` has `.holding`). Chain `approach -> descend -> gripper close -> if g.holding: lift` (and transit above the destination only when the destination is also cleanly localized: `dest.found and not dest.warning`) in the SAME concise cell (~5–12 lines) when the pick target is cleanly localized (`t.found and not t.warning`); if the destination has `dest.warning`, grasp and lift cleanly first before verifying the destination; if the destination is `not found`, move empty-handed above the destination region to localize it with an unobstructed wrist view BEFORE closing the gripper (a held object can occlude the wrist camera).
+2. **Inline `dry_run=True` & precision on tight contacts/releases**: Never spend an entire reply solely on `dry_run=True` — when checking reachability with `dry_run=True`, execute the real move inline in the SAME cell (`if robot.goto(p, dry_run=True).ok: robot.goto(p)`). For tight/articulated contact alignment, uncertain targets (`not t.found` or `t.warning`), or before an unverified release, call `robot.look()` before committing. Keep wrist orientation consistent across consecutive moves to conserve step budget.
+3. **Skip redundant confirmation turns & follow motion notes**: Never spend a reply solely to call `robot.look()` or `print(robot.state())` after a clean free-space move (`m.ok` / `g.holding`). If a motion returns `BLOCKED`, `short of target`, or `NotExecuted`, read its `notes` and adjust clearance or approach angle rather than repeating the identical move.
+"""
+
 ROBODIVE_V2_PROMPT_W9C_TWO_PHASE = """
 
 # Full-Duplex Streaming Execution Runtime (Two-Phase Concise Execution)
@@ -237,6 +248,8 @@ def build_robodive_v2_harness_addendum(
     parts: List[str] = []
     if prof == "w5_light":
         parts.append(ROBODIVE_V2_PROMPT_W5_LIGHT)
+    elif prof == "w9g_gold_inline":
+        parts.append(ROBODIVE_V2_PROMPT_W9G_GOLD_INLINE)
     elif prof == "w9c_two_phase":
         parts.append(ROBODIVE_V2_PROMPT_W9C_TWO_PHASE)
     elif prof == "w9b_concise_fast":

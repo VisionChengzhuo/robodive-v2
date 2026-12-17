@@ -1439,6 +1439,7 @@ def test_wave9_codex2_hardening_all_p0_p1() -> None:
         ROBODIVE_V2_PROMPT_W9_CONCISE_SAFE,
         ROBODIVE_V2_PROMPT_W9B_CONCISE_FAST,
         ROBODIVE_V2_PROMPT_W9C_TWO_PHASE,
+        ROBODIVE_V2_PROMPT_W9G_GOLD_INLINE,
         build_robodive_v2_harness_addendum,
     )
     from robodive_v2.duplex.latency_tracker import LatencyBreakdownTracker
@@ -1492,6 +1493,22 @@ def test_wave9_codex2_hardening_all_p0_p1() -> None:
         )
     )
     assert ns_w9c.prompt_profile == "w9c_two_phase" and ns_w9c.effective_k2_double_buffer() is False
+
+    # 0d) Wave-9g `w9g_gold_inline` prompt profile (#672): verbatim `w6b_gold` Rule 1 & 3 + inline dry_run Rule 2,
+    #     strictly zero task/object/benchmark words and K2=OFF default
+    add_w9g = build_robodive_v2_harness_addendum(
+        prompt_profile="w9g_gold_inline", enable_compound_cell_prompt=True, two_hands=False
+    )
+    assert add_w9g == ROBODIVE_V2_PROMPT_W9G_GOLD_INLINE
+    assert "dest.found and not dest.warning" in add_w9g and "dry_run=True).ok" in add_w9g
+    for forbidden in ("book", "caddy", "bowl", "basket", "pudding", "drawer", "mug", "libero", "robodojo", "target.ok"):
+        assert forbidden not in add_w9g.lower()
+    ns_w9g = config_from_args(
+        build_arg_parser().parse_args(
+            ["--bench", "liberopro2", "--task", "t0", "--seed", "1", "--out", "/tmp/x", "--prompt-profile", "w9g_gold_inline"]
+        )
+    )
+    assert ns_w9g.prompt_profile == "w9g_gold_inline" and ns_w9g.effective_k2_double_buffer() is False
 
     # 1) P0-A: Move.notes slip detection & unexpected holding: True->False transition (NO .dropped attr!)
     import threading
