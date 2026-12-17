@@ -723,7 +723,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
     ap.add_argument("--eval-tier-tag", default="")
     ap.add_argument("--dev-proxy-only", action="store_true")
     ap.add_argument("--out", required=True)
-    ap.add_argument("--config", default=None)
+    ap.add_argument("--config", default=str(Path(__file__).resolve().parents[1] / "config" / "benches.yml"))
     ap.add_argument("--python", default=None)
     ap.add_argument("--env-file", default=None)
     ap.add_argument("--egl", default=None)

@@ -1,0 +1,54 @@
+# RoboDive v2 XPolicyLab deploy config (mirrors upstream xpolicylab/HexaShell/deploy.yml,
+# routing through robodive_v2.eval.xpl_policy.RoboDivePolicyHost based on ROBODIVE_MODE).
+policy_name: RoboDiveV2
+protocol: ws
+host: localhost
+port: null
+bench_name: null
+task_name: null
+ckpt_name: null
+env_cfg_type: null
+seed: null
+action_type: joint
+gpu_id: null
+eval_batch: false
+
+# -- RoboDive v2 mode switch (overridden by ROBODIVE_MODE / ROBODIVE_* env vars) ----------------
+robodive_mode: robodive_v2
+robodive_clock_mode: official_stepped
+
+# -- the agent (identical defaults to upstream HexaShell Agent Track rules) ---------------------
+api: openai
+api_base: https://api.example.com/v1
+api_key_file: ~/.config/hexashell/api-key
+ca_file: ""
+model: gpt-6.2-astra
+reasoning_effort: xhigh
+thinking_display: summarized
+max_tokens: 32000
+stream: true
+history_reasoning: false
+skills: false
+ladder: false
+two_hands: false
+
+# -- limits of one episode ----------------------------------------------------------------------
+max_turns: 100
+budget_s: 5400
+nudges: 3
+images_max: 90
+images_low: 60
+images_bytes_max: 10000000
+jpeg_quality: 90
+context_window: 262144
+compact_limit: 0
+cell_cpu_s: 120
+cell_idle_s: 150
+cell_total_s: 1800
+motion: v2
+
+# -- perception & plumbing ----------------------------------------------------------------------
+sam3_url: http://127.0.0.1:18300
+poll_s: 20.0
+wrap_up_s: 30.0
+result_dir: results

@@ -1,0 +1,97 @@
+"""Zero-intrusion XPolicyLab PolicyHost wrapper for RoboDojo (`sync_baseline` vs `robodive_v2`).
+
+Subclasses `hexashell.xpl.adapter.PolicyHost` without modifying any upstream file under
+`hexashell/` or `xpolicylab/HexaShell/`. Routes episode execution through
+`robodive_v2.integrated.play_robodojo(...)` according to `ROBODIVE_MODE` and `ROBODIVE_*`
+environment variables (or `deploy.yml` keys), ensuring both `sync_baseline` and `robodive_v2`
+emit transparent latency breakdowns and protocol metadata identically.
+"""
+
+from __future__ import annotations
+
+import os
+from pathlib import Path
+import traceback
+from typing import Any, Mapping
+
+from hexashell.xpl.adapter import PolicyHost
+from hexashell.xpl.bridge import Bridge
+
+from ..integrated import IntegratedConfig, play_robodojo
+
+
+def _env_or_cfg(cfg: Mapping[str, Any], key: str, default: Any = None) -> Any:
+    env_val = os.environ.get("ROBODIVE_" + key.upper())
+    if env_val is not None and env_val != "":
+        return env_val
+    return cfg.get(f"robodive_{key}", cfg.get(key, default))
+
+
+def _as_bool(val: Any, default: bool) -> bool:
+    if val is None:
+        return default
+    if isinstance(val, bool):
+        return val
+    return str(val).strip().lower() in ("1", "true", "yes", "on")
+
+
+def _as_opt_int(val: Any) -> int | None:
+    if val is None or str(val).strip() == "":
+        return None
+    return int(val)
+
+
+def build_robodojo_integrated_config(cfg: Mapping[str, Any] | None = None) -> IntegratedConfig:
+    """Build `IntegratedConfig(benchmark='robodojo', ...)` from `ROBODIVE_*` env + deploy cfg."""
+    raw = dict(cfg or {})
+    mode = str(_env_or_cfg(raw, "mode", "robodive_v2")).strip().lower()
+    if mode not in ("sync_baseline", "robodive_v2"):
+        raise ValueError(f"Invalid ROBODIVE_MODE={mode!r}; expected 'sync_baseline' or 'robodive_v2'")
+
+    clock_mode = str(_env_or_cfg(raw, "clock_mode", "official_stepped")).strip().lower()
+    if clock_mode not in ("official_stepped", "realtime_hold_still_20hz"):
+        raise ValueError(f"Invalid ROBODIVE_CLOCK_MODE={clock_mode!r}")
+
+    effort_raw = _env_or_cfg(raw, "reasoning_effort", None)
+    effort = str(effort_raw).strip().lower() if effort_raw else None
+
+    return IntegratedConfig(
+        benchmark="robodojo",
+        mode=mode,  # type: ignore[arg-type]
+        clock_mode=clock_mode,  # type: ignore[arg-type]
+        reasoning_effort=effort,
+        max_turns_cap=_as_opt_int(_env_or_cfg(raw, "max_turns_cap", _env_or_cfg(raw, "max_turns", None))),
+        images_max_cap=_as_opt_int(_env_or_cfg(raw, "images_max_cap", None)),
+        images_low_cap=_as_opt_int(_env_or_cfg(raw, "images_low_cap", None)),
+        stress_clock_scale=float(_env_or_cfg(raw, "stress_clock_scale", 1.0)),
+        stress_max_steps=_as_opt_int(_env_or_cfg(raw, "stress_max_steps", None)),
+        dev_proxy_only=_as_bool(_env_or_cfg(raw, "dev_proxy_only", False), False),
+        eval_tier_tag=str(_env_or_cfg(raw, "eval_tier_tag", "") or ""),
+        enable_stream_ast_dispatch=_as_bool(_env_or_cfg(raw, "enable_stream_ast_dispatch", True), True),
+        enable_speculative_prefetch=_as_bool(_env_or_cfg(raw, "enable_speculative_prefetch", True), True),
+        enable_k2_double_buffer=_as_bool(_env_or_cfg(raw, "enable_k2_double_buffer", True), True),
+        enable_commit_lock_barrier=_as_bool(_env_or_cfg(raw, "enable_commit_lock_barrier", True), True),
+        enable_sys1_jev_verify=_as_bool(_env_or_cfg(raw, "enable_sys1_jev_verify", False), False),
+        enable_sys1_motion_monitor=_as_bool(_env_or_cfg(raw, "enable_sys1_motion_monitor", True), True),
+        enable_t3j_triangulation=_as_bool(_env_or_cfg(raw, "enable_t3j_triangulation", False), False),
+        enable_episode_thing_cache=_as_bool(_env_or_cfg(raw, "enable_episode_thing_cache", True), True),
+        enable_active_look_from=_as_bool(_env_or_cfg(raw, "enable_active_look_from", False), False),
+        enable_pre_descend_refine=_as_bool(_env_or_cfg(raw, "enable_pre_descend_refine", False), False),
+        enable_sys0_midmotion_preempt=_as_bool(_env_or_cfg(raw, "enable_sys0_midmotion_preempt", True), True),
+        enable_bimanual_k4_alignment=_as_bool(_env_or_cfg(raw, "enable_bimanual_k4_alignment", True), True),
+        enable_dual_arm_fault_isolation=_as_bool(_env_or_cfg(raw, "enable_dual_arm_fault_isolation", True), True),
+        enable_soft_breakaway_lift=_as_bool(_env_or_cfg(raw, "enable_soft_breakaway_lift", True), True),
+    )
+
+
+class RoboDivePolicyHost(PolicyHost):
+    """Drop-in XPolicyLab PolicyHost routing episodes to `robodive_v2.integrated.play_robodojo`."""
+
+    def _episode(self, bridge: Bridge, info: dict[str, Any]) -> None:
+        try:
+            icfg = build_robodojo_integrated_config(self.cfg)
+            play_robodojo(bridge, info, self.cfg, Path(self.result_dir), integrated_cfg=icfg)
+        except Exception:  # noqa: BLE001 - reported, and the client is released below
+            print("[RoboDiveV2] the episode failed:\n" + traceback.format_exc(), flush=True)
+        finally:
+            bridge.finish()

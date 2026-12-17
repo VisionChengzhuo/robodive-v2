@@ -102,7 +102,7 @@ def test_integrated_cli_and_config_parity() -> None:
     args_v2 = ap.parse_args(
         [
             "--bench", "liberopro2",
-            "--task", "libero_spatial_t0_base",
+            "--task", "libero_goal_t9_S15",
             "--seed", "152",
             "--mode", "robodive_v2",
             "--clock-mode", "realtime_hold_still_20hz",
@@ -550,3 +550,89 @@ def test_integrated_sys0_dry_run_and_end_to_end_episode_modes(tmp_path: Path) ->
         assert "overlap_saved_s" in data and "stream_ast_lead_s" in data
         # Prior sibling episode MUST remain completely untouched!
         assert json.loads(prior_res.read_text(encoding="utf-8"))["robodive_v2_config"]["mode"] == "prior_sentinel"
+
+
+def test_robodojo_xpl_policy_host_env_routing(monkeypatch, tmp_path: Path) -> None:
+    """Verify RoboDivePolicyHost routes ROBODIVE_MODE/ROBODIVE_* cleanly to play_robodojo."""
+    from robodive_v2.eval import xpl_policy
+
+    monkeypatch.setenv("ROBODIVE_MODE", "robodive_v2")
+    monkeypatch.setenv("ROBODIVE_CLOCK_MODE", "official_stepped")
+    monkeypatch.setenv("ROBODIVE_MAX_TURNS_CAP", "25")
+    monkeypatch.setenv("ROBODIVE_EVAL_TIER_TAG", "L1_LOCAL_27B_PROXY")
+    monkeypatch.setenv("ROBODIVE_DEV_PROXY_ONLY", "1")
+
+    icfg = xpl_policy.build_robodojo_integrated_config({"model": "qwen3.8-27b-l1-proxy"})
+    assert icfg.benchmark == "robodojo"
+    assert icfg.mode == "robodive_v2"
+    assert icfg.max_turns_cap == 25
+    assert icfg.eval_tier_tag == "L1_LOCAL_27B_PROXY"
+    assert icfg.dev_proxy_only is True
+    assert icfg.effective_reasoning_effort() == "xhigh"
+
+    captured: List[Any] = []
+
+    def _fake_play(bridge, info, cfg, result_dir, *, integrated_cfg=None):
+        captured.append((info, integrated_cfg))
+
+    class _FakeBridge:
+        def __init__(self) -> None:
+            self.finished = False
+
+        def finish(self) -> None:
+            self.finished = True
+
+    monkeypatch.setattr(xpl_policy, "play_robodojo", _fake_play)
+    host = xpl_policy.RoboDivePolicyHost({"action_type": "joint", "result_dir": str(tmp_path)})
+    br = _FakeBridge()
+    host._episode(br, {"task_name": "pick_cup"})  # type: ignore[arg-type]
+    assert br.finished is True
+    assert len(captured) == 1
+    assert captured[0][0]["task_name"] == "pick_cup"
+    assert captured[0][1].mode == "robodive_v2"
+    assert captured[0][1].eval_tier_tag == "L1_LOCAL_27B_PROXY"
+
+    # Also verify sync_baseline switch via ROBODIVE_MODE=sync_baseline and ROBODIVE_MAX_TURNS alias
+    monkeypatch.delenv("ROBODIVE_MAX_TURNS_CAP", raising=False)
+    monkeypatch.setenv("ROBODIVE_MAX_TURNS", "18")
+    monkeypatch.setenv("ROBODIVE_MODE", "sync_baseline")
+    icfg_sync = xpl_policy.build_robodojo_integrated_config({})
+    assert icfg_sync.mode == "sync_baseline"
+    assert icfg_sync.max_turns_cap == 18
+    assert icfg_sync.to_duplex_config().enable_k2_double_buffer is False
+
+    # Verify LIBERO-Pro 2.0 CLI `--set` passthrough (model, api_base, budget_s, max_turns, history_reasoning)
+    from hexashell.benches.run import settings_for
+
+    ap = build_arg_parser()
+    cli_args = ap.parse_args(
+        [
+            "--bench", "liberopro2",
+            "--task", "libero_goal_t9_S15",
+            "--seed", "152",
+            "--mode", "robodive_v2",
+            "--dev-proxy-only",
+            "--eval-tier-tag", "L1_LOCAL_27B_PROXY",
+            "--out", str(tmp_path),
+            "--set", "model=qwen3.8-27b-l1-proxy",
+            "--set", "api_base=http://127.0.0.1:18400/v1",
+            "--set", "budget_s=600",
+            "--set", "max_turns=15",
+            "--set", "history_reasoning=true",
+        ]
+    )
+    icfg_cli = config_from_args(cli_args)
+    sets = list(cli_args.set) + [
+        f"reasoning_effort={icfg_cli.effective_reasoning_effort()}",
+        "depth=false",
+        "skills=false",
+    ]
+    s_obj = settings_for("liberopro2", cli_args.task, cli_args.config, sets)
+    assert s_obj.model == "qwen3.8-27b-l1-proxy"
+    assert s_obj.api_base == "http://127.0.0.1:18400/v1"
+    assert s_obj.budget_s == pytest.approx(600.0)
+    assert s_obj.max_turns == 15
+    assert s_obj.history_reasoning is True
+    assert s_obj.depth is False and s_obj.skills is False
+
+
