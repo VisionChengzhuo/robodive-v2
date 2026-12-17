@@ -447,6 +447,10 @@ class Sam3TrackerHTTPClient:
                 "image_b64": _encode_rgb_b64(rgb, jpeg_quality=self.jpeg_quality),
                 "return_mask": True,
             }
+            if robot_mask is not None:
+                # Send compact FK RobotPixels RLE so server gates conditioning memory writes
+                # BEFORE committing arm-occluded init masks (Codex #2 P0-4).
+                payload["robot_mask_rle"] = mask_to_rle(robot_mask)
             if image_id:
                 payload["image_id"] = str(image_id)
             if init_mask is not None:

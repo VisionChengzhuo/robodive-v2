@@ -1421,8 +1421,9 @@ def test_wave8_checkpoint_tracker_rle_http_sidecar_and_fail_open():
             self.resets = []
             self.mode = "visible"  # visible | moved | occluded
 
-        def init_track(self, track_id, rgb, *, point_uv=None, bbox_xyxy=None, init_mask=None, image_id=None, return_mask=True):
+        def init_track(self, track_id, rgb, *, point_uv=None, bbox_xyxy=None, init_mask=None, robot_mask=None, image_id=None, return_mask=True):
             h, w = rgb.shape[:2]
+            self.last_init_robot_mask = robot_mask
             mk = np.zeros((h, w), dtype=bool)
             cx = int(round(point_uv[0])) if point_uv else 80
             cy = int(round(point_uv[1])) if point_uv else 120
@@ -1475,9 +1476,12 @@ def test_wave8_checkpoint_tracker_rle_http_sidecar_and_fail_open():
         assert h_info["ok"] is True and h_info["gpu_name"] == "FakeGPU"
 
         rgb = _textured_rgb(240, 320, seed=11)
-        obs0 = client.init_track("t1", rgb, init_uv=(80.0, 120.0))
+        rm_init = np.zeros((240, 320), dtype=bool)
+        obs0 = client.init_track("t1", rgb, init_uv=(80.0, 120.0), robot_mask=rm_init)
         assert obs0.ok is True and obs0.occluded is False and obs0.centroid_uv is not None
         assert abs(obs0.centroid_uv[0] - 80.0) <= 2.0 and obs0.track_step_ms > 0.0
+        # Codex #2 P0-4: server MUST receive robot_mask_rle on /track/init before writing conditioning memory!
+        assert getattr(fake_eng, "last_init_robot_mask", None) is not None and fake_eng.last_init_robot_mask.shape == (240, 320)
 
         fake_eng.mode = "moved"
         rm_none = np.zeros((240, 320), dtype=bool)
@@ -1679,17 +1683,53 @@ def test_wave8_live_hook_checkpoint_tracker_carry_receptacle_and_async_silent_fi
     _, sig_cal = hook.poll_host_frame(host, sim_step=20, generation=2, action_dispatched=True)
     assert sig_cal is not None and abs(sig_cal.confidence - 0.62) < 0.01
     #    (g) Unambiguous 1-shot carry_receptacle D02 at `action_dispatched=True` (>=5.5cm, intact area, TCP >75px clear!)
+    #        PLUS Codex #2 P0-4 fail-closed checks: missing TCP or missing init_area MUST reject 1-shot,
+    #        and polling the exact same RGB frame / same sim_step twice MUST NOT satisfy 2-frame confirmation!
     state["score"] = 0.94
     state["cx"] = 150
     host.tcp = (p_obj[0], p_obj[1], 0.04)
     hook.on_after_dispatch("gripper", ("close",), {}, SimpleNamespace(holding=True), host=host, sim_step=21)
     hook.on_before_dispatch("goto", ((p_rec[0], p_rec[1], 0.14),), {}, host=host)
-    state["cx"] = 250  # unambiguous ~31cm shift, intact rad=14, TCP far at p_obj (u=80 -> 70px? move TCP to u=40!)
-    host.tcp = tuple(float(v) for v in cam.on_plane([(40.0, 120.0)], 0.20)[0])
+    state["cx"] = 250
     im_d02_one = im_base.copy()
     cv2.circle(im_d02_one, (250, 120), 14, (235, 60, 40), -1)
     host.img = im_d02_one
-    _, sig_d02_1shot = hook.poll_host_frame(host, sim_step=22, generation=2, action_dispatched=True)
+    # Fail-closed when init_mask_area == 0 OR tcp_xyz is None:
+    meta_missing = dict(hook._ckpt_track_meta)
+    meta_missing["init_mask_area"] = 0
+    _, sig_no_area = hook._evaluate_checkpoint_track_frame(
+        meta_missing, rgb=im_d02_one, camera=cam, robot_mask=host.rmask,
+        tcp_xyz=tuple(float(v) for v in cam.on_plane([(40.0, 120.0)], 0.20)[0]),
+        action_dispatched=True, frame_id=101, sim_step=22, mono_ts=1.0, generation=2,
+    )
+    assert sig_no_area is None
+    meta_ok = dict(hook._ckpt_track_meta)
+    _, sig_no_tcp = hook._evaluate_checkpoint_track_frame(
+        meta_ok, rgb=im_d02_one, camera=cam, robot_mask=host.rmask,
+        tcp_xyz=None, action_dispatched=True, frame_id=102, sim_step=22, mono_ts=1.0, generation=2,
+    )
+    assert sig_no_tcp is None
+    # Same exact unchanged RGB frame polled twice MUST NOT satisfy 2-frame confirmation!
+    meta_fresh = dict(hook._ckpt_track_meta)
+    _, sig_dup_same_img = hook._evaluate_checkpoint_track_frame(
+        meta_fresh, rgb=im_d02_one, camera=cam, robot_mask=host.rmask,
+        tcp_xyz=None, action_dispatched=False, frame_id=103, sim_step=23, mono_ts=1.1, generation=2,
+    )
+    assert sig_dup_same_img is None
+    # Same sim_step with modified image also MUST NOT satisfy 2-frame confirmation!
+    im_d02_mod = im_d02_one.copy()
+    cv2.circle(im_d02_mod, (20, 20), 6, (240, 240, 240), -1)
+    meta_fresh2 = dict(hook._ckpt_track_meta)
+    _, sig_dup_same_step = hook._evaluate_checkpoint_track_frame(
+        meta_fresh2, rgb=im_d02_mod, camera=cam, robot_mask=host.rmask,
+        tcp_xyz=None, action_dispatched=False, frame_id=104, sim_step=22, mono_ts=1.2, generation=2,
+    )
+    assert sig_dup_same_step is None
+    # Now valid unambiguous 1-shot with real TCP >75px clear and init_mask_area > 0 -> succeeds cleanly!
+    hook._clear_ckpt_pending_confirm(hook._ckpt_track_meta["track_id"])
+    host.tcp = tuple(float(v) for v in cam.on_plane([(40.0, 120.0)], 0.20)[0])
+    host.img = im_d02_mod
+    _, sig_d02_1shot = hook.poll_host_frame(host, sim_step=25, generation=2, action_dispatched=True)
     assert sig_d02_1shot is not None and sig_d02_1shot.anchor_id == "thing_2_plate"
     state["score"] = 0.95
     host.img = im_base

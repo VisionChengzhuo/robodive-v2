@@ -15,6 +15,7 @@ Zero simulator depth, zero simulator GT, zero modifications to upstream `hexashe
 
 from __future__ import annotations
 
+import hashlib
 import math
 import threading
 import time
@@ -1119,6 +1120,7 @@ class LiveSimSys1Hook:
                     tcp_xyz=tcp_xyz,
                     action_dispatched=bool(action_dispatched),
                     frame_id=fid,
+                    sim_step=int(sim_step),
                     mono_ts=now_ts,
                     generation=int(generation),
                 )
@@ -1667,6 +1669,8 @@ class LiveSimSys1Hook:
                     "move_thresh_m": move_thresh,
                     "pending_confirm_xy": None,
                     "pending_confirm_frame_id": -1,
+                    "pending_confirm_sim_step": -1,
+                    "pending_confirm_digest": "",
                 }
                 self._telemetry["ckpt_tracker_inits"] += 1
                 if phase == "carry_receptacle":
@@ -1690,6 +1694,8 @@ class LiveSimSys1Hook:
             if self._ckpt_track_meta is not None and self._ckpt_track_meta.get("track_id") == track_id:
                 self._ckpt_track_meta["pending_confirm_xy"] = None
                 self._ckpt_track_meta["pending_confirm_frame_id"] = -1
+                self._ckpt_track_meta["pending_confirm_sim_step"] = -1
+                self._ckpt_track_meta["pending_confirm_digest"] = ""
 
     def _evaluate_checkpoint_track_frame(
         self,
@@ -1701,6 +1707,7 @@ class LiveSimSys1Hook:
         tcp_xyz: Optional[Tuple[float, float, float]] = None,
         action_dispatched: bool = False,
         frame_id: int,
+        sim_step: int = 0,
         mono_ts: float,
         generation: int,
         image_id: Optional[str] = None,
@@ -1802,31 +1809,46 @@ class LiveSimSys1Hook:
         new_world = old_target + delta
 
         # Guard C: Consecutive 2-frame consistency for `carry_receptacle`, with an ultra-strict
-        # 1-shot unlock at `action_dispatched=True` (end of non-segmented goto) ONLY when shift is
-        # unambiguous (>=5.5cm & >=12px), mask area tightly intact ([0.70, 1.30]), TCP >75px clear,
-        # and object_score >= 0.65 (paired with non-destructive refuse-once `is_open` in Sys0).
+        # FAIL-CLOSED 1-shot unlock at `action_dispatched=True` (end of non-segmented goto) ONLY
+        # when init_area > 0, tcp_min_dist_px is known and >75px, area ratio in [0.70, 1.30],
+        # shift >=5.5cm & >=12px, and object_score >= 0.65 (Codex #2 P0-4).
         if phase == "carry_receptacle":
             unambiguous_one_shot = (
                 bool(action_dispatched)
                 and horiz_disp >= 0.055
                 and px_disp >= 12.0
                 and float(obs.object_score) >= 0.65
-                and (init_area <= 0 or (0.70 <= area_ratio <= 1.30))
-                and (tcp_min_dist_px is None or tcp_min_dist_px > 75.0)
+                and init_area > 0
+                and (0.70 <= area_ratio <= 1.30)
+                and tcp_min_dist_px is not None
+                and tcp_min_dist_px > 75.0
             )
             if not unambiguous_one_shot:
                 prev_xy = meta.get("pending_confirm_xy")
                 prev_fid = int(meta.get("pending_confirm_frame_id", -1))
+                prev_sim_step = int(meta.get("pending_confirm_sim_step", -1))
+                prev_digest = str(meta.get("pending_confirm_digest") or "")
+                cur_digest = hashlib.blake2b(np.ascontiguousarray(rgb[::4, ::4, :3]).tobytes(), digest_size=8).hexdigest()
                 cur_xy = (float(new_world[0]), float(new_world[1]))
+                is_fresh_frame = (
+                    int(frame_id) != prev_fid
+                    and cur_digest != prev_digest
+                    and (int(sim_step) <= 0 or prev_sim_step <= 0 or int(sim_step) > prev_sim_step)
+                )
+                if prev_xy is not None and not is_fresh_frame:
+                    # Stale/duplicate poll of unchanged frame or non-advancing sim_step:
+                    # keep original pending anchor intact and refuse confirmation.
+                    return obs, None
                 if (
                     prev_xy is None
-                    or int(frame_id) == prev_fid
                     or math.hypot(cur_xy[0] - float(prev_xy[0]), cur_xy[1] - float(prev_xy[1])) > 0.035
                 ):
                     with self._lock:
                         if self._ckpt_track_meta is not None and self._ckpt_track_meta.get("track_id") == tid:
                             self._ckpt_track_meta["pending_confirm_xy"] = cur_xy
                             self._ckpt_track_meta["pending_confirm_frame_id"] = int(frame_id)
+                            self._ckpt_track_meta["pending_confirm_sim_step"] = int(sim_step)
+                            self._ckpt_track_meta["pending_confirm_digest"] = cur_digest
                         self._measure_drift_detected = True
                     return obs, None
             self._clear_ckpt_pending_confirm(tid)
@@ -1896,6 +1918,7 @@ class LiveSimSys1Hook:
             robot_mask=robot_mask,
             tcp_xyz=tcp_xyz,
             frame_id=fid,
+            sim_step=int(sim_step),
             mono_ts=now_ts,
             generation=int(generation),
             image_id=image_id,
