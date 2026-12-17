@@ -292,10 +292,12 @@ class DuplexDispatchInterceptor:
         self._frame_counter: int = 0
         self.saw_motion_in_cell: bool = False
         self.saw_settle_barrier_in_cell: bool = False
+        self.saw_post_motion_barrier_in_cell: bool = False
 
     def reset_cell_flags(self) -> None:
         self.saw_motion_in_cell = False
         self.saw_settle_barrier_in_cell = False
+        self.saw_post_motion_barrier_in_cell = False
 
     def dispatch(self, name: str, args: tuple, kwargs: dict) -> Any:
         op = str(name or "").strip().lower()
@@ -310,6 +312,8 @@ class DuplexDispatchInterceptor:
         # Perception calls: enforce sync_settle_barrier after motion + check speculative SAM 3 prefetch
         if op in ("find", "measure"):
             self.saw_settle_barrier_in_cell = True
+            if self.saw_motion_in_cell:
+                self.saw_post_motion_barrier_in_cell = True
             if self.saw_motion_in_cell and self._get_latest_frame is not None:
                 self.safety.acquire_settle_barrier(
                     self._get_latest_frame,
@@ -326,6 +330,8 @@ class DuplexDispatchInterceptor:
         # Render / camera image capture calls
         if op in ("look", "look_from", "image"):
             self.saw_settle_barrier_in_cell = True
+            if self.saw_motion_in_cell:
+                self.saw_post_motion_barrier_in_cell = True
             if self.saw_motion_in_cell and self._get_latest_frame is not None:
                 self.safety.acquire_settle_barrier(
                     self._get_latest_frame,
@@ -875,7 +881,7 @@ class DuplexEpisodeRunner:
                 predicted_start_fk=pred_fk,
                 remaining_est_s=est_rem_s,
                 progress_frac=max(self.cfg.k2_min_progress_frac, 0.25),
-                has_pending_barrier=interceptor.saw_settle_barrier_in_cell,
+                has_pending_barrier=interceptor.saw_post_motion_barrier_in_cell,
             )
 
         interceptor = DuplexDispatchInterceptor(
@@ -893,6 +899,9 @@ class DuplexEpisodeRunner:
         try:
             ep._setup()
             adapter.gateway = ep.gateway
+            # Bind live HexaShell dispatch to perception prefetcher once session.open() has run
+            if self.sys1_perception is not None and hasattr(self.sys1_perception, "bind_dispatch"):
+                self.sys1_perception.bind_dispatch(orig_dispatch, dispatch_lock)
             self._run_duplex_loop(
                 ep,
                 interceptor,
@@ -1191,7 +1200,7 @@ class DuplexEpisodeRunner:
                     cell_ok=not turn_had_error,
                     instruction_changed=turn_note_changed,
                     has_disturbance=disturbance_seen_in_turn[0],
-                    has_settle_barrier=interceptor.saw_settle_barrier_in_cell,
+                    has_settle_barrier=interceptor.saw_post_motion_barrier_in_cell,
                 )
                 if swap.accepted and swap.candidate is not None:
                     pending_standby = swap.candidate

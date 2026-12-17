@@ -721,4 +721,114 @@ def test_robodive_v2_gateway_error_handling_and_events_parity(monkeypatch, tmp_p
     assert bd.mode == "robodive_v2"
 
 
+def test_stress_liberopro2_server_expands_horizon_symmetrically(monkeypatch) -> None:
+    """Fix #68: StressLiberoPro2Server expands sim.horizon & rs.horizon strictly when stress_max_steps is set."""
+    from robodive_v2.eval.liberopro2_stress_server import (
+        StressLiberoPro2Server,
+        StressLiberoPro2Session,
+        _UpstreamLiberoPro2Server,
+    )
+
+    class _DummyRS:
+        horizon = 1000
+
+    class _DummySim:
+        horizon = 220
+        rs = _DummyRS()
+
+    def _fake_upstream_open(self, task, seed, size=512, init_state=0, depth=False):
+        self.sim = _DummySim()
+        return {"facts": {"horizon": 220}, "start": {}, "seconds": 0.1, "level": 0.0, "record": {}}
+
+    monkeypatch.setattr(_UpstreamLiberoPro2Server, "open", _fake_upstream_open)
+
+    srv = StressLiberoPro2Server()
+    out_official = srv.open("libero_spatial_t0_D01", 152, stress_max_steps=None)
+    assert srv.sim.horizon == 220
+    assert out_official["facts"]["horizon"] == 220
+
+    out_stress = srv.open("libero_spatial_t0_D01", 152, stress_max_steps=1200)
+    assert srv.sim.horizon == 1200
+    assert srv.sim.rs.horizon >= 1250
+    assert out_stress["facts"]["horizon"] == 1200
+
+    sess = StressLiberoPro2Session(
+        {"task_name": "libero_spatial_t0_D01", "eval_seed": 152},
+        python="python3",
+        stress_max_steps=600,
+    )
+    assert sess.open_args()["stress_max_steps"] == 600
+
+
+def test_live_bound_prefetch_hits_and_k2_post_motion_barrier_semantics() -> None:
+    """Fix #68: late-bound live prefetch hits SAM 3 cache + K=2 allows measure->goto but guards goto->look."""
+    import threading
+
+    icfg = IntegratedConfig(
+        benchmark="liberopro2",
+        mode="robodive_v2",
+        enable_speculative_prefetch=True,
+        enable_k2_double_buffer=True,
+    )
+    rt = RoboDiveV2Runtime(icfg)
+    rt.runner.tracker.start_episode()
+
+    dispatch_lock = threading.RLock()
+    raw_calls: List[str] = []
+
+    def _raw_dispatch(name: str, args: tuple, kwargs: dict) -> Any:
+        raw_calls.append(f"{name}:{args}")
+        if name == "find":
+            time.sleep(0.04)  # Simulate 40ms SAM 3 call
+            return [{"mask_id": 1, "label": args[1]}]
+        return {"ok": True}
+
+    rt.perc_bridge.bind_dispatch(_raw_dispatch, dispatch_lock)
+
+    # Fire mid-stream speculative prefetch, wait for it to finish, then dispatch `find`
+    from robodive_v2.duplex import PrefetchRequest
+
+    rt.perc_bridge.prefetch_perception(
+        PrefetchRequest(
+            request_id="pf_1",
+            query="cream cheese box",
+            op_kind="find",
+            cam="agentview",
+            frame_id=1,
+            mono_ts=time.monotonic(),
+        )
+    )
+    time.sleep(0.07)
+
+    interceptor = DuplexDispatchInterceptor(
+        _raw_dispatch,
+        config=rt.duplex_cfg,
+        safety=rt.runner.safety,
+        tracker=rt.runner.tracker,
+        sys1_perception=rt.perc_bridge,
+        dispatch_lock=dispatch_lock,
+    )
+
+    # Cell A: pre-motion `find` hits prefetched SAM 3 cache -> then `goto` has NO post-motion barrier!
+    res = interceptor.dispatch("find", ("agentview", "cream cheese box"), {})
+    assert res == [{"mask_id": 1, "label": "cream cheese box"}]
+    assert len(raw_calls) == 1  # Zero duplicate SAM 3 round-trip!
+    assert interceptor.saw_settle_barrier_in_cell is True
+    assert interceptor.saw_post_motion_barrier_in_cell is False
+
+    interceptor.dispatch("goto", ((0.30, 0.0, 0.25),), {})
+    assert interceptor.saw_motion_in_cell is True
+    assert interceptor.saw_post_motion_barrier_in_cell is False  # K=2 allowed during measure->goto!
+
+    # Post-motion `look` sets `saw_post_motion_barrier_in_cell` -> K=2 standby properly guarded!
+    interceptor.dispatch("look", ("all",), {})
+    assert interceptor.saw_post_motion_barrier_in_cell is True
+
+    bd = rt.runner.tracker.finalize()
+    assert bd.prefetch_hits == 1
+    assert bd.prefetch_saved_s >= 0.02
+    rt.close()
+
+
+
 

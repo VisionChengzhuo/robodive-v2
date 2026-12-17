@@ -235,10 +235,36 @@ class IntegratedConfig:
 # Protocol Bridges (`perception`, `sys1`, `sys0` <-> `duplex`)
 # ---------------------------------------------------------------------------
 class PerceptionToDuplexBridge:
-    """Adapts `RoboDivePerceptionFacade` to `Sys1PerceptionProtocol` cleanly."""
+    """Adapts `RoboDivePerceptionFacade` to `Sys1PerceptionProtocol` cleanly.
+
+    Supports late binding (`bind_dispatch`) to HexaShell's live `session.dispatch` after
+    `session.open(...)` so mid-stream SAM 3 prefetch executes real `find`/`measure` calls
+    and caches exact HexaShell `Mask`/`Thing` objects with honest saved-latency accounting.
+    """
 
     def __init__(self, facade: RoboDivePerceptionFacade) -> None:
         self.facade = facade
+        self._dispatch_bound = False
+
+    def bind_dispatch(self, raw_dispatch: Callable[[str, tuple, dict], Any], dispatch_lock: Any) -> None:
+        """Bind live HexaShell `session.dispatch` for real mid-stream SAM 3 prefetch."""
+        if self._dispatch_bound:
+            return
+        # Only override default worker if caller did not inject a custom test worker
+        if self.facade.prefetcher._worker_fn == self.facade._default_prefetch_worker and self.facade.scene is None:
+            def _live_prefetch_worker(req: PercPrefetchRequest) -> Tuple[Any, float]:
+                t0 = time.monotonic()
+                with dispatch_lock:
+                    if req.op_kind == "find":
+                        val = raw_dispatch("find", (req.cam, req.query), {})
+                    elif req.op_kind == "measure":
+                        val = raw_dispatch("measure", (req.query,), {})
+                    else:
+                        val = None
+                return (val, max(0.0, time.monotonic() - t0))
+
+            self.facade.prefetcher._worker_fn = _live_prefetch_worker
+            self._dispatch_bound = True
 
     def prefetch_perception(self, req: DuplexPrefetchRequest) -> Future[DuplexPrefetchResult]:
         t0 = time.monotonic()
@@ -275,14 +301,22 @@ class PerceptionToDuplexBridge:
         min_frame_id: int = 0,
     ) -> Optional[DuplexPrefetchResult]:
         t0 = time.monotonic()
-        val = self.facade.consume_prefetched(
+        raw_val = self.facade.consume_prefetched(
             query,
             min_frame_id=min_frame_id,
             op_kind=op_kind,
             cam=cam or "head",
+            timeout_s=2.0,
         )
-        if val is None:
+        if raw_val is None:
             return None
+        wait_s = max(0.0, time.monotonic() - t0)
+        if self._dispatch_bound and isinstance(raw_val, tuple) and len(raw_val) == 2 and isinstance(raw_val[1], float):
+            val, worker_s = raw_val
+            saved_s = max(0.0, worker_s - wait_s)
+        else:
+            val = raw_val
+            saved_s = wait_s
         return DuplexPrefetchResult(
             request_id=f"hit_{op_kind}_{query}",
             query=query,
@@ -291,7 +325,7 @@ class PerceptionToDuplexBridge:
             mono_ts=time.monotonic(),
             ok=True,
             value=val,
-            latency_s=max(0.0, time.monotonic() - t0),
+            latency_s=saved_s,
             provenance="pure_rgb_triangulation",
         )
 
@@ -782,7 +816,18 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     sets.append("depth=false")
     sets.append("skills=false")
     settings = settings_for("liberopro2", args.task, args.config, sets)
-    session = make_session("liberopro2", args.task, args.seed, python=python, env_file=env_file, egl=egl)
+    if icfg.clock_mode == "realtime_hold_still_20hz" and icfg.stress_max_steps:
+        from .eval.liberopro2_stress_server import StressLiberoPro2Session
+
+        session = StressLiberoPro2Session(
+            {"task_name": args.task, "eval_seed": args.seed},
+            python=python,
+            stress_max_steps=icfg.stress_max_steps,
+            env_file=env_file,
+            egl_device=egl,
+        )
+    else:
+        session = make_session("liberopro2", args.task, args.seed, python=python, env_file=env_file, egl=egl)
     session.sim_socket = args.sim_socket or None
 
     runtime = RoboDiveV2Runtime(icfg)
