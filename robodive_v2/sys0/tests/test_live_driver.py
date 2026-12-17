@@ -402,6 +402,103 @@ class TestSys0LiveMotionHook(unittest.TestCase):
         self.assertEqual(hook.stats["corridor_guard_notes"], 0)
         self.assertFalse(any("corridor_guard" in n for n in mv3.notes))
 
+    def test_wave4_robodojo_both_live_joint_k4_by_and_sequential_fallback(self) -> None:
+        q_home = {
+            "left": np.array([0.0, 0.65, 0.85, -0.65, 0.0, 0.0]),
+            "right": np.array([0.0, 0.65, 0.85, -0.65, 0.0, 0.0]),
+        }
+        rd_eng = build_robodojo_sys0_engine(q_home)
+        q_live_l = np.array([0.10, 0.60, 0.80, -0.60, 0.0, 0.0])
+        q_live_r = np.array([-0.10, 0.60, 0.80, -0.60, 0.0, 0.0])
+        pl_live, _ = rd_eng.kin_by_arm["left"].fk_tcp(q_live_l)
+        pr_live, _ = rd_eng.kin_by_arm["right"].fk_tcp(q_live_r)
+
+        @dataclass
+        class _ArmSt:
+            at: Tuple[float, float, float]
+            joints: Tuple[float, ...]
+            holding: bool = False
+
+        @dataclass
+        class _DualSt:
+            left: _ArmSt
+            right: _ArmSt
+            step: int = 25
+
+        both_calls: List[dict] = []
+
+        def rd_dispatch_k4(name: str, args: tuple, kwargs: dict) -> Any:
+            if name == "state":
+                return _DualSt(
+                    left=_ArmSt(at=(float(pl_live[0]), float(pl_live[1]), float(pl_live[2])), joints=tuple(q_live_l)),
+                    right=_ArmSt(at=(float(pr_live[0]), float(pr_live[1]), float(pr_live[2])), joints=tuple(q_live_r)),
+                )
+            if name == "both":
+                both_calls.append(dict(kwargs))
+                if len(both_calls) == 1:
+                    raise RuntimeError("the arms would come within 5 cm of each other on the way")
+                return {"ok": True}
+            return None
+
+        hook = Sys0LiveMotionHook(rd_eng, config=LiveMotionHookConfig(benchmark="robodojo"))
+        w = hook.wrap_dispatch(rd_dispatch_k4, threading.RLock())
+        # Relative `by=` + `grip='open'` -> live state synced, K=4 midpoint strips `grip`, final leg preserves `grip`!
+        out = w(
+            "both",
+            (),
+            {
+                "left": {"by": (0.12, 0.10, -0.04), "grip": "open"},
+                "right": {"by": (-0.12, 0.10, -0.04), "grip": "open"},
+                "together": True,
+            },
+        )
+        self.assertEqual(out, {"ok": True})
+        self.assertEqual(hook.stats["both_calls"], 1)
+        self.assertEqual(hook.stats["k4_recoveries"], 1)
+        self.assertEqual(len(both_calls), 3)
+        # Live joints were synced into engine!
+        np.testing.assert_allclose(rd_eng.q_by_arm["left"], q_live_l, atol=1e-6)
+        # Midpoint leg stripped `grip` and resolved `by` -> `xyz`; final leg preserved `grip='open'`!
+        self.assertNotIn("grip", both_calls[1]["left"])
+        self.assertNotIn("by", both_calls[1]["left"])
+        self.assertEqual(both_calls[2]["left"].get("grip"), "open")
+
+        # Sequential fallback when even K=4 2-leg clashes -> executes left then right with absolute xyz & returns real Both!
+        seq_gotos: List[Tuple[str, Any, dict]] = []
+
+        def rd_dispatch_always_clash(name: str, args: tuple, kwargs: dict) -> Any:
+            if name == "state":
+                return _DualSt(
+                    left=_ArmSt(at=(float(pl_live[0]), float(pl_live[1]), float(pl_live[2])), joints=tuple(q_live_l)),
+                    right=_ArmSt(at=(float(pr_live[0]), float(pr_live[1]), float(pr_live[2])), joints=tuple(q_live_r)),
+                )
+            if name == "both":
+                raise RuntimeError("the arms would come within 4 cm of each other on the way")
+            if name == "goto":
+                seq_gotos.append((args[0], args[1] if len(args) > 1 else None, dict(kwargs)))
+                return _MockMove(at=args[1] if len(args) > 1 else (0.0, 0.0, 0.9), steps=7)
+            return None
+
+        w2 = hook.wrap_dispatch(rd_dispatch_always_clash, threading.RLock())
+        res_fb = w2(
+            "both",
+            (),
+            {
+                "left": {"by": (0.05, 0.02, 0.0)},
+                "right": {"by": (-0.05, 0.02, 0.0)},
+                "together": False,
+            },
+        )
+        self.assertEqual(hook.stats["k4_sequential_fallbacks"], 1)
+        self.assertEqual(len(seq_gotos), 2)
+        self.assertEqual(seq_gotos[0][0], "left")
+        self.assertEqual(seq_gotos[1][0], "right")
+        # Absolute xyz resolved (never double-applying `by=`!)
+        self.assertNotIn("by", seq_gotos[0][2])
+        self.assertEqual(res_fb.steps, 14)
+        self.assertIsNotNone(res_fb.left)
+        self.assertIsNotNone(res_fb.right)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
