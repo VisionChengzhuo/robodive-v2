@@ -25,8 +25,10 @@ Bridges `Sys0ControlEngine` + `PureRGBMotionMonitor` directly into live HexaShel
 from __future__ import annotations
 
 import math
+import re
 import threading
 import time
+from collections import OrderedDict
 from dataclasses import dataclass
 from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence, Tuple
 
@@ -60,6 +62,14 @@ class LiveMotionHookConfig:
     # legitimate high releases).
     enable_release_floor_guard: bool = False
     release_floor_max_height_m: float = 0.18
+    # Wave-6 P0-3 & P1-1: per-episode rejected pose memory + digit-normalized Blocked-Inventory +
+    # read-only wrist headroom advisory (<0.65 rad) & empty-hand Rz(pi) yaw+/-180 zero-step probe.
+    enable_blocked_inventory: bool = True
+    blocked_inventory_max_buckets: int = 6
+    blocked_inventory_pos_bucket_m: float = 0.02
+    blocked_inventory_ang_bucket_rad: float = 0.10
+    enable_wrist_headroom_hint: bool = True
+    wrist_headroom_warn_rad: float = 0.65
     corridor_cluster_xy_m: float = 0.05
     corridor_min_repeats: int = 2
     loaded_lift_speed_mps: float = 0.14
@@ -137,6 +147,129 @@ class RepeatedCorridorObstructionTracker:
         )
 
 
+_NUM_TOKEN_RE = re.compile(r"-?\d+(?:\.\d+)?")
+_WS_RE = re.compile(r"\s+")
+
+
+class BlockedInventoryTracker:
+    """Wave-6 P0-3 consolidated per-episode failure deduplicator & rejected pose memory (<1ms).
+
+    - Digit-normalizes physical error text (replaces numeric coords/distances with `#`) to detect
+      repeated identical failure causes across minor coordinate tweaks (`>=3` repeats).
+    - Buckets rejected poses at `2cm / 0.1rad` (FIFO max 6 entries, strictly cleared per episode).
+    - Tracks consecutive contact/motion failures per arm (`stagnation_alert` at `>=2`).
+    - Emits 0 bytes / 0ms output on healthy moves.
+    """
+
+    def __init__(
+        self,
+        *,
+        max_buckets: int = 6,
+        pos_bucket_m: float = 0.02,
+        ang_bucket_rad: float = 0.10,
+    ) -> None:
+        self.max_buckets = max(1, int(max_buckets))
+        self.pos_bucket_m = max(0.005, float(pos_bucket_m))
+        self.ang_bucket_rad = max(0.02, float(ang_bucket_rad))
+        self._pose_buckets: "OrderedDict[Tuple[Any, ...], Dict[str, Any]]" = OrderedDict()
+        self._sig_counts: Dict[Tuple[str, str], int] = {}
+        self._contact_fail_streak_by_arm: Dict[str, int] = {}
+
+    def reset(self) -> None:
+        self._pose_buckets.clear()
+        self._sig_counts.clear()
+        self._contact_fail_streak_by_arm.clear()
+
+    @staticmethod
+    def normalize_failure_sig(text: str) -> str:
+        norm = _NUM_TOKEN_RE.sub("#", str(text or "").strip().lower())
+        norm = _WS_RE.sub(" ", norm).strip()
+        return norm[:96]
+
+    def record_progress(self, arm: str) -> None:
+        """Reset consecutive contact-failure stagnation streak on any healthy move/grasp."""
+        self._contact_fail_streak_by_arm[str(arm)] = 0
+
+    def _bucket_key(
+        self,
+        arm: str,
+        pose_xyz: Optional[Sequence[float]],
+        pitch_deg: Optional[float] = None,
+        yaw_deg: Optional[float] = None,
+    ) -> Optional[Tuple[Any, ...]]:
+        if pose_xyz is None or len(pose_xyz) < 3:
+            return None
+        x, y, z = float(pose_xyz[0]), float(pose_xyz[1]), float(pose_xyz[2])
+        if not (math.isfinite(x) and math.isfinite(y) and math.isfinite(z)):
+            return None
+        bx = int(round(x / self.pos_bucket_m))
+        by = int(round(y / self.pos_bucket_m))
+        bz = int(round(z / self.pos_bucket_m))
+        bp = int(round(math.radians(float(pitch_deg)) / self.ang_bucket_rad)) if pitch_deg is not None else 0
+        bw = int(round(math.radians(float(yaw_deg)) / self.ang_bucket_rad)) if yaw_deg is not None else 0
+        return (str(arm), bx, by, bz, bp, bw)
+
+    def record_failure(
+        self,
+        arm: str,
+        reason_text: str,
+        *,
+        pose_xyz: Optional[Sequence[float]] = None,
+        pitch_deg: Optional[float] = None,
+        yaw_deg: Optional[float] = None,
+        reachable_hint: Optional[str] = None,
+        is_contact_failure: bool = True,
+    ) -> Optional[str]:
+        """Record a physical failure and return a single consolidated note only when repeated/stagnant."""
+        arm_k = str(arm)
+        sig = self.normalize_failure_sig(reason_text)
+        sig_count = 0
+        if sig:
+            sk = (arm_k, sig)
+            sig_count = self._sig_counts.get(sk, 0) + 1
+            self._sig_counts[sk] = sig_count
+
+        bucket_count = 0
+        cached_hint = reachable_hint
+        bkey = self._bucket_key(arm_k, pose_xyz, pitch_deg=pitch_deg, yaw_deg=yaw_deg)
+        if bkey is not None:
+            entry = self._pose_buckets.get(bkey)
+            if entry is None:
+                while len(self._pose_buckets) >= self.max_buckets:
+                    self._pose_buckets.popitem(last=False)
+                entry = {"count": 1, "sig": sig, "hint": reachable_hint}
+                self._pose_buckets[bkey] = entry
+            else:
+                entry["count"] = int(entry["count"]) + 1
+                if reachable_hint:
+                    entry["hint"] = reachable_hint
+                self._pose_buckets.move_to_end(bkey)
+            bucket_count = int(entry["count"])
+            cached_hint = entry.get("hint") or cached_hint
+
+        streak = self._contact_fail_streak_by_arm.get(arm_k, 0)
+        if is_contact_failure:
+            streak += 1
+            self._contact_fail_streak_by_arm[arm_k] = streak
+
+        if bucket_count < 2 and sig_count < 3 and streak < 2:
+            return None
+
+        tags: List[str] = []
+        if bucket_count >= 2:
+            tags.append(f"rejected_pose_repeat={bucket_count}x")
+        if sig_count >= 3:
+            tags.append(f"same_error={sig_count}x")
+        if streak >= 2:
+            tags.append(f"stagnation_alert={streak}")
+        hint_suffix = f"; cached_alt={cached_hint}" if cached_hint else ""
+        return (
+            f"[sys0_blocked_inventory] ({', '.join(tags)}) "
+            "do not repeat the same blocked/unreachable pose; switch approach angle, clearance, or "
+            f"yaw±180° (when empty){hint_suffix}"
+        )
+
+
 class Sys0LiveMotionHook:
     """Zero-invasion HexaShell `session.dispatch` wrapper activating live System-0 control."""
 
@@ -171,6 +304,11 @@ class Sys0LiveMotionHook:
             cluster_xy_m=self.cfg.corridor_cluster_xy_m,
             min_repeats=self.cfg.corridor_min_repeats,
         )
+        self.blocked_inventory = BlockedInventoryTracker(
+            max_buckets=self.cfg.blocked_inventory_max_buckets,
+            pos_bucket_m=self.cfg.blocked_inventory_pos_bucket_m,
+            ang_bucket_rad=self.cfg.blocked_inventory_ang_bucket_rad,
+        )
         self.stats: Dict[str, int] = {
             "segmented_gotos": 0,
             "midmotion_rgb_polls": 0,
@@ -186,6 +324,9 @@ class Sys0LiveMotionHook:
             "loaded_lift_soft_ramps": 0,
             "ik_unreachable_hints": 0,
             "release_floor_guards": 0,
+            "blocked_inventory_notes": 0,
+            "wrist_headroom_notes": 0,
+            "yaw_flip_probes_ok": 0,
         }
 
     def reset_episode(self) -> None:
@@ -196,6 +337,7 @@ class Sys0LiveMotionHook:
             self._last_pre_close_xy_by_arm.clear()
             self._last_release_floor_xy_by_arm.clear()
             self.corridor_tracker.reset()
+            self.blocked_inventory.reset()
             self.engine.preempt_engine.reset()
             for k in self.stats:
                 self.stats[k] = 0
@@ -391,13 +533,75 @@ class Sys0LiveMotionHook:
         with dispatch_lock:
             return raw_dispatch("goto", (seg_xyz,), kw)
 
-    def _annotate_corridor_guard(self, arm: str, move_obj: Any, *, target_xyz: Optional[Sequence[float]] = None) -> Any:
-        if (not self.cfg.enable_corridor_obstruction_guard) or move_obj is None:
+    def _check_wrist_headroom_note(self, arm: str) -> Optional[str]:
+        """Wave-6 P1-1 read-only wrist joint limit headroom note (<0.65 rad; called on failure only)."""
+        if not self.cfg.enable_wrist_headroom_hint:
+            return None
+        q = self.engine.q_by_arm.get(arm)
+        kin = self.engine.kin_by_arm.get(arm)
+        if q is None or kin is None:
+            return None
+        q_min = getattr(kin, "q_min", None)
+        q_max = getattr(kin, "q_max", None)
+        if q_min is None or q_max is None or len(q) < 3 or len(q_min) != len(q) or len(q_max) != len(q):
+            return None
+        # Last 3 revolute joints are the wrist joints on both 7-DoF fr3.urdf and 6-DoF X5A.urdf
+        wrist_start = max(0, len(q) - 3)
+        headrooms = [
+            min(float(q[j] - q_min[j]), float(q_max[j] - q[j]))
+            for j in range(wrist_start, len(q))
+        ]
+        min_hr = min(headrooms)
+        if not math.isfinite(min_hr) or min_hr >= float(self.cfg.wrist_headroom_warn_rad):
+            return None
+        self.stats["wrist_headroom_notes"] += 1
+        return (
+            f"[sys0_wrist_headroom] wrist joint near limit (headroom={min_hr:.2f} rad < "
+            f"{self.cfg.wrist_headroom_warn_rad:.2f}); consider yaw±180° when empty or smaller wrist turn"
+        )
+
+    def _annotate_corridor_guard(
+        self,
+        arm: str,
+        move_obj: Any,
+        *,
+        target_xyz: Optional[Sequence[float]] = None,
+        pitch_deg: Optional[float] = None,
+        yaw_deg: Optional[float] = None,
+    ) -> Any:
+        if move_obj is None:
             return move_obj
-        note = self.corridor_tracker.observe_move(arm, move_obj, target_xyz=target_xyz)
-        if note and hasattr(move_obj, "notes") and isinstance(move_obj.notes, list):
-            move_obj.notes.append(note)
-            self.stats["corridor_guard_notes"] += 1
+        blocked = bool(getattr(move_obj, "blocked", False))
+        reached = getattr(move_obj, "reached", True)
+        err_mm = float(getattr(move_obj, "err_mm", 0.0) or 0.0)
+        lag_mm = float(getattr(move_obj, "lag_mm", 0.0) or 0.0)
+        is_obstructed = blocked or (reached is False and max(err_mm, lag_mm) >= 10.0)
+        if not is_obstructed:
+            # Healthy move: reset stagnation streak in <0.01ms with 0 bytes added!
+            self.blocked_inventory.record_progress(arm)
+            return move_obj
+
+        notes_list = move_obj.notes if (hasattr(move_obj, "notes") and isinstance(move_obj.notes, list)) else None
+        if self.cfg.enable_corridor_obstruction_guard:
+            note = self.corridor_tracker.observe_move(arm, move_obj, target_xyz=target_xyz)
+            if note and notes_list is not None:
+                notes_list.append(note)
+                self.stats["corridor_guard_notes"] += 1
+        if self.cfg.enable_blocked_inventory:
+            inv_note = self.blocked_inventory.record_failure(
+                arm,
+                f"blocked={blocked} err={err_mm:.0f}mm lag={lag_mm:.0f}mm",
+                pose_xyz=target_xyz if target_xyz is not None else getattr(move_obj, "target", None),
+                pitch_deg=pitch_deg,
+                yaw_deg=yaw_deg,
+                is_contact_failure=True,
+            )
+            if inv_note and notes_list is not None:
+                notes_list.append(inv_note)
+                self.stats["blocked_inventory_notes"] += 1
+        hr_note = self._check_wrist_headroom_note(arm)
+        if hr_note and notes_list is not None:
+            notes_list.append(hr_note)
         return move_obj
 
     def _maybe_apply_loaded_lift_soft_ramp(
@@ -440,21 +644,43 @@ class Sys0LiveMotionHook:
         p_goal: np.ndarray,
         base_kwargs: Mapping[str, Any],
     ) -> Optional[str]:
-        """Probe up to 4 zero-step `dry_run=True` nearby pitch/z candidates on `NotExecuted` (<5ms)."""
+        """Probe up to 5 zero-step `dry_run=True` nearby alternatives on `NotExecuted` (<5ms).
+
+        Includes empty-hand Rz(pi) parallel-jaw symmetry (`yaw±180°`) FIRST when not holding
+        (strictly on `NotExecuted`, NEVER hijacking reachable `0°` grasps per T5n-RD1a).
+        """
         if not self.cfg.enable_ik_unreachable_hint:
             return None
         gx, gy, gz = float(p_goal[0]), float(p_goal[1]), float(p_goal[2])
         cur_pitch = base_kwargs.get("pitch")
-        # Include a slight pull-back toward base (0.85*r in XY, +4cm Z) for far-reach limits
-        probes: List[Tuple[str, Tuple[float, float, float], Optional[float]]] = [
-            ("pitch=65", (gx, gy, gz), 65.0),
-            ("pitch=45", (gx, gy, gz), 45.0),
-            ("z+4cm", (gx, gy, gz + 0.04), None if cur_pitch is None else float(cur_pitch)),
-            ("retract+4cm", (gx * 0.88, gy * 0.88, gz + 0.04), 65.0),
-        ]
+        cur_yaw = base_kwargs.get("yaw")
+        ch = self.engine.dual_arm.channels.get(arm)
+        is_holding = bool(ch.is_holding) if ch is not None else False
+
+        # Tuple: (label, xyz, pitch_override, yaw_override)
+        probes: List[Tuple[str, Tuple[float, float, float], Optional[float], Optional[float]]] = []
+        if not is_holding:
+            yaw_base = 0.0 if cur_yaw is None else float(cur_yaw)
+            yaw_flip = ((yaw_base + 180.0 + 180.0) % 360.0) - 180.0
+            probes.append((f"yaw={yaw_flip:.0f}(Rz180)", (gx, gy, gz), None if cur_pitch is None else float(cur_pitch), yaw_flip))
+        probes.extend(
+            [
+                ("pitch=65", (gx, gy, gz), 65.0, None),
+                ("pitch=45", (gx, gy, gz), 45.0, None),
+                ("z+4cm", (gx, gy, gz + 0.04), None if cur_pitch is None else float(cur_pitch), None),
+                ("retract+4cm", (gx * 0.88, gy * 0.88, gz + 0.04), 65.0, None),
+            ]
+        )
         found: List[str] = []
-        for label, probe_xyz, probe_pitch in probes:
-            if cur_pitch is not None and probe_pitch is not None and abs(float(cur_pitch) - probe_pitch) < 5.0 and "z+" not in label:
+        for label, probe_xyz, probe_pitch, probe_yaw in probes:
+            if (
+                probe_yaw is None
+                and cur_pitch is not None
+                and probe_pitch is not None
+                and abs(float(cur_pitch) - probe_pitch) < 5.0
+                and "z+" not in label
+                and "retract" not in label
+            ):
                 continue
             kw = dict(base_kwargs)
             kw.pop("xyz", None)
@@ -463,12 +689,16 @@ class Sys0LiveMotionHook:
             kw["dry_run"] = True
             if probe_pitch is not None:
                 kw["pitch"] = probe_pitch
+            if probe_yaw is not None:
+                kw["yaw"] = probe_yaw
             try:
                 with dispatch_lock:
                     probe_args = (arm, probe_xyz) if self.cfg.benchmark == "robodojo" else (probe_xyz,)
                     res = raw_dispatch("goto", probe_args, kw)
                 if bool(getattr(res, "reached", False)):
                     found.append(label)
+                    if probe_yaw is not None:
+                        self.stats["yaw_flip_probes_ok"] += 1
                     if len(found) >= 2:
                         break
             except Exception:
@@ -478,7 +708,7 @@ class Sys0LiveMotionHook:
         self.stats["ik_unreachable_hints"] += 1
         return (
             f"[sys0_ik_hint] nearby reachable alternative(s) (0-step dry_run): {', '.join(found)}; "
-            "adjust pitch/clearance instead of calling home()"
+            "adjust yaw/pitch/clearance instead of calling home()"
         )
 
     def _dispatch_preemptible_goto(
@@ -558,12 +788,37 @@ class Sys0LiveMotionHook:
                             p_goal=p_goal_est,
                             base_kwargs=kw,
                         )
+                    extra_lines: List[str] = []
                     if hint:
-                        new_text = f"{exc.text}\n  {hint}"
+                        extra_lines.append(hint)
+                    if self.cfg.enable_blocked_inventory:
+                        inv_note = self.blocked_inventory.record_failure(
+                            arm,
+                            str(getattr(exc, "text", "")),
+                            pose_xyz=p_goal_est,
+                            pitch_deg=kw.get("pitch"),
+                            yaw_deg=kw.get("yaw"),
+                            reachable_hint=hint,
+                            is_contact_failure=True,
+                        )
+                        if inv_note:
+                            self.stats["blocked_inventory_notes"] += 1
+                            extra_lines.append(inv_note)
+                    hr_note = self._check_wrist_headroom_note(arm)
+                    if hr_note:
+                        extra_lines.append(hr_note)
+                    if extra_lines:
+                        new_text = f"{exc.text}\n  " + "\n  ".join(extra_lines)
                         exc.text = new_text
                         exc.args = (new_text,)
                 raise
-            return self._annotate_corridor_guard(arm, mv, target_xyz=p_goal_est)
+            return self._annotate_corridor_guard(
+                arm,
+                mv,
+                target_xyz=p_goal_est,
+                pitch_deg=kw.get("pitch"),
+                yaw_deg=kw.get("yaw"),
+            )
 
         p_cur = np.asarray(cur_at, dtype=np.float64)
         p_goal = p_goal_est.copy()
@@ -896,20 +1151,35 @@ class Sys0LiveMotionHook:
                 self._consume_pending_receipt_fn()
             except Exception:
                 pass
-        # D17 consecutive grasp-failure backoff tracking
-        if is_close and self.cfg.enable_d17_grasp_backoff:
+        # D17 consecutive grasp-failure backoff + Wave-6 stagnation tracking
+        if is_close:
             holding = getattr(res, "holding", None)
             if holding is True:
-                self.engine.preempt_engine.record_grasp_outcome(arm, succeeded=True)
+                self.blocked_inventory.record_progress(arm)
+                if self.cfg.enable_d17_grasp_backoff:
+                    self.engine.preempt_engine.record_grasp_outcome(arm, succeeded=True)
             elif holding is False:
-                wait_steps, retract_z = self.engine.preempt_engine.record_grasp_outcome(arm, succeeded=False)
-                if wait_steps >= 24:
-                    self.stats["d17_backoffs"] += 1
-                    if hasattr(res, "notes") and isinstance(res.notes, list):
-                        res.notes.append(
-                            f"[sys0_d17_backoff] consecutive grasp failure detected; "
-                            f"recommend +{retract_z*100:.0f}cm lift & ~{wait_steps} step settle before retry"
-                        )
+                if self.cfg.enable_blocked_inventory:
+                    ch_g = self.engine.dual_arm.channels.get(arm)
+                    pose_g = ch_g.actual_tcp[:3] if ch_g is not None else None
+                    inv_g = self.blocked_inventory.record_failure(
+                        arm,
+                        "empty_grasp_miss",
+                        pose_xyz=pose_g,
+                        is_contact_failure=True,
+                    )
+                    if inv_g and hasattr(res, "notes") and isinstance(res.notes, list):
+                        res.notes.append(inv_g)
+                        self.stats["blocked_inventory_notes"] += 1
+                if self.cfg.enable_d17_grasp_backoff:
+                    wait_steps, retract_z = self.engine.preempt_engine.record_grasp_outcome(arm, succeeded=False)
+                    if wait_steps >= 24:
+                        self.stats["d17_backoffs"] += 1
+                        if hasattr(res, "notes") and isinstance(res.notes, list):
+                            res.notes.append(
+                                f"[sys0_d17_backoff] consecutive grasp failure detected; "
+                                f"recommend +{retract_z*100:.0f}cm lift & ~{wait_steps} step settle before retry"
+                            )
         return res
 
     @staticmethod
@@ -982,16 +1252,11 @@ class Sys0LiveMotionHook:
                     and getattr(exc, "kind", None) == "NotExecuted"
                     and hasattr(exc, "text")
                 ):
-                    st_ik = None
-                    if any(
-                        isinstance(sp, Mapping) and sp.get("by") is not None and sp.get("xyz") is None
-                        for sp in (left_spec, right_spec)
-                    ):
-                        try:
-                            with dispatch_lock:
-                                st_ik = raw_dispatch("state", (), {})
-                        except Exception:
-                            st_ik = None
+                    try:
+                        with dispatch_lock:
+                            st_ik = raw_dispatch("state", (), {})
+                    except Exception:
+                        st_ik = None
                     hints: List[str] = []
                     for arm_name, sp in (("left", left_spec), ("right", right_spec)):
                         if not isinstance(sp, Mapping) or set(sp.keys()) == {"grip"}:
@@ -999,6 +1264,7 @@ class Sys0LiveMotionHook:
                         if arm_name in msg or ("left" not in msg and "right" not in msg):
                             cur_a = self._sync_engine_state(st_ik, arm_name) if st_ik is not None else None
                             tgt_a = self._resolve_both_target_xyz(sp, cur_a)
+                            h = None
                             if tgt_a is not None:
                                 h = self._probe_nearby_reachable_hint(
                                     raw_dispatch,
@@ -1009,6 +1275,22 @@ class Sys0LiveMotionHook:
                                 )
                                 if h:
                                     hints.append(f"({arm_name}) {h}")
+                            if self.cfg.enable_blocked_inventory:
+                                inv_b = self.blocked_inventory.record_failure(
+                                    arm_name,
+                                    str(getattr(exc, "text", "")),
+                                    pose_xyz=tgt_a,
+                                    pitch_deg=sp.get("pitch"),
+                                    yaw_deg=sp.get("yaw"),
+                                    reachable_hint=h,
+                                    is_contact_failure=True,
+                                )
+                                if inv_b:
+                                    self.stats["blocked_inventory_notes"] += 1
+                                    hints.append(f"({arm_name}) {inv_b}")
+                            hr_b = self._check_wrist_headroom_note(arm_name)
+                            if hr_b:
+                                hints.append(f"({arm_name}) {hr_b}")
                     if hints:
                         new_text = f"{exc.text}\n  " + "\n  ".join(hints)
                         exc.text = new_text

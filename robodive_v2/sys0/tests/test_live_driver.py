@@ -681,6 +681,94 @@ class TestSys0LiveMotionHook(unittest.TestCase):
         self.assertEqual(open_calls[0], 2)
         self.assertEqual(hook.stats["release_floor_guards"], 1)
 
+    def test_wave6_blocked_inventory_yaw_flip_and_wrist_headroom(self) -> None:
+        from hexashell.kernel.host import CallFailed
+        from robodive_v2.sys0 import BlockedInventoryTracker
+
+        # 1. Digit-normalized failure dedup + D3 2cm/0.1rad FIFO max 6 buckets + reset()
+        inv = BlockedInventoryTracker(max_buckets=6)
+        self.assertEqual(
+            inv.normalize_failure_sig("NotExecuted at (0.612, -0.104, 0.015) err 23.4mm"),
+            inv.normalize_failure_sig("NotExecuted at (0.635, -0.118, 0.022) err 41.0mm"),
+        )
+        # Fill 7 distinct buckets -> FIFO caps at 6!
+        for k in range(7):
+            inv.record_failure("single", f"err_{k}", pose_xyz=(0.1 * k, 0.0, 0.1), is_contact_failure=False)
+        self.assertEqual(len(inv._pose_buckets), 6)
+        # Repeating same 2cm pose bucket triggers rejected_pose_repeat=2x
+        note_rep = inv.record_failure("single", "different_err", pose_xyz=(0.605, 0.004, 0.103), is_contact_failure=False)
+        self.assertIsNotNone(note_rep)
+        self.assertIn("rejected_pose_repeat=2x", note_rep)
+        inv.reset()
+        self.assertEqual(len(inv._pose_buckets), 0)
+
+        # 2. Empty-hand Rz(pi) yaw+/-180 zero-step probe + read-only wrist_headroom < 0.65 rad + 0-byte healthy move
+        eng = build_liberopro2_panda_sys0_engine()
+        # Put Panda joint 6 (wrist yaw) 0.25 rad from upper limit -> headroom < 0.65 rad!
+        q_near_limit = eng.q_by_arm["single"].copy()
+        q_near_limit[-1] = float(eng.kin_by_arm["single"].q_max[-1]) - 0.25
+        holding_flag = [False]
+        fail_goto = [False]
+
+        @dataclass
+        class _JointState:
+            at: Tuple[float, float, float]
+            joints: Tuple[float, ...]
+            holding: bool = False
+            step: int = 20
+
+        def raw_dispatch(name: str, args: tuple, kwargs: dict) -> Any:
+            if name == "state":
+                return _JointState(at=(0.55, 0.0, 0.18), joints=tuple(q_near_limit), holding=holding_flag[0])
+            if name == "goto":
+                if kwargs.get("dry_run"):
+                    # Only yaw=-170 (Rz180 flip of yaw=10) is reachable!
+                    ok = kwargs.get("yaw") is not None and abs(float(kwargs["yaw"]) - (-170.0)) < 2.0
+                    return _MockMove(at=args[0], steps=0, reached=ok)
+                if fail_goto[0]:
+                    raise CallFailed("NotExecuted", "wrist joint limit at yaw 10")
+                return _MockMove(at=args[0], steps=8, reached=True, blocked=False)
+            return None
+
+        hook = Sys0LiveMotionHook(eng, config=LiveMotionHookConfig(benchmark="liberopro2"))
+        w = hook.wrap_dispatch(raw_dispatch, threading.RLock())
+
+        # Healthy move -> 0 bytes added (NO wrist_headroom or blocked_inventory spam!)
+        mv_ok = w("goto", ((0.60, 0.0, 0.15),), {"pitch": 90, "yaw": 10})
+        self.assertEqual(mv_ok.notes, [])
+        self.assertEqual(hook.stats["wrist_headroom_notes"], 0)
+        self.assertEqual(hook.stats["blocked_inventory_notes"], 0)
+
+        # Empty-hand NotExecuted -> Rz(pi) yaw=-170 probe succeeds + wrist_headroom < 0.65 rad noted!
+        fail_goto[0] = True
+        with self.assertRaises(CallFailed) as ctx1:
+            w("goto", ((0.62, -0.05, 0.03),), {"pitch": 90, "yaw": 10})
+        self.assertIn("yaw=-170(Rz180)", ctx1.exception.text)
+        self.assertIn("sys0_wrist_headroom", ctx1.exception.text)
+        self.assertEqual(hook.stats["yaw_flip_probes_ok"], 1)
+        self.assertEqual(hook.stats["wrist_headroom_notes"], 1)
+
+        # Repeating same 2cm pose triggers consolidated [sys0_blocked_inventory] (rejected_pose_repeat=2x & stagnation_alert=2)!
+        with self.assertRaises(CallFailed) as ctx2:
+            w("goto", ((0.624, -0.048, 0.032),), {"pitch": 90, "yaw": 10})
+        self.assertIn("sys0_blocked_inventory", ctx2.exception.text)
+        self.assertIn("rejected_pose_repeat=2x", ctx2.exception.text)
+        self.assertIn("stagnation_alert=2", ctx2.exception.text)
+
+        # Holding an object MUST NOT suggest yaw+/-180 flip!
+        holding_flag[0] = True
+        with self.assertRaises(CallFailed) as ctx3:
+            w("goto", ((0.68, 0.05, 0.03),), {"pitch": 90, "yaw": 10})
+        self.assertNotIn("Rz180", ctx3.exception.text)
+        # Count stayed at 2 (from the 2 empty-hand calls above) and did NOT increment while holding!
+        self.assertEqual(hook.stats["yaw_flip_probes_ok"], 2)
+
+        # reset_episode clears all Wave-6 state cleanly!
+        hook.reset_episode()
+        self.assertEqual(len(hook.blocked_inventory._pose_buckets), 0)
+        self.assertEqual(hook.stats["blocked_inventory_notes"], 0)
+        self.assertEqual(hook.stats["wrist_headroom_notes"], 0)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
