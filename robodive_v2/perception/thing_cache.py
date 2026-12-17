@@ -68,6 +68,17 @@ class EpisodeThingCache:
             prev = self._by_key.get(key)
             if prev is not None:
                 dist = math.dist(prev.center_xyz, geom.center_xyz)
+                # One-time monocular (1-view) -> multi-view (>=2-view) calibration upgrade:
+                # allow wider tolerance (XY <= 8cm, Z <= 10cm) for initial depth-guess correction
+                # without treating the upgrade as a dynamic object teleport.
+                if len(prev.views) < 2 and len(geom.views) >= 2:
+                    dxy = math.hypot(prev.center_xyz[0] - geom.center_xyz[0], prev.center_xyz[1] - geom.center_xyz[1])
+                    dz = abs(prev.center_xyz[2] - geom.center_xyz[2])
+                    if dxy <= 0.08 and dz <= 0.10:
+                        self._by_key[key] = geom
+                        if geom.thing_id > 0:
+                            self._by_id[geom.thing_id] = key
+                        return geom
                 # Invalidate & replace cleanly if object moved > 6cm (never smear stale pose!)
                 if dist > self.invalidation_move_m:
                     self._by_key[key] = geom

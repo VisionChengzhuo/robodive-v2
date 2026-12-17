@@ -296,3 +296,41 @@ def test_one_shot_pre_descend_wrist_refinement():
     )
     assert res_off.applied is False and res_off.reason == "pre_descend_disabled"
     facade.close()
+
+
+def test_wave5_one_to_two_view_upgrade_stale_counter_and_poisoned_oracle():
+    # 1. One-time 1-view -> >=2-view calibration upgrade admits XY<=8cm / Z<=10cm refinement cleanly
+    cache = EpisodeThingCache(invalidation_move_m=0.06)
+    g1v = CachedThingGeom(
+        thing_key="bowl", thing_id=1, label="bowl",
+        center_xyz=(0.50, 0.10, 0.01), size=(0.10, 0.10, 0.04),
+        top_z=0.03, bottom_z=-0.01, height_m=0.04, yaw_deg=0.0,
+        is_round=True, frame_id=1, mono_ts=1.0, views=("agentview",),
+    )
+    g2v = CachedThingGeom(
+        thing_key="bowl", thing_id=1, label="bowl",
+        center_xyz=(0.56, 0.10, 0.09), size=(0.10, 0.10, 0.05),
+        top_z=0.115, bottom_z=0.065, height_m=0.05, yaw_deg=0.0,
+        is_round=True, frame_id=2, mono_ts=2.0, views=("agentview", "wrist"),
+    )
+    cache.put(g1v)
+    upgraded = cache.put(g2v)
+    assert upgraded.views == ("agentview", "wrist")
+    assert abs(upgraded.top_z - 0.115) < 1e-4
+
+    # 2. SpeculativePerceptionPrefetcher tracks rejected_stale_frame explicitly (Doppio V4 observability)
+    pref = SpeculativePerceptionPrefetcher(lambda r: {"ok": True})
+    pref.invalidate_before(5)
+    assert pref.prefetch_perception(PrefetchRequest("stale_1", "bowl", "find", frame_id=0, mono_ts=time.monotonic(), cam="agentview")) is False
+    assert pref.stats_snapshot()["rejected_stale_frame"] == 1
+    pref.close()
+
+    # 3. Poisoned-Oracle test: feeding poisoned depth/GT observations raises SimDepthLeakError
+    #    and never leaks into pure-RGB perception or LiveSimSys1Hook!
+    facade = RoboDivePerceptionFacade(config=PerceptionConfig())
+    with pytest.raises(SimDepthLeakError):
+        facade.validate_observation({"agentview_image": np.zeros((16, 16, 3), dtype=np.uint8), "agentview_depth": np.full((16, 16), 999.0)})
+    with pytest.raises(SimDepthLeakError):
+        assert_hexashell_pure_rgb(type("_PoisonHost", (), {"depth": True})(), context="poisoned_oracle")
+    facade.close()
+
