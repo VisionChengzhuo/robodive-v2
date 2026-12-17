@@ -50,6 +50,9 @@ class LiveMotionHookConfig:
     enable_segmented_preempt: bool = False
     enable_pre_commit_gate: bool = True
     enable_pre_commit_chase: bool = True
+    # Wave-8 opt-in Pre-Open chase/gate for carry-phase receptacle shift (D02) when paired with
+    # Sam3TrackerBase carry-receptacle tracking (strictly default False; empty-hand opens never gated).
+    enable_pre_open_chase: bool = False
     enable_d17_grasp_backoff: bool = True
     enable_bimanual_k4_recovery: bool = True
     # Wave-3 v1-proven object-agnostic guards (directly targeting 8/11 sync48 failures):
@@ -333,6 +336,7 @@ class Sys0LiveMotionHook:
         # Per-pose once-only Pre-Close & Release-Floor guards: if System-2 explicitly retries
         # within 3.5cm of an already-guarded pose, obey System-2 immediately (never loop/deadlock!).
         self._last_pre_close_xy_by_arm: Dict[str, Tuple[float, float]] = {}
+        self._last_pre_open_xy_by_arm: Dict[str, Tuple[float, float]] = {}
         self._last_release_floor_xy_by_arm: Dict[str, Tuple[float, float]] = {}
         self._last_safe_tcp_by_arm: Dict[str, Tuple[float, float, float]] = {}
         self._pull_obstructed_by_arm: Dict[str, bool] = {}
@@ -379,6 +383,7 @@ class Sys0LiveMotionHook:
             self._generation = 0
             self._pending_cell_abort_reason = None
             self._last_pre_close_xy_by_arm.clear()
+            self._last_pre_open_xy_by_arm.clear()
             self._last_release_floor_xy_by_arm.clear()
             self._last_safe_tcp_by_arm.clear()
             self._pull_obstructed_by_arm.clear()
@@ -1512,28 +1517,33 @@ class Sys0LiveMotionHook:
         chase_note = ""
         cur_xy_pre: Optional[Tuple[float, float]] = None
         skip_gate_retry = False
-        if is_close:
+        want_pre_open_gate = False
+        if is_close or (is_open and self.cfg.enable_pre_open_chase):
             try:
                 with dispatch_lock:
                     st_chk = raw_dispatch("state", (), {})
                 at_chk = self._sync_engine_state(st_chk, arm)
-                if at_chk is not None:
+                ch_chk = self.engine.dual_arm.channels.get(arm)
+                is_holding_pre = bool(ch_chk.is_holding) if ch_chk is not None else False
+                want_pre_open_gate = bool(is_open and self.cfg.enable_pre_open_chase and is_holding_pre)
+                if at_chk is not None and (is_close or want_pre_open_gate):
                     cur_xy_pre = (float(at_chk[0]), float(at_chk[1]))
-                    prev_xy = self._last_pre_close_xy_by_arm.get(arm)
+                    xy_map = self._last_pre_close_xy_by_arm if is_close else self._last_pre_open_xy_by_arm
+                    prev_xy = xy_map.get(arm)
                     if prev_xy is not None:
                         d_retry = math.hypot(cur_xy_pre[0] - prev_xy[0], cur_xy_pre[1] - prev_xy[1])
                         if d_retry <= 0.035:
                             skip_gate_retry = True
-                            self._last_pre_close_xy_by_arm.pop(arm, None)
+                            xy_map.pop(arm, None)
                         elif d_retry >= 0.05:
-                            self._last_pre_close_xy_by_arm.pop(arm, None)
+                            xy_map.pop(arm, None)
             except Exception:
                 pass
 
         if (
             self.cfg.enable_pre_commit_gate
             and self.cfg.benchmark != "robodojo"
-            and is_close
+            and (is_close or want_pre_open_gate)
             and (not skip_gate_retry)
             and (self._consume_pending_receipt_fn is not None or self._on_rgb_frame_cb is not None)
         ):
@@ -1549,12 +1559,14 @@ class Sys0LiveMotionHook:
             if receipt is not None and bool(getattr(receipt, "accepted", False)):
                 action_taken = str(getattr(receipt, "action_taken", "") or "")
                 res_goal = getattr(receipt, "residual_goal", None)
+                xy_map = self._last_pre_close_xy_by_arm if is_close else self._last_pre_open_xy_by_arm
+                retry_verb = "closing again here will close" if is_close else "opening again here will open"
 
-                # Wave-2 One-Shot Pre-Close / Pre-Open Chase (D01 / D02 2.5–12cm shift):
-                # Re-align directly over the displaced target BEFORE closing/opening in the SAME call!
+                # One-Shot Pre-Close / Pre-Open Chase (D01 / D02 2.5–12cm shift):
+                # Re-align directly over the displaced target/receptacle BEFORE closing/opening!
                 if (
                     action_taken == "hot_swap"
-                    and self.cfg.enable_pre_commit_chase
+                    and (self.cfg.enable_pre_commit_chase or want_pre_open_gate)
                     and res_goal is not None
                     and len(res_goal) >= 2
                 ):
@@ -1587,47 +1599,50 @@ class Sys0LiveMotionHook:
                                     base_kwargs={},
                                 )
                                 self.stats["pre_commit_chase_swaps"] += 1
-                                self._last_pre_close_xy_by_arm[arm] = (nx, ny)
+                                xy_map[arm] = (nx, ny)
                                 chase_note = (
                                     f"[sys0_pre_commit_chase] shifted {pdist*100:.1f}cm to "
                                     f"({nx:.3f}, {ny:.3f}, {cz:.3f}) before gripper({opening!r})"
                                 )
                     except Exception:
-                        # Fail safe: abort close cleanly returning a wire-safe Grip(holding=False)
+                        # Fail safe: abort close/open cleanly returning a wire-safe refused Grip
                         self.stats["pre_commit_intercepts"] += 1
                         if cur_xy_pre is not None:
-                            self._last_pre_close_xy_by_arm[arm] = cur_xy_pre
+                            xy_map[arm] = cur_xy_pre
                         return self._make_refused_grip(
                             arm=arm,
+                            holding=not is_close,
+                            opening=1.0 if is_close else 0.25,
                             note=(
                                 f"[sys0_pre_commit_gate] chase unreachable before gripper({opening!r}); "
-                                "replan needed (closing again here will close)"
+                                f"replan needed ({retry_verb})"
                             ),
                         )
 
                 elif action_taken == "abort_replan":
                     self.stats["pre_commit_intercepts"] += 1
-                    if is_close and cur_xy_pre is not None:
-                        self._last_pre_close_xy_by_arm[arm] = cur_xy_pre
+                    if cur_xy_pre is not None:
+                        xy_map[arm] = cur_xy_pre
                     res_hint = ""
                     if res_goal is not None and len(res_goal) >= 2:
                         res_hint = f" (observed_new_xy=({float(res_goal[0]):.3f}, {float(res_goal[1]):.3f}))"
                     note = (
                         f"[sys0_pre_commit_gate] disturbance before gripper({opening!r}): "
-                        f"{getattr(receipt, 'reason', '')}{res_hint} (closing again here will close)"
+                        f"{getattr(receipt, 'reason', '')}{res_hint} ({retry_verb})"
                     )
-                    if is_close:
-                        return self._make_refused_grip(arm=arm, note=note)
-                    with dispatch_lock:
-                        out = raw_dispatch("gripper", args, kwargs)
-                    if hasattr(out, "notes") and isinstance(out.notes, list):
-                        out.notes.append(note)
-                    return out
+                    return self._make_refused_grip(
+                        arm=arm,
+                        holding=not is_close,
+                        opening=1.0 if is_close else 0.25,
+                        note=note,
+                    )
 
         with dispatch_lock:
             res = raw_dispatch("gripper", args, kwargs)
         if is_close:
             self._last_pre_close_xy_by_arm.pop(arm, None)
+        elif is_open:
+            self._last_pre_open_xy_by_arm.pop(arm, None)
         if chase_note and hasattr(res, "notes") and isinstance(res.notes, list):
             res.notes.append(chase_note)
 
