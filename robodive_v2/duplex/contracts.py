@@ -33,6 +33,7 @@ from typing import (
 # Modes, Safety Tiers & Provenance Guards
 # ---------------------------------------------------------------------------
 ExecutionMode = Literal["sync_baseline", "robodive_v2"]
+EffortRoutingMode = Literal["fixed", "adaptive_safe", "adaptive_fast"]
 PromptProfile = Literal[
     "off",
     "arm_a",
@@ -46,6 +47,7 @@ PromptProfile = Literal[
     "w5_fast",
     "w5b_sweet",
     "w5b_gold",
+    "w6b_gold",
 ]
 SimClockMode = Literal["official_stepped", "realtime_hold_still_20hz"]
 StreamCancelMode = Literal["logical_drain", "hard_close"]
@@ -130,6 +132,7 @@ class DuplexConfig:
     enable_compound_cell_prompt: bool = True
     enable_hysteresis_vision_window: bool = False
     prompt_profile: PromptProfile = "w5b_sweet"
+    effort_routing_mode: EffortRoutingMode = "fixed"
     enable_prompt_cache_key: bool = False
     preserve_reasoning_output: bool = False
 
@@ -249,6 +252,8 @@ class DuplexConfig:
             raise ValueError(f"Unknown stream_cancel_mode: {kwargs['stream_cancel_mode']!r}")
         if kwargs["api_protocol"] not in ("chat_completions", "responses"):
             raise ValueError(f"Unknown api_protocol: {kwargs['api_protocol']!r}")
+        if kwargs["effort_routing_mode"] not in ("fixed", "adaptive_safe", "adaptive_fast"):
+            raise ValueError(f"Unknown effort_routing_mode: {kwargs['effort_routing_mode']!r}")
         return cls(**kwargs)
 
 

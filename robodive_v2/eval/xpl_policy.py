@@ -63,8 +63,13 @@ def build_robodojo_integrated_config(cfg: Mapping[str, Any] | None = None) -> In
     two_hands_val: bool | None = None if two_hands_raw is None else _as_bool(two_hands_raw, True)
 
     prompt_profile = str(_env_or_cfg(raw, "prompt_profile", "w5b_sweet")).strip().lower()
-    if prompt_profile not in ("off", "arm_a", "arm_b", "arm_c", "w4b_safe", "w4b_fast", "w5_light", "w5_med", "w5_safe", "w5_fast", "w5b_sweet", "w5b_gold"):
+    if prompt_profile not in ("off", "arm_a", "arm_b", "arm_c", "w4b_safe", "w4b_fast", "w5_light", "w5_med", "w5_safe", "w5_fast", "w5b_sweet", "w5b_gold", "w6b_gold"):
         raise ValueError(f"Invalid ROBODIVE_PROMPT_PROFILE={prompt_profile!r}")
+    eff_mode_raw = str(_env_or_cfg(raw, "effort_routing_mode", _env_or_cfg(raw, "adaptive_effort", "fixed"))).strip().lower()
+    if eff_mode_raw == "off":
+        eff_mode_raw = "fixed"
+    if eff_mode_raw not in ("fixed", "adaptive_safe", "adaptive_fast"):
+        raise ValueError(f"Invalid ROBODIVE_EFFORT_ROUTING_MODE={eff_mode_raw!r}")
     enable_compound = _as_bool(_env_or_cfg(raw, "enable_compound_cell_prompt", True), True) and (
         prompt_profile != "off"
     )
@@ -92,6 +97,7 @@ def build_robodojo_integrated_config(cfg: Mapping[str, Any] | None = None) -> In
         enable_compound_cell_prompt=enable_compound,
         enable_hysteresis_vision_window=enable_hysteresis,
         prompt_profile=prompt_profile,  # type: ignore[arg-type]
+        effort_routing_mode=eff_mode_raw,  # type: ignore[arg-type]
         enable_prompt_cache_key=enable_cache_key,
         preserve_reasoning_output=preserve_reasoning,
         enable_sys1_jev_verify=_as_bool(_env_or_cfg(raw, "enable_sys1_jev_verify", False), False),

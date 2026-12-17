@@ -41,6 +41,7 @@ from .duplex.contracts import (
     DisturbanceEvent,
     DryRunReport as DuplexDryRunReport,
     DuplexConfig,
+    EffortRoutingMode,
     EpisodeLatencyBreakdown,
     ExecutionMode,
     FrameObsSnapshot,
@@ -124,6 +125,7 @@ class IntegratedConfig:
     enable_compound_cell_prompt: bool = True
     enable_hysteresis_vision_window: bool = False
     prompt_profile: PromptProfile = "w5b_sweet"
+    effort_routing_mode: EffortRoutingMode = "fixed"
     enable_prompt_cache_key: bool = False
     preserve_reasoning_output: bool = False
 
@@ -176,6 +178,7 @@ class IntegratedConfig:
             enable_compound_cell_prompt=is_v2 and self.enable_compound_cell_prompt,
             enable_hysteresis_vision_window=is_v2 and self.enable_hysteresis_vision_window,
             prompt_profile=self.prompt_profile if is_v2 else "off",
+            effort_routing_mode=self.effort_routing_mode if is_v2 else "fixed",
             enable_prompt_cache_key=bool(self.enable_prompt_cache_key),
             preserve_reasoning_output=bool(self.preserve_reasoning_output),
             pinned_model=self.pinned_model,
@@ -253,6 +256,7 @@ class IntegratedConfig:
                 "compound_cell_prompt": self.enable_compound_cell_prompt,
                 "hysteresis_vision_window": self.enable_hysteresis_vision_window,
                 "prompt_profile": self.prompt_profile if self.mode == "robodive_v2" else "off",
+                "effort_routing_mode": self.effort_routing_mode if self.mode == "robodive_v2" else "fixed",
                 "prompt_cache_key": bool(self.enable_prompt_cache_key),
                 "preserve_reasoning_output": bool(self.preserve_reasoning_output),
                 "sys1_jev_verify": self.enable_sys1_jev_verify,
@@ -1006,8 +1010,16 @@ def build_arg_parser() -> argparse.ArgumentParser:
     ap.add_argument(
         "--prompt-profile",
         default="w5b_sweet",
-        choices=("off", "arm_a", "arm_b", "arm_c", "w4b_safe", "w4b_fast", "w5_light", "w5_med", "w5_safe", "w5_fast", "w5b_sweet", "w5b_gold"),
+        choices=("off", "arm_a", "arm_b", "arm_c", "w4b_safe", "w4b_fast", "w5_light", "w5_med", "w5_safe", "w5_fast", "w5b_sweet", "w5b_gold", "w6b_gold"),
         help="Static RoboDive v2 streaming execution harness profile (ignored in sync_baseline)",
+    )
+    ap.add_argument(
+        "--effort-routing",
+        "--adaptive-effort",
+        dest="effort_routing_mode",
+        default="fixed",
+        choices=("off", "fixed", "adaptive_safe", "adaptive_fast"),
+        help="rev 439 downward-only adaptive reasoning effort router (off/fixed = 100%% same-effort ablation; strictly fixed in sync_baseline)",
     )
     ap.add_argument("--enable-prompt-cache-key", action="store_true")
     ap.add_argument(
@@ -1023,6 +1035,8 @@ def build_arg_parser() -> argparse.ArgumentParser:
 
 
 def config_from_args(args: argparse.Namespace) -> IntegratedConfig:
+    raw_eff_mode = str(getattr(args, "effort_routing_mode", "fixed") or "fixed").strip().lower()
+    norm_eff_mode: EffortRoutingMode = "fixed" if raw_eff_mode in ("off", "fixed") else raw_eff_mode  # type: ignore[assignment]
     return IntegratedConfig(
         benchmark=args.bench,
         mode=args.mode,
@@ -1041,6 +1055,7 @@ def config_from_args(args: argparse.Namespace) -> IntegratedConfig:
         enable_compound_cell_prompt=(not args.disable_compound_prompt) and (args.prompt_profile != "off"),
         enable_hysteresis_vision_window=bool(args.enable_hysteresis_window) and (not args.disable_hysteresis_window),
         prompt_profile=args.prompt_profile,
+        effort_routing_mode=norm_eff_mode,
         enable_prompt_cache_key=bool(args.enable_prompt_cache_key),
         preserve_reasoning_output=bool(args.preserve_reasoning_output),
         enable_sys1_jev_verify=bool(args.enable_jev),

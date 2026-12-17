@@ -721,5 +721,117 @@ def test_wave6_duplex_interrupt_tail_soft_hold_and_invalidate_all() -> None:
         db.close()
 
 
+def test_wave6b_adaptive_effort_router_and_dual_protocol_override() -> None:
+    """Verify rev 439 AdaptiveEffortRouter guardrails, downward-only ceiling, dual-protocol
+    (`/v1/responses` + `/v1/chat/completions`) thread-safe effort override, `w6b_gold` prompt,
+    and CLI/XPL master switch (`--adaptive-effort off` / `sync_baseline` lock).
+    """
+    from robodive_v2.duplex.effort_router import (
+        AdaptiveEffortRouter,
+        EffortRoutingContext,
+        clamp_effort_downward,
+    )
+    from robodive_v2.duplex.engine import (
+        ROBODIVE_V2_PROMPT_W6B_GOLD,
+        build_robodive_v2_harness_addendum,
+    )
+    from robodive_v2.duplex.streaming_gateway import StreamingGatewayAdapter
+    from robodive_v2.eval.xpl_policy import build_robodojo_integrated_config
+    from robodive_v2.integrated import IntegratedConfig, build_arg_parser, config_from_args
+
+    # 1) Downward-only clamp never escalates above ceiling
+    assert clamp_effort_downward("xhigh", ceiling="high") == "high"
+    assert clamp_effort_downward("medium", ceiling="high") == "medium"
+    assert clamp_effort_downward("low", ceiling="xhigh") == "low"
+
+    # 2) Fixed mode strictly locks every call (including K=2) to base_effort
+    r_fixed = AdaptiveEffortRouter(mode="fixed", base_effort="high")
+    assert r_fixed.select_effort(EffortRoutingContext(turn_index=2, measured_thing_count=3)).effort == "high"
+    assert r_fixed.select_effort(EffortRoutingContext(turn_index=2, is_k2_standby=True)).effort == "high"
+
+    # 3) adaptive_safe: K=2 always low; Turn 1 / unmeasured(<2) / all anomalies / urgency / verify_finish -> full ceiling
+    r_safe = AdaptiveEffortRouter(mode="adaptive_safe", base_effort="xhigh", periodic_full_check_interval=3)
+    assert r_safe.select_effort(EffortRoutingContext(turn_index=0, measured_thing_count=3)).effort == "xhigh"
+    assert r_safe.select_effort(EffortRoutingContext(turn_index=1, is_k2_standby=True)).effort == "low"
+    assert r_safe.select_effort(EffortRoutingContext(turn_index=1, measured_thing_count=1)).effort == "xhigh"
+    assert r_safe.select_effort(EffortRoutingContext(turn_index=1, measured_thing_count=2, prev_had_error=True)).effort == "xhigh"
+    assert r_safe.select_effort(EffortRoutingContext(turn_index=1, measured_thing_count=2, prev_disturbance=True)).effort == "xhigh"
+    assert r_safe.select_effort(EffortRoutingContext(turn_index=1, measured_thing_count=2, prev_grasp_empty=True)).effort == "xhigh"
+    assert r_safe.select_effort(EffortRoutingContext(turn_index=1, measured_thing_count=2, prev_motion_not_clean=True)).effort == "xhigh"
+    assert r_safe.select_effort(EffortRoutingContext(turn_index=1, measured_thing_count=2, prev_had_contact_zoom=True)).effort == "xhigh"
+    assert r_safe.select_effort(EffortRoutingContext(turn_index=1, measured_thing_count=2, prev_had_unlocalized_or_rough=True)).effort == "xhigh"
+    assert r_safe.select_effort(EffortRoutingContext(turn_index=1, measured_thing_count=2, low_budget_urgency=True)).effort == "xhigh"
+    assert r_safe.select_effort(EffortRoutingContext(turn_index=1, measured_thing_count=2, verify_finish_escalation=True)).effort == "xhigh"
+
+    # Clean localized turns downshift to medium and trigger periodic full-effort check after interval
+    clean_ctx = EffortRoutingContext(turn_index=2, measured_thing_count=2, holding_now=True)
+    for _ in range(3):
+        dec = r_safe.select_effort(clean_ctx)
+        assert dec.effort == "medium" and not dec.escalated
+        r_safe.record_call(dec.effort, is_k2_standby=False, escalated=dec.escalated, latency_s=2.1)
+    dec_periodic = r_safe.select_effort(clean_ctx)
+    assert dec_periodic.effort == "xhigh" and dec_periodic.escalated and dec_periodic.reason == "periodic_full_effort_check"
+    r_safe.record_call(dec_periodic.effort, is_k2_standby=False, escalated=True, latency_s=6.0)
+    r_safe.record_call("low", is_k2_standby=True, escalated=False, latency_s=1.2)
+    r_safe.record_verify_finish_intercept()
+    tel = r_safe.telemetry_dict()
+    assert tel["effort_call_counts"] == {"low": 1, "medium": 3, "xhigh": 1}
+    assert abs(sum(tel["effort_ratios"].values()) - 1.0) < 1e-3
+    assert tel["effort_latency_mean_s"]["low"] == 1.2
+    assert tel["verify_finish_intercepts"] == 1
+
+    # 4) adaptive_fast routes clean localized turns to low
+    r_fast = AdaptiveEffortRouter(mode="adaptive_fast", base_effort="high")
+    assert r_fast.select_effort(clean_ctx).effort == "low"
+
+    # 5) StreamingGatewayAdapter thread-safe effort override on BOTH Chat Completions & Responses payloads
+    seen_bodies: List[Dict[str, Any]] = []
+
+    def _fake_stream(body: Dict[str, Any]):
+        seen_bodies.append(dict(body))
+        return [
+            json.dumps({"choices": [{"index": 0, "delta": {"content": "ok"}, "finish_reason": "stop"}]}),
+            "[DONE]",
+        ]
+
+    cfg_high = DuplexConfig(mode="robodive_v2", pinned_reasoning_effort="high")
+    adapter = StreamingGatewayAdapter(None, config=cfg_high, stream_factory=_fake_stream)
+    rep_low = adapter.ask_streaming([], [], deadline=time.monotonic() + 5.0, reasoning_effort_override="low")
+    assert rep_low.reasoning_effort == "low"
+    assert seen_bodies[-1].get("reasoning_effort") == "low"
+    # Downward clamp: requesting xhigh under high ceiling clamps to high!
+    rep_clamp = adapter.ask_streaming([], [], deadline=time.monotonic() + 5.0, reasoning_effort_override="xhigh")
+    assert rep_clamp.reasoning_effort == "high"
+    assert seen_bodies[-1].get("reasoning_effort") == "high"
+
+    # Verify Responses API body dict mutation-free override
+    resp_body: Dict[str, Any] = {"model": "gpt-6.2-astra", "input": [], "reasoning": {"effort": "high"}}
+    StreamingGatewayAdapter._apply_effort_to_body(resp_body, "low")
+    assert resp_body["reasoning"] == {"effort": "low"}
+    chat_body: Dict[str, Any] = {"model": "gpt-6.2-astra-tag", "messages": [], "reasoning_effort": "high"}
+    StreamingGatewayAdapter._apply_effort_to_body(chat_body, "medium")
+    assert chat_body["reasoning_effort"] == "medium"
+
+    # 6) w6b_gold prompt addendum: unobstructed wrist guard, zero t.ok / task/object leakage
+    add = build_robodive_v2_harness_addendum(prompt_profile="w6b_gold", enable_compound_cell_prompt=True, two_hands=False)
+    assert add == ROBODIVE_V2_PROMPT_W6B_GOLD
+    assert "unobstructed wrist view" in add
+    for forbidden in ("book", "caddy", "bowl", "drawer", "libero", "robodojo", "target.ok", "t.ok` without"):
+        assert forbidden not in add.lower()
+
+    # 7) CLI master switch (--adaptive-effort off / --effort-routing adaptive_safe) & sync_baseline lock
+    ap = build_arg_parser()
+    a_off = config_from_args(ap.parse_args(["--bench", "liberopro2", "--task", "t0", "--seed", "1", "--out", "/tmp/x", "--adaptive-effort", "off", "--prompt-profile", "w6b_gold"]))
+    assert a_off.effort_routing_mode == "fixed" and a_off.prompt_profile == "w6b_gold"
+    a_sync = config_from_args(ap.parse_args(["--bench", "liberopro2", "--task", "t0", "--seed", "1", "--out", "/tmp/x", "--mode", "sync_baseline", "--effort-routing", "adaptive_fast"]))
+    assert a_sync.to_duplex_config().effort_routing_mode == "fixed"
+    assert a_sync.metadata_dict()["switches"]["effort_routing_mode"] == "fixed"
+
+    # 8) RoboDojo XPL config loader
+    rd_cfg = build_robodojo_integrated_config({"robodive_effort_routing_mode": "adaptive_safe", "robodive_prompt_profile": "w6b_gold"})
+    assert rd_cfg.effort_routing_mode == "adaptive_safe" and rd_cfg.prompt_profile == "w6b_gold"
+
+
+
 
 

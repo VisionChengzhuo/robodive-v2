@@ -44,6 +44,7 @@ from .contracts import (
     mono_now,
 )
 from .double_buffer import DoubleBufferCoordinator, StandbyCandidate
+from .effort_router import AdaptiveEffortRouter, EffortDecision, EffortRoutingContext
 from .latency_tracker import LatencyBreakdownTracker
 from .safety_boundary import (
     ExecutedStatementLedger,
@@ -76,6 +77,17 @@ _STREAM_EOF = object()
 # Static, immutable, 100% task/object/benchmark/disturbance-agnostic system-prompt addenda.
 # Appended ONCE at episode setup ONLY when `mode == "robodive_v2"` (never in `sync_baseline`)
 # to preserve prefix KV-cache stability and zero upstream `hexashell/` modification.
+ROBODIVE_V2_PROMPT_W6B_GOLD = """
+
+# Full-Duplex Streaming Execution Runtime (Balanced Move-First + Unobstructed View)
+
+This runtime executes top-level Python statements incrementally as you stream them and prefetches perception queries concurrently with streaming:
+
+1. **Move-First with unobstructed destination view**: Place `robot.measure(...)` calls near the top of the cell so they prefetch while streaming. Check `Thing` validity with `t.found` (never `t.ok`; only `Move` has `.ok`/`.reached` and `Grip` has `.holding`). Chain `approach -> descend -> gripper close -> if g.holding: lift` (and transit above the destination) in the SAME concise cell (~5–12 lines) ONLY when both the pick target AND destination are localized (`t.found` without `t.warning`); if the destination is `not found`, move empty-handed above the destination region to localize it with an unobstructed wrist view BEFORE closing the gripper (a held object can occlude the wrist camera).
+2. **Preserve precision on tight contacts & releases**: For tight/articulated contact alignment, uncertain targets (`not t.found` or `t.warning`), or before an unverified release, use `dry_run=True` to verify reachability and call `robot.look()` before committing. Keep wrist orientation consistent across consecutive moves to conserve step budget.
+3. **Skip redundant confirmation turns & follow motion notes**: Never spend a reply solely to call `robot.look()` or `print(robot.state())` after a clean free-space move (`m.ok` / `g.holding`). If a motion returns `BLOCKED`, `short of target`, or `NotExecuted`, read its `notes` and adjust clearance or approach angle rather than repeating the identical move.
+"""
+
 ROBODIVE_V2_PROMPT_W5B_SWEET = """
 
 # Full-Duplex Streaming Execution Runtime (Balanced Move-First)
@@ -149,6 +161,8 @@ def build_robodive_v2_harness_addendum(
     parts: List[str] = []
     if prof == "w5_light":
         parts.append(ROBODIVE_V2_PROMPT_W5_LIGHT)
+    elif prof == "w6b_gold":
+        parts.append(ROBODIVE_V2_PROMPT_W6B_GOLD)
     elif prof in ("w5b_sweet", "w5b_gold"):
         parts.append(ROBODIVE_V2_PROMPT_W5B_SWEET)
     elif prof in ("arm_b", "arm_c", "w4b_fast", "w5_fast"):
@@ -463,6 +477,7 @@ class DuplexDispatchInterceptor:
         self.saw_post_motion_measure_in_cell: bool = False
         self.saw_any_measure_or_find_in_cell: bool = False
         self.last_motion_clean: bool = True
+        self.last_turn_hard_anomaly: bool = False
         self.last_grasp_empty: bool = False
         self.last_frame_valid: bool = True
         self.last_motion_arm: Optional[str] = None
@@ -476,6 +491,7 @@ class DuplexDispatchInterceptor:
         self.saw_post_motion_measure_in_cell = False
         self.saw_any_measure_or_find_in_cell = False
         self.last_motion_clean = True
+        self.last_turn_hard_anomaly = False
         self.last_grasp_empty = False
         self.last_frame_valid = True
         self.last_motion_arm = None
@@ -596,18 +612,24 @@ class DuplexDispatchInterceptor:
                     if sub_l is not None or sub_r is not None:
                         moves_to_check = [m for m in (sub_l, sub_r) if m is not None]
                 for mv_r in moves_to_check:
-                    if (
+                    is_hard_fail = (
                         bool(getattr(mv_r, "blocked", False))
                         or bool(getattr(mv_r, "dropped", False))
-                        or getattr(mv_r, "reached", True) is False
                         or getattr(mv_r, "ok", True) is False
-                    ):
+                    )
+                    if is_hard_fail or getattr(mv_r, "reached", True) is False:
                         self.last_motion_clean = False
+                        if is_hard_fail:
+                            self.last_turn_hard_anomaly = True
                         break
                     notes_r = getattr(mv_r, "notes", None) or ()
                     for n_txt in notes_r:
                         nl = str(n_txt).lower()
-                        if "short of target" in nl or "blocked" in nl or "jammed" in nl:
+                        if "blocked" in nl or "jammed" in nl or "notexecuted" in nl:
+                            self.last_motion_clean = False
+                            self.last_turn_hard_anomaly = True
+                            break
+                        if "short of target" in nl:
                             self.last_motion_clean = False
                             break
             if self._on_motion_completed_fid is not None:
@@ -965,6 +987,8 @@ class DuplexEpisodeRunner:
         self._clock = clock
         self.safety = SafetyBoundaryController(config, clock=clock)
         self.last_record_dir: Optional[Path] = None
+        self.effort_router: Optional[AdaptiveEffortRouter] = None
+        self._active_model_name: str = ""
         self.tracker = LatencyBreakdownTracker(
             mode=config.mode,
             clock_mode=config.clock_mode,
@@ -1073,6 +1097,12 @@ class DuplexEpisodeRunner:
         out_dir = Path(result_dir)
         self.tracker.start_episode()
         dispatch_lock = threading.RLock()
+        base_eff_str = str(
+            getattr(settings, "reasoning_effort", None) or self.cfg.pinned_reasoning_effort or "high"
+        ).strip().lower()
+        self._active_model_name = str(getattr(settings, "model", "") or self.cfg.pinned_model or "").strip()
+        eff_mode = "fixed" if self.cfg.mode == "sync_baseline" else self.cfg.effort_routing_mode
+        self.effort_router = AdaptiveEffortRouter(mode=eff_mode, base_effort=base_eff_str)
 
         if self.cfg.mode == "sync_baseline":
             # 100% verbatim upstream HexaShell baseline path with passive wall-clock wrapper
@@ -1127,6 +1157,13 @@ class DuplexEpisodeRunner:
                                 ep.gateway.record_assistant_output(ep.turns, raw_items)
                         self.tracker.record_turn(1)
                         self.tracker.record_first_turn_ttft(getattr(reply, "seconds", None))
+                        if self.effort_router is not None:
+                            self.effort_router.record_call(
+                                base_eff_str,
+                                is_k2_standby=False,
+                                escalated=False,
+                                latency_s=getattr(reply, "seconds", None),
+                            )
                         return reply
                     finally:
                         if ticker is not None:
@@ -1329,6 +1366,13 @@ class DuplexEpisodeRunner:
                         # Mid-stream early cancel of read-only OR irreversible-release K=2 standbys!
                         cancel_ev.set()
 
+                k2_eff: Optional[str] = None
+                if self.effort_router is not None:
+                    k2_dec = self.effort_router.select_effort(
+                        EffortRoutingContext(turn_index=ep.turns, is_k2_standby=True)
+                    )
+                    k2_eff = k2_dec.effort
+
                 rep = adapter.ask_streaming(
                     msgs,
                     ep.tools,
@@ -1336,7 +1380,15 @@ class DuplexEpisodeRunner:
                     stop=lambda: ep.session.over or cancel_ev.is_set(),
                     on_tool_arg_delta=_on_k2_delta,
                     cancel_event=cancel_ev,
+                    reasoning_effort_override=k2_eff,
                 )
+                if self.effort_router is not None:
+                    self.effort_router.record_call(
+                        rep.reasoning_effort or k2_eff or self.effort_router.base_effort,
+                        is_k2_standby=True,
+                        escalated=False,
+                        latency_s=rep.seconds,
+                    )
                 code_str = ""
                 for c in rep.calls:
                     fn = c.get("function") or {}
@@ -1809,6 +1861,43 @@ class DuplexEpisodeRunner:
         s = ep.s
         nudges = s.nudges
         pending_standby: Optional[StandbyCandidate] = None
+        active_model = str(getattr(ep.gateway, "model", None) or getattr(s, "model", "") or self._active_model_name).strip()
+        if active_model:
+            self._active_model_name = active_model
+
+        def _measured_thing_count_now() -> int:
+            hook = self.live_sys1_hook
+            if hook is None:
+                return 0
+            if hasattr(hook, "measured_thing_count"):
+                try:
+                    return int(hook.measured_thing_count())
+                except Exception:
+                    return 0
+            if hasattr(hook, "telemetry_snapshot"):
+                try:
+                    return int(hook.telemetry_snapshot().get("thing_cache_recorded", 0))
+                except Exception:
+                    return 0
+            return 0
+
+        def _stdout_has_unlocalized_or_rough(out_txt: str) -> bool:
+            low = str(out_txt or "").lower()
+            return any(
+                tok in low
+                for tok in ("not found", "⚠", "partly hidden", "rough", "notexecuted", "no effect", "blocked")
+            )
+
+        # Cross-turn generic state for AdaptiveEffortRouter (100% task/object-agnostic)
+        prev_had_error = False
+        prev_motion_not_clean = False
+        prev_grasp_empty = False
+        prev_disturbance = False
+        prev_instruction_changed = False
+        prev_had_contact_zoom = False
+        prev_had_unlocalized_or_rough = False
+        verify_finish_pending = False
+        verify_finish_used_once = False
 
         while True:
             if ep.session.over:
@@ -1840,6 +1929,8 @@ class DuplexEpisodeRunner:
             disturbance_seen_in_turn[0] = False
             turn_had_error = False
             turn_note_changed = False
+            turn_had_contact_zoom = False
+            turn_had_unlocalized_or_rough = False
             if self.live_sys1_hook is not None and hasattr(self.live_sys1_hook, "on_generation_change"):
                 try:
                     self.live_sys1_hook.on_generation_change(self.safety.generation, turn_id=ep.turns)
@@ -1907,6 +1998,12 @@ class DuplexEpisodeRunner:
                         "seconds": round(reply.seconds, 2),
                         "attempts": reply.attempts,
                         "k2_standby_hit": True,
+                        "model": active_model,
+                        "reasoning_effort": (
+                            getattr(reply, "reasoning_effort", None)
+                            or (self.effort_router.base_effort if self.effort_router is not None else None)
+                        ),
+                        "effort_reason": "k2_speculative_low" if (self.effort_router is not None and self.effort_router.mode != "fixed") else "fixed_mode",
                     }
                 )
                 # Wave-4: launch next K=2 at Cell Start (before descend/close/lift begins!)
@@ -1977,8 +2074,11 @@ class DuplexEpisodeRunner:
                                 if ne_flag and ne_note:
                                     text += "\n" + ne_note
                                     interceptor.last_motion_clean = False
+                                    interceptor.last_turn_hard_anomaly = True
                             except Exception:
                                 pass
+                        if _stdout_has_unlocalized_or_rough(text):
+                            turn_had_unlocalized_or_rough = True
                         ep.rec.cell(
                             cid,
                             k2_code,
@@ -2069,6 +2169,45 @@ class DuplexEpisodeRunner:
                     )
                     ticker.start()
 
+                vis_anom = ""
+                if self.live_sys1_hook is not None and hasattr(self.live_sys1_hook, "consume_turn_visual_anomaly"):
+                    try:
+                        vis_anom = str(self.live_sys1_hook.consume_turn_visual_anomaly() or "")
+                    except Exception:
+                        vis_anom = ""
+                cur_fk_pre = get_current_fk()
+                step_now = ep.session.step
+                step_lim = getattr(ep.session, "step_limit", None)
+                rem_steps = (
+                    (int(step_lim) - int(step_now))
+                    if (isinstance(step_now, int) and isinstance(step_lim, int) and step_lim > 0)
+                    else None
+                )
+                late_turn_thresh = max(8, int(getattr(s, "max_turns", 20) * 0.5))
+                low_budget_urg = bool(
+                    (rem_steps is not None and rem_steps < 90) or (ep.turns >= late_turn_thresh)
+                )
+                eff_dec: Optional[EffortDecision] = None
+                if self.effort_router is not None:
+                    eff_dec = self.effort_router.select_effort(
+                        EffortRoutingContext(
+                            turn_index=ep.turns,
+                            is_k2_standby=False,
+                            prev_had_error=prev_had_error,
+                            prev_motion_not_clean=prev_motion_not_clean,
+                            prev_grasp_empty=prev_grasp_empty,
+                            prev_disturbance=bool(prev_disturbance or vis_anom),
+                            prev_instruction_changed=prev_instruction_changed,
+                            prev_had_contact_zoom=prev_had_contact_zoom,
+                            prev_had_unlocalized_or_rough=prev_had_unlocalized_or_rough,
+                            measured_thing_count=_measured_thing_count_now(),
+                            holding_now=bool(cur_fk_pre.get("holding", False)),
+                            low_budget_urgency=low_budget_urg,
+                            verify_finish_escalation=verify_finish_pending,
+                        )
+                    )
+                verify_finish_pending = False
+
                 try:
                     with self.tracker.span("cloud_wait"):
                         reply = adapter.ask_streaming(
@@ -2077,8 +2216,16 @@ class DuplexEpisodeRunner:
                             deadline=ep.deadline,
                             stop=lambda: ep.session.over,
                             on_tool_arg_delta=_on_delta if self.cfg.enable_stream_ast_dispatch else None,
+                            reasoning_effort_override=(eff_dec.effort if eff_dec is not None else None),
                         )
                     self.tracker.record_first_turn_ttft(reply.ttft_s)
+                    if self.effort_router is not None and eff_dec is not None:
+                        self.effort_router.record_call(
+                            reply.reasoning_effort or eff_dec.effort,
+                            is_k2_standby=False,
+                            escalated=eff_dec.escalated,
+                            latency_s=reply.seconds,
+                        )
                 except GatewayError as exc:
                     # Cleanly shut down any partially spawned statement executors on gateway error
                     for ex in exec_by_idx.values():
@@ -2149,10 +2296,40 @@ class DuplexEpisodeRunner:
                         "seconds": round(reply.seconds, 2),
                         "attempts": reply.attempts,
                         "first_s": round(reply.ttft_s, 2) if reply.ttft_s is not None else None,
+                        "model": active_model,
+                        "reasoning_effort": (
+                            reply.reasoning_effort
+                            or (eff_dec.effort if eff_dec is not None else None)
+                        ),
+                        "effort_reason": (eff_dec.reason if eff_dec is not None else "fixed_mode"),
                     }
                 )
 
                 if not calls:
+                    # VERIFY_FINISH_HIGH_EFFORT (#291): 0ms tax on true successes (sim ends automatically).
+                    # If model tries to stop with zero tool calls on a downshifted low/medium turn while
+                    # the episode is still not over, intercept once and escalate to full base_effort!
+                    if (
+                        (not ep.session.over)
+                        and self.effort_router is not None
+                        and self.effort_router.mode != "fixed"
+                        and eff_dec is not None
+                        and eff_dec.effort != self.effort_router.base_effort
+                        and (not verify_finish_used_once)
+                    ):
+                        verify_finish_used_once = True
+                        verify_finish_pending = True
+                        self.effort_router.record_verify_finish_intercept()
+                        ep.conv.user(ep.session.nudge_text())
+                        ep.rec.event(
+                            {
+                                "kind": "verify_finish_escalate",
+                                "turn": ep.turns,
+                                "from_effort": eff_dec.effort,
+                                "to_effort": self.effort_router.base_effort,
+                            }
+                        )
+                        continue
                     if nudges <= 0:
                         ep.end = "no_tool_call"
                         return
@@ -2202,8 +2379,11 @@ class DuplexEpisodeRunner:
                                 if ne_flag and ne_note:
                                     text += "\n" + ne_note
                                     interceptor.last_motion_clean = False
+                                    interceptor.last_turn_hard_anomaly = True
                             except Exception:
                                 pass
+                        if _stdout_has_unlocalized_or_rough(text):
+                            turn_had_unlocalized_or_rough = True
                         ep.rec.cell(
                             ex.cell_id,
                             ex.json_extractor.full_code,
@@ -2224,10 +2404,11 @@ class DuplexEpisodeRunner:
                     else:
                         ep.conv.tool(call["id"], ep._answer(call))
 
-            # Wave-6 P0-1: ONLY on failed/blocked/empty-grasp turns (0 bytes / 0ms on smooth turns!),
-            # attach 1 raw 2.5x pure-RGB FK contact macro crop (320x320, zero overlays, <1ms CPU).
+            # Wave-6/6b P0-1 (#290-3/#292-2): ONLY on hard failed/blocked/NO-EFFECT/empty-grasp turns
+            # (excludes benign 5mm `short of target`; <=3/ep + 1.5cm pose cooldown in live_sys1_hook;
+            # 0 bytes / 0ms on smooth turns!), attach 1 raw 2.5x pure-RGB FK contact macro crop.
             if (
-                (turn_had_error or (not interceptor.last_motion_clean) or interceptor.last_grasp_empty)
+                (turn_had_error or interceptor.last_turn_hard_anomaly or interceptor.last_grasp_empty)
                 and (not ep.session.over)
                 and self.live_sys1_hook is not None
                 and hasattr(self.live_sys1_hook, "render_contact_zoom_for_host")
@@ -2241,8 +2422,18 @@ class DuplexEpisodeRunner:
                     )
                     if cz_cam is not None and cz_rgb is not None:
                         ep._attach("contact_zoom", cz_rgb, f"{cz_cam} contact zoom (2.5x pure RGB)")
+                        turn_had_contact_zoom = True
                 except Exception:
                     pass
+
+            # Persist generic runtime flags for next turn's AdaptiveEffortRouter decision
+            prev_had_error = bool(turn_had_error)
+            prev_motion_not_clean = bool(not interceptor.last_motion_clean)
+            prev_grasp_empty = bool(interceptor.last_grasp_empty)
+            prev_disturbance = bool(disturbance_seen_in_turn[0])
+            prev_instruction_changed = bool(turn_note_changed)
+            prev_had_contact_zoom = bool(turn_had_contact_zoom)
+            prev_had_unlocalized_or_rough = bool(turn_had_unlocalized_or_rough)
 
             if ep.turn_pictures:
                 from hexashell.runtime.episode import PICTURES_PER_TURN
@@ -2469,6 +2660,21 @@ class DuplexEpisodeRunner:
                 res["robodive_mode"] = bdict["mode"]
                 res["clock_mode"] = bdict["clock_mode"]
                 res["preserve_reasoning_output"] = bool(self.cfg.preserve_reasoning_output)
+                if self.effort_router is not None:
+                    et = self.effort_router.telemetry_dict()
+                    is_adaptive = self.cfg.mode == "robodive_v2" and self.effort_router.mode != "fixed"
+                    res["adaptive_effort_enabled"] = bool(is_adaptive)
+                    res["effort_router_mode"] = et["effort_routing_mode"]
+                    res["effort_routing_mode"] = et["effort_routing_mode"]
+                    res["effort_router_telemetry"] = et
+                    if et["total_cloud_calls"] > 0:
+                        res["effort_call_counts"] = et["effort_call_counts"]
+                        res["effort_ratios"] = et["effort_ratios"]
+                        res["effort_latency_mean_s"] = et["effort_latency_mean_s"]
+                        mname = self._active_model_name or str(res.get("model") or "")
+                        if mname:
+                            res["model_call_counts"] = {mname: int(et["total_cloud_calls"])}
+                            res["model_ratios"] = {mname: 1.0}
                 if self.cfg.eval_tier_tag:
                     res["eval_tier_tag"] = self.cfg.eval_tier_tag
                 if self.cfg.dev_proxy_only:

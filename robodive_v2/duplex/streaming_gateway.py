@@ -21,6 +21,7 @@ import time
 from typing import Any, Callable, Dict, Iterable, Iterator, List, Optional, Tuple
 
 from .contracts import DuplexConfig, mono_now
+from .effort_router import clamp_effort_downward
 
 ToolDeltaCallback = Callable[[int, str, str, float], None]
 StreamChunkFactory = Callable[[Dict[str, Any]], Iterable[str]]
@@ -43,6 +44,7 @@ class StreamingReply:
     cancelled: bool = False
     cancel_latency_ms: float = 0.0
     chunks_received: int = 0
+    reasoning_effort: Optional[str] = None
 
 
 def _read_usage(usage: Optional[Dict[str, Any]]) -> Dict[str, int]:
@@ -281,7 +283,13 @@ class _StreamAssembler:
             return True
         return False
 
-    def build_reply(self, *, cancelled: bool = False, cancel_latency_ms: float = 0.0) -> StreamingReply:
+    def build_reply(
+        self,
+        *,
+        cancelled: bool = False,
+        cancel_latency_ms: float = 0.0,
+        reasoning_effort: Optional[str] = None,
+    ) -> StreamingReply:
         now = mono_now(self._clock)
         ordered_calls = [self.calls[i] for i in sorted(self.calls)]
         text = "".join(self.text_parts)
@@ -307,6 +315,7 @@ class _StreamAssembler:
             cancelled=cancelled,
             cancel_latency_ms=cancel_latency_ms,
             chunks_received=self.chunks_received,
+            reasoning_effort=reasoning_effort,
         )
 
 
@@ -337,6 +346,27 @@ class StreamingGatewayAdapter:
         effort = getattr(self.gateway, "reasoning_effort", None)
         self.cfg.validate_compliance(active_model=model, active_effort=effort)
 
+    def _resolve_effective_effort(self, override: Optional[str]) -> Optional[str]:
+        base = getattr(self.gateway, "reasoning_effort", None) if self.gateway is not None else None
+        ceiling = str(base or self.cfg.pinned_reasoning_effort or "high")
+        if override is None:
+            return str(base) if base else None
+        # Strictly downward-only clamp: NEVER route above the pinned gateway ceiling.
+        return clamp_effort_downward(override, ceiling=ceiling)
+
+    @staticmethod
+    def _apply_effort_to_body(body: Dict[str, Any], effort: Optional[str]) -> None:
+        if not effort:
+            return
+        if isinstance(body.get("reasoning"), dict):
+            r = dict(body["reasoning"])
+            r["effort"] = effort
+            body["reasoning"] = r
+        elif isinstance(body.get("input"), list):
+            body["reasoning"] = {"effort": effort}
+        else:
+            body["reasoning_effort"] = effort
+
     def ask_streaming(
         self,
         messages: List[Dict[str, Any]],
@@ -347,20 +377,24 @@ class StreamingGatewayAdapter:
         tool_choice: str = "auto",
         on_tool_arg_delta: Optional[ToolDeltaCallback] = None,
         cancel_event: Optional[threading.Event] = None,
+        reasoning_effort_override: Optional[str] = None,
     ) -> StreamingReply:
         """Stream one LLM turn with live tool-argument delta callbacks & sub-ms cancel."""
         self._check_compliance()
+        eff_effort = self._resolve_effective_effort(reasoning_effort_override)
         t0 = mono_now(self._clock)
         assembler = _StreamAssembler(t0=t0, on_tool_arg_delta=on_tool_arg_delta, clock=self._clock)
 
         if self._stream_factory is not None:
-            body = {"messages": messages, "tools": tools, "tool_choice": tool_choice, "stream": True}
+            body: Dict[str, Any] = {"messages": messages, "tools": tools, "tool_choice": tool_choice, "stream": True}
+            self._apply_effort_to_body(body, eff_effort)
             return self._consume_sse_iterable(
                 self._stream_factory(body),
                 assembler=assembler,
                 cancel_event=cancel_event,
                 stop=stop,
                 deadline=deadline,
+                reasoning_effort=eff_effort,
             )
 
         if self.gateway is None:
@@ -387,10 +421,12 @@ class StreamingGatewayAdapter:
                 raw_message=dict(reply.raw_message),
                 ttft_s=reply.seconds,
                 first_tool_delta_s=reply.seconds if reply.calls else None,
+                reasoning_effort=eff_effort,
             )
 
         body = self.gateway.body(messages, tools, tool_choice)
         body["stream"] = True
+        self._apply_effort_to_body(body, eff_effort)
         payload = json.dumps(body, ensure_ascii=False).encode("utf-8", "replace")
         timeout_s = max(1.0, min(float(getattr(self.gateway, "request_timeout_s", 900.0)), deadline - mono_now(self._clock)))
 
@@ -414,6 +450,7 @@ class StreamingGatewayAdapter:
                 raw_message=dict(reply.raw_message),
                 ttft_s=reply.seconds,
                 first_tool_delta_s=reply.seconds if reply.calls else None,
+                reasoning_effort=getattr(self.gateway, "reasoning_effort", eff_effort),
             )
 
         try:
@@ -444,7 +481,11 @@ class StreamingGatewayAdapter:
                         ctx.__exit__(None, None, None)
                         ctx_exited = True
                     cancel_ms = max(0.0, (mono_now(self._clock) - t_c0) * 1000.0)
-                    return assembler.build_reply(cancelled=True, cancel_latency_ms=cancel_ms)
+                    return assembler.build_reply(
+                        cancelled=True,
+                        cancel_latency_ms=cancel_ms,
+                        reasoning_effort=eff_effort,
+                    )
                 done = assembler.add_sse_payload(data)
                 if done:
                     break
@@ -476,7 +517,7 @@ class StreamingGatewayAdapter:
 
             raise GatewayError(assembler.error, "failing")
 
-        return assembler.build_reply(cancelled=False)
+        return assembler.build_reply(cancelled=False, reasoning_effort=eff_effort)
 
     def _consume_sse_iterable(
         self,
@@ -486,6 +527,7 @@ class StreamingGatewayAdapter:
         cancel_event: Optional[threading.Event],
         stop: Callable[[], bool],
         deadline: float,
+        reasoning_effort: Optional[str] = None,
     ) -> StreamingReply:
         it = iter(sse_payloads)
         for data in it:
@@ -494,13 +536,17 @@ class StreamingGatewayAdapter:
                 if self.cfg.stream_cancel_mode == "logical_drain":
                     self._spawn_iterable_drain(it)
                 cancel_ms = max(0.0, (mono_now(self._clock) - t_c0) * 1000.0)
-                return assembler.build_reply(cancelled=True, cancel_latency_ms=cancel_ms)
+                return assembler.build_reply(
+                    cancelled=True,
+                    cancel_latency_ms=cancel_ms,
+                    reasoning_effort=reasoning_effort,
+                )
             done = assembler.add_sse_payload(data)
             if done:
                 break
             if mono_now(self._clock) >= deadline:
                 break
-        return assembler.build_reply(cancelled=False)
+        return assembler.build_reply(cancelled=False, reasoning_effort=reasoning_effort)
 
     def _spawn_background_drain(self, ctx: Any, sse_iter: Iterator[str]) -> None:
         """Drain cancelled SSE stream cleanly in a daemon thread so gateway does not count failure."""
