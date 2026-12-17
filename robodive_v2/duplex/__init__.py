@@ -40,8 +40,16 @@ from .engine import (
     RealtimeHoldStillTicker,
     StatementExecOutcome,
     StreamedCellExecutor,
+    build_k2_standby_messages_snapshot,
+    validate_openai_message_sequence,
 )
 from .latency_tracker import LatencyBreakdownTracker, SimulationClockRedlineError
+from .replay_streamer import (
+    RecordedSSEChunk,
+    RecordedStreamTurn,
+    ReplayMockStreamer,
+    StreamTraceRecorder,
+)
 from .safety_boundary import (
     ExecutedStatementLedger,
     ExecutedStatementRecord,
@@ -89,6 +97,9 @@ __all__ = [
     "PrefetchRequest",
     "PrefetchResult",
     "RealtimeHoldStillTicker",
+    "RecordedSSEChunk",
+    "RecordedStreamTurn",
+    "ReplayMockStreamer",
     "SafetyBoundaryController",
     "SafetyTier",
     "SimClockMode",
@@ -98,6 +109,7 @@ __all__ = [
     "StandbyCandidate",
     "StatementExecOutcome",
     "StreamCancelMode",
+    "StreamTraceRecorder",
     "StreamedCellExecutor",
     "StreamedStatement",
     "StreamingGatewayAdapter",
@@ -108,6 +120,8 @@ __all__ = [
     "Sys1PerceptionProtocol",
     "Sys1VerifierProtocol",
     "analyze_statement_ast",
+    "build_k2_standby_messages_snapshot",
     "classify_call_safety",
+    "validate_openai_message_sequence",
     "validate_provenance",
 ]

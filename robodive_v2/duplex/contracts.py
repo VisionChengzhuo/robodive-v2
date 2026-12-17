@@ -118,6 +118,14 @@ class DuplexConfig:
     # Effort for constrained recheck (kept at xhigh by default until verifier audits)
     recheck_reasoning_effort: str = "xhigh"
 
+    # Symmetric low-token budget guardrails (applied identically to sync_baseline & robodive_v2)
+    max_turns_cap: Optional[int] = None
+    images_max_cap: Optional[int] = None
+    images_low_cap: Optional[int] = None
+    # Explicit non-official tag for L0 replay / L1 local Qwen3.8-27B dev proxy runs (never mixed in ledger)
+    dev_proxy_only: bool = False
+    eval_tier_tag: str = ""  # "", "L0_REPLAY_MOCK", "L1_LOCAL_27B_PROXY"
+
     # K=2 Double-buffering parameters (100% object-agnostic)
     k2_min_remaining_s: float = 0.8
     k2_max_lead_s: float = 12.0
@@ -154,6 +162,42 @@ class DuplexConfig:
                     f"Reasoning effort downgrade forbidden: active={active_effort!r} "
                     f"!= pinned={self.pinned_reasoning_effort!r}"
                 )
+
+    @classmethod
+    def for_benchmark_profile(
+        cls,
+        benchmark: Literal["robodojo", "liberopro2"],
+        *,
+        mode: ExecutionMode = "robodive_v2",
+        clock_mode: SimClockMode = "official_stepped",
+        reasoning_effort: Optional[str] = None,
+        max_turns_cap: Optional[int] = None,
+        images_max_cap: Optional[int] = None,
+        images_low_cap: Optional[int] = None,
+        dev_proxy_only: bool = False,
+        eval_tier_tag: str = "",
+    ) -> "DuplexConfig":
+        """Build a paired benchmark config aligned with rev 433:
+        - RoboDojo: pinned `xhigh`
+        - LIBERO-Pro 2.0: pinned `high` (or explicit `xhigh`; strictly forbids `low`/`medium`)
+        """
+        bench_key = str(benchmark).strip().lower()
+        default_eff = "high" if bench_key == "liberopro2" else "xhigh"
+        eff = (reasoning_effort or default_eff).strip().lower()
+        if not dev_proxy_only and eff not in ("high", "xhigh"):
+            raise ComplianceError(
+                f"Forbidden reasoning effort {eff!r} for {benchmark!r}; only 'high'/'xhigh' allowed"
+            )
+        return cls(
+            mode=mode,
+            clock_mode=clock_mode,
+            pinned_reasoning_effort=eff,
+            max_turns_cap=max_turns_cap,
+            images_max_cap=images_max_cap,
+            images_low_cap=images_low_cap,
+            dev_proxy_only=dev_proxy_only,
+            eval_tier_tag=eval_tier_tag,
+        )
 
     @classmethod
     def from_env_and_dict(cls, cfg: Optional[Mapping[str, Any]] = None) -> "DuplexConfig":

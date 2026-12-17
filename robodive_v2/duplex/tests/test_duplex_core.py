@@ -27,13 +27,17 @@ from robodive_v2.duplex import (
     PrefetchRequest,
     PrefetchResult,
     RealtimeHoldStillTicker,
+    ReplayMockStreamer,
     SafetyBoundaryController,
     SimulationClockRedlineError,
     StatementExecOutcome,
+    StreamTraceRecorder,
     StreamedCellExecutor,
     StreamingGatewayAdapter,
     StreamingReply,
+    build_k2_standby_messages_snapshot,
     classify_call_safety,
+    validate_openai_message_sequence,
     validate_provenance,
 )
 
@@ -887,5 +891,208 @@ def test_mode_switch_sync_baseline_vs_robodive_v2_and_result_enrichment(tmp_path
         res_data = json.loads(res_files[0].read_text(encoding="utf-8"))
         assert res_data["robodive_mode"] == mode
         assert res_data["clock_mode"] == "official_stepped"
-        assert "completion_time_s" in res_data and "cloud_wait_s" in res_data
+        for required_key in (
+            "completion_time_s",
+            "sim_motion_s",
+            "cloud_wait_s",
+            "render_s",
+            "perception_s",
+            "idle_wait_ratio",
+            "turns",
+            "overlap_saved_s",
+            "stream_ast_lead_s",
+            "prefetch_saved_s",
+            "jev_turns_saved",
+            "preempt_count",
+            "preempt_reaction_ms_p50",
+        ):
+            assert required_key in res_data, f"Missing top-level field {required_key} in result.json"
+
+    # Startup protocol gate: fail closed on depth=True or skills=True in BOTH modes!
+    for mode in ("sync_baseline", "robodive_v2"):
+        cfg = DuplexConfig(mode=mode, pinned_model="gpt-6.2-astra", pinned_reasoning_effort="xhigh")
+        with pytest.raises(ComplianceError):
+            DuplexEpisodeRunner(cfg).run_hexashell_episode(
+                _MiniSession(),
+                Settings(model="gpt-6.2-astra", reasoning_effort="xhigh", depth=True, script=str(script_file)),
+                tmp_path / f"{mode}_bad_depth",
+            )
+        with pytest.raises(ComplianceError):
+            DuplexEpisodeRunner(cfg).run_hexashell_episode(
+                _MiniSession(),
+                Settings(model="gpt-6.2-astra", reasoning_effort="xhigh", skills=True, script=str(script_file)),
+                tmp_path / f"{mode}_bad_skills",
+            )
+
+
+def test_k2_standby_openai_message_sequence_legality() -> None:
+    """Fix #27-1: verify BOTH non-streaming trailing tool_call and streaming pre-assistant paths."""
+    base_clean = [
+        {"role": "system", "content": "sys"},
+        {"role": "user", "content": "pick red cup"},
+    ]
+
+    # Case B (streaming AST path: ep.conv has NOT yet appended current assistant(tool_calls))
+    snap_stream = build_k2_standby_messages_snapshot(
+        base_clean,
+        inflight_call_id="call_1_0",
+        inflight_code='robot.goto("left", (0.2, 0.0, 0.9))',
+        motion_name="goto",
+        pred_fk={"at": (0.2, 0.0, 0.9)},
+    )
+    validate_openai_message_sequence(snap_stream)
+    assert len(base_clean) == 2  # Live conversation 100% untouched!
+    assert snap_stream[-2]["role"] == "assistant"
+    assert snap_stream[-2]["tool_calls"][0]["id"] == "call_1_0"
+    assert snap_stream[-1]["role"] == "tool"
+    assert snap_stream[-1]["tool_call_id"] == "call_1_0"
+
+    # Case A (non-streaming / committed standby path: trailing assistant(tool_calls) lacks tool reply)
+    base_unanswered = list(base_clean) + [
+        {
+            "role": "assistant",
+            "content": "",
+            "tool_calls": [
+                {"id": "tc_a", "type": "function", "function": {"name": "python", "arguments": '{"code": "x=1"}'}},
+                {"id": "tc_b", "type": "function", "function": {"name": "python", "arguments": '{"code": "y=2"}'}},
+            ],
+        },
+        {"role": "tool", "tool_call_id": "tc_a", "content": "ok"},
+    ]
+    snap_pending = build_k2_standby_messages_snapshot(
+        base_unanswered,
+        inflight_call_id="ignored",
+        inflight_code="",
+        motion_name="goto",
+        pred_fk={"at": (0.3, 0.0, 0.85)},
+    )
+    validate_openai_message_sequence(snap_pending)
+    assert len(base_unanswered) == 4  # Live conversation 100% untouched!
+    assert snap_pending[-1]["role"] == "tool"
+    assert snap_pending[-1]["tool_call_id"] == "tc_b"
+
+    # Sanity: illegal sequence (user message directly after unanswered assistant tool_calls) raises ValueError
+    with pytest.raises(ValueError):
+        validate_openai_message_sequence(base_unanswered + [{"role": "user", "content": "illegal"}])
+
+
+def test_realtime_ticker_and_streamed_dispatch_zero_concurrent_reentry() -> None:
+    """Fix #27-2: verify ZERO concurrent simulator re-entry between 20 Hz ticker and streamed REPL calls."""
+    cfg = DuplexConfig(clock_mode="realtime_hold_still_20hz", realtime_stress_hz=100.0)
+    safety = SafetyBoundaryController(cfg)
+    tracker = LatencyBreakdownTracker(mode="robodive_v2", clock_mode="realtime_hold_still_20hz")
+    tracker.start_episode()
+    dispatch_lock = threading.RLock()
+
+    active_calls = [0]
+    max_concurrent = [0]
+    state_lock = threading.Lock()
+
+    def _non_threadsafe_sim_dispatch(name: str, args: tuple, kwargs: dict) -> Any:
+        with state_lock:
+            active_calls[0] += 1
+            if active_calls[0] > max_concurrent[0]:
+                max_concurrent[0] = active_calls[0]
+        try:
+            time.sleep(0.005)
+            return f"ok:{name}"
+        finally:
+            with state_lock:
+                active_calls[0] -= 1
+
+    interceptor = DuplexDispatchInterceptor(
+        _non_threadsafe_sim_dispatch,
+        config=cfg,
+        safety=safety,
+        tracker=tracker,
+        dispatch_lock=dispatch_lock,
+    )
+    ticker = RealtimeHoldStillTicker(
+        lambda: _non_threadsafe_sim_dispatch("wait", (1,), {}),
+        hz=100.0,
+        dispatch_lock=dispatch_lock,
+    )
+    ticker.start()
+    time.sleep(0.03)  # Let ticker tick multiple times
+
+    # Run streamed find/look/goto calls via StreamedCellExecutor with synchronous ticker pause
+    def _run_stmt(code: str) -> StatementExecOutcome:
+        if "find" in code:
+            interceptor.dispatch("find", ("head", "cup"), {})
+        elif "look" in code:
+            interceptor.dispatch("look", ("head",), {})
+        elif "goto" in code:
+            interceptor.dispatch("goto", ("left", (0.2, 0.0, 0.9)), {})
+        return StatementExecOutcome(output="ok")
+
+    ex = StreamedCellExecutor(
+        cell_id=1,
+        run_statement=_run_stmt,
+        config=cfg,
+        safety=safety,
+        tracker=tracker,
+        on_before_exec=ticker.pause,
+    )
+    ex.start()
+    ex.on_arg_delta('{"code": "robot.find(\\"head\\", \\"cup\\")\\nrobot.look(\\"head\\")\\nrobot.goto(\\"left\\", (0.2, 0.0, 0.9))\\n"}')
+    outcome, ledger = ex.finish_stream(time.monotonic())
+    ticker.stop()
+
+    assert outcome.error is None
+    assert ledger.executed_count == 3
+    assert ticker.steps_ticked >= 1
+    assert max_concurrent[0] == 1, f"Detected concurrent simulator re-entry: max_concurrent={max_concurrent[0]}"
+
+
+def test_l0_record_and_replay_mock_streamer_and_rev433_profiles(tmp_path) -> None:
+    """Rev 433: 0-token record/replay streamer + paired benchmark effort profiles & caps."""
+    clock = FakeClock(0.0)
+    trace_path = tmp_path / "astra_trace.jsonl"
+    recorder = StreamTraceRecorder(trace_path, model="gpt-6.2-astra", reasoning_effort="high", clock=clock)
+
+    raw_chunks = [
+        (0.05, json.dumps({"choices": [{"index": 0, "delta": {"tool_calls": [{"index": 0, "id": "c1", "function": {"name": "python", "arguments": '{"code": "a = 1\\n'}}]}}]})),
+        (0.08, json.dumps({"choices": [{"index": 0, "delta": {"tool_calls": [{"index": 0, "function": {"arguments": 'b = 2\\n"}'}}]}, "finish_reason": "tool_calls"}], "usage": {"prompt_tokens": 42, "completion_tokens": 8}})),
+        (0.02, "[DONE]"),
+    ]
+
+    def _live_mock(_body: Dict[str, Any]):
+        for dt, payload in raw_chunks:
+            clock.advance(dt)
+            yield payload
+
+    rec_adapter = StreamingGatewayAdapter(stream_factory=recorder.wrap_stream_factory(_live_mock), clock=clock)
+    rec_reply = rec_adapter.ask_streaming([{"role": "user", "content": "hi"}], [], deadline=100.0)
+    assert rec_reply.usage["prompt"] == 42
+    assert trace_path.is_file()
+    raw_trace_text = trace_path.read_text(encoding="utf-8")
+    assert "Authorization" not in raw_trace_text and "Bearer" not in raw_trace_text
+
+    # Replay at 0 Astra tokens with recorded timing faithfully observed
+    slept: List[float] = []
+    replayer = ReplayMockStreamer.from_jsonl(trace_path, speed_factor=2.0, sleep_fn=slept.append)
+    rep_adapter = StreamingGatewayAdapter(stream_factory=replayer)
+    deltas: List[str] = []
+    rep = rep_adapter.ask_streaming(
+        [{"role": "user", "content": "hi"}],
+        [],
+        deadline=time.monotonic() + 10.0,
+        on_tool_arg_delta=lambda idx, name, delta, ts: deltas.append(delta),
+    )
+    assert rep.usage["prompt"] == 42
+    assert "".join(deltas) == '{"code": "a = 1\\nb = 2\\n"}'
+    assert len(slept) == 3 and slept[0] == pytest.approx(0.025, abs=1e-4)
+
+    # Benchmark profiles (rev 433: RoboDojo xhigh, LIBERO-Pro 2.0 high; low/medium forbidden)
+    cfg_dojo = DuplexConfig.for_benchmark_profile("robodojo", max_turns_cap=25, images_max_cap=60)
+    assert cfg_dojo.pinned_reasoning_effort == "xhigh"
+    assert cfg_dojo.max_turns_cap == 25 and cfg_dojo.images_max_cap == 60
+
+    cfg_libero = DuplexConfig.for_benchmark_profile("liberopro2", max_turns_cap=15)
+    assert cfg_libero.pinned_reasoning_effort == "high"
+    assert cfg_libero.max_turns_cap == 15
+
+    with pytest.raises(ComplianceError):
+        DuplexConfig.for_benchmark_profile("liberopro2", reasoning_effort="low")
+
 

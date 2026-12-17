@@ -19,6 +19,7 @@ Zero-intrusion integration with upstream HexaShell:
 from __future__ import annotations
 
 from dataclasses import dataclass, field
+import copy
 import json
 from pathlib import Path
 import queue
@@ -60,6 +61,116 @@ from .streaming_gateway import StreamingGatewayAdapter, StreamingReply
 _STREAM_EOF = object()
 
 
+def validate_openai_message_sequence(messages: Sequence[Mapping[str, Any]]) -> None:
+    """Strictly validate OpenAI Chat Completions tool_call -> tool message pairing.
+
+    Raises `ValueError` if any `assistant(tool_calls)` is followed by a non-`tool`
+    message before all of its `tool_call_id`s are answered, or if an orphan `tool`
+    message appears.
+    """
+    pending_ids: List[str] = []
+    for i, msg in enumerate(messages):
+        role = str(msg.get("role") or "")
+        if role == "tool":
+            tcid = str(msg.get("tool_call_id") or "")
+            if not pending_ids or tcid not in pending_ids:
+                raise ValueError(
+                    f"Invalid OpenAI sequence at index {i}: unexpected tool_call_id={tcid!r} "
+                    f"(pending={pending_ids!r})"
+                )
+            pending_ids.remove(tcid)
+            continue
+
+        if pending_ids:
+            raise ValueError(
+                f"Invalid OpenAI sequence at index {i}: role={role!r} appeared while "
+                f"tool_calls {pending_ids!r} remained unanswered"
+            )
+
+        if role == "assistant":
+            tcs = msg.get("tool_calls") or []
+            if tcs:
+                pending_ids = [str(tc.get("id") or "") for tc in tcs]
+
+    if pending_ids:
+        raise ValueError(
+            f"Invalid OpenAI sequence: trailing assistant tool_calls {pending_ids!r} have no tool responses"
+        )
+
+
+def build_k2_standby_messages_snapshot(
+    base_wire: Sequence[Mapping[str, Any]],
+    *,
+    inflight_call_id: str,
+    inflight_code: str,
+    motion_name: str,
+    pred_fk: Mapping[str, Any],
+) -> List[Dict[str, Any]]:
+    """Build a 100% OpenAI-legal deep-copied snapshot for K=2 standby planning.
+
+    Never mutates `base_wire` or the live `Conversation` (preserves append-only KV-cache).
+    Handles BOTH:
+    - Case A (non-streaming / committed standby execution): trailing `assistant(tool_calls)`
+      already exists in `base_wire` with unanswered `tool_call_id`s -> completes every
+      unanswered `tool_call_id` with a synthetic in-flight `role: "tool"` result.
+    - Case B (streaming AST execution before `conv.assistant(...)` is appended): appends a
+      complete `assistant(tool_calls) -> tool` pair reflecting the active in-flight cell so
+      K=2 standby sees the exact motion currently executing.
+    """
+    snap: List[Dict[str, Any]] = copy.deepcopy(list(base_wire))
+    placeholder = (
+        f"[In-flight async_cruise motion {motion_name} -> predicted pose {dict(pred_fk)}; "
+        "prepare next cell assuming clean arrival.]"
+    )
+
+    # Check if there is a trailing assistant(tool_calls) with unanswered tool_call_ids
+    unanswered: List[str] = []
+    last_assistant_idx: Optional[int] = None
+    for idx in range(len(snap) - 1, -1, -1):
+        role = str(snap[idx].get("role") or "")
+        if role == "tool":
+            continue
+        if role == "assistant" and (snap[idx].get("tool_calls") or []):
+            last_assistant_idx = idx
+        break
+
+    if last_assistant_idx is not None:
+        all_ids = [str(tc.get("id") or "") for tc in (snap[last_assistant_idx].get("tool_calls") or [])]
+        answered = {
+            str(m.get("tool_call_id") or "")
+            for m in snap[last_assistant_idx + 1 :]
+            if str(m.get("role") or "") == "tool"
+        }
+        unanswered = [cid for cid in all_ids if cid not in answered]
+
+    if unanswered:
+        for cid in unanswered:
+            snap.append({"role": "tool", "tool_call_id": cid, "content": placeholder})
+    else:
+        call_id = str(inflight_call_id or "call_inflight_k2")
+        code_body = str(inflight_code or f"# in-flight {motion_name}")
+        snap.append(
+            {
+                "role": "assistant",
+                "content": "",
+                "tool_calls": [
+                    {
+                        "id": call_id,
+                        "type": "function",
+                        "function": {
+                            "name": "python",
+                            "arguments": json.dumps({"code": code_body}, ensure_ascii=False),
+                        },
+                    }
+                ],
+            }
+        )
+        snap.append({"role": "tool", "tool_call_id": call_id, "content": placeholder})
+
+    validate_openai_message_sequence(snap)
+    return snap
+
+
 @dataclass
 class StatementExecOutcome:
     """Outcome of running one streamed statement against a persistent REPL kernel."""
@@ -73,11 +184,13 @@ class StatementExecOutcome:
 
 
 class RealtimeHoldStillTicker:
-    """Isolated 20 Hz hold-still ticker for `sim_clock_mode='realtime_20hz_stress'` ONLY.
+    """Isolated 20 Hz hold-still ticker for `clock_mode='realtime_hold_still_20hz'` ONLY.
 
     Advances simulation physics during stationary cloud waits so sync baseline and
     RoboDive v2 can be compared head-to-head when targets move while System-2 thinks.
-    NEVER activated in `official_step` mode.
+    Serializes every simulator step through `dispatch_lock` and supports synchronous
+    `pause()` before any streamed REPL statement runs, guaranteeing ZERO concurrent
+    simulator re-entry. NEVER activated in `official_stepped` mode.
     """
 
     def __init__(
@@ -86,11 +199,14 @@ class RealtimeHoldStillTicker:
         *,
         hz: float = 20.0,
         stop_cond: Callable[[], bool] = lambda: False,
+        dispatch_lock: Optional[threading.RLock] = None,
     ) -> None:
         self._step_fn = step_fn
         self._dt = 1.0 / max(1.0, float(hz))
         self._stop_cond = stop_cond
+        self._dispatch_lock = dispatch_lock or threading.RLock()
         self._stop_ev = threading.Event()
+        self._paused_ev = threading.Event()
         self._thread: Optional[threading.Thread] = None
         self.steps_ticked: int = 0
 
@@ -98,6 +214,7 @@ class RealtimeHoldStillTicker:
         if self._thread is not None:
             return
         self._stop_ev.clear()
+        self._paused_ev.clear()
 
         def _loop() -> None:
             next_t = time.monotonic() + self._dt
@@ -108,18 +225,35 @@ class RealtimeHoldStillTicker:
                         break
                 if self._stop_ev.is_set() or self._stop_cond():
                     break
-                try:
-                    self._step_fn()
-                    self.steps_ticked += 1
-                except Exception:
-                    break
+                if self._paused_ev.is_set():
+                    next_t = time.monotonic() + self._dt
+                    continue
+                with self._dispatch_lock:
+                    if self._stop_ev.is_set() or self._paused_ev.is_set() or self._stop_cond():
+                        next_t = time.monotonic() + self._dt
+                        continue
+                    try:
+                        self._step_fn()
+                        self.steps_ticked += 1
+                    except Exception:
+                        break
                 next_t += self._dt
 
         self._thread = threading.Thread(target=_loop, name="robodive-20hz-stress", daemon=True)
         self._thread.start()
 
+    def pause(self) -> None:
+        """Synchronously pause hold-still ticking and wait for any in-flight step to finish."""
+        self._paused_ev.set()
+        with self._dispatch_lock:
+            pass
+
+    def resume(self) -> None:
+        self._paused_ev.clear()
+
     def stop(self) -> None:
         self._stop_ev.set()
+        self._paused_ev.set()
         if self._thread is not None:
             self._thread.join(timeout=1.0)
             self._thread = None
@@ -140,6 +274,7 @@ class DuplexDispatchInterceptor:
         get_latest_frame: Optional[Callable[[], Optional[FrameObsSnapshot]]] = None,
         settle_step_fn: Optional[Callable[[], Optional[FrameObsSnapshot]]] = None,
         on_async_cruise_enter: Optional[Callable[[str, tuple, dict], None]] = None,
+        dispatch_lock: Optional[threading.RLock] = None,
         clock: Optional[Callable[[], float]] = None,
     ) -> None:
         self._raw_dispatch = raw_dispatch
@@ -151,6 +286,7 @@ class DuplexDispatchInterceptor:
         self._get_latest_frame = get_latest_frame
         self._settle_step_fn = settle_step_fn
         self._on_async_cruise_enter = on_async_cruise_enter
+        self._dispatch_lock = dispatch_lock or threading.RLock()
         self._clock = clock
         self._frame_counter: int = 0
         self.saw_motion_in_cell: bool = False
@@ -183,7 +319,8 @@ class DuplexDispatchInterceptor:
                 return cached
             with self.safety.guard_tier("sync_settle_barrier"):
                 with self.tracker.span("perception_wait"):
-                    return self._raw_dispatch(name, args, kwargs)
+                    with self._dispatch_lock:
+                        return self._raw_dispatch(name, args, kwargs)
 
         # Render / camera image capture calls
         if op in ("look", "look_from", "image"):
@@ -195,12 +332,14 @@ class DuplexDispatchInterceptor:
                 )
             with self.safety.guard_tier("sync_settle_barrier"):
                 with self.tracker.span("render"):
-                    return self._raw_dispatch(name, args, kwargs)
+                    with self._dispatch_lock:
+                        return self._raw_dispatch(name, args, kwargs)
 
         # Dry-run planning check (zero motion, no sim steps)
         if kwargs.get("dry_run") is True:
             with self.tracker.span("sys0_plan"):
-                return self._raw_dispatch(name, args, kwargs)
+                with self._dispatch_lock:
+                    return self._raw_dispatch(name, args, kwargs)
 
         # Motion calls
         if op in ("goto", "gripper", "home", "wait", "arc", "both"):
@@ -209,7 +348,8 @@ class DuplexDispatchInterceptor:
                 if tier == "async_cruise" and self._on_async_cruise_enter is not None:
                     self._on_async_cruise_enter(name, args, kwargs)
                 with self.tracker.span("sim_motion"):
-                    result = self._raw_dispatch(name, args, kwargs)
+                    with self._dispatch_lock:
+                        result = self._raw_dispatch(name, args, kwargs)
             self._frame_counter += 1
             latest = self._get_latest_frame() if self._get_latest_frame is not None else None
             end_fid = latest.frame_id if latest is not None else self._frame_counter
@@ -221,7 +361,8 @@ class DuplexDispatchInterceptor:
         # Metadata / pure read calls (`task`, `state`, `camera`, `things`, `to_pixel`, `to_world`)
         bucket = "perception_wait" if op == "to_world" else "overhead"
         with self.tracker.span(bucket):
-            return self._raw_dispatch(name, args, kwargs)
+            with self._dispatch_lock:
+                return self._raw_dispatch(name, args, kwargs)
 
     def _try_consume_prefetch(self, op: str, args: tuple, kwargs: dict) -> Optional[Any]:
         if not self.cfg.enable_speculative_prefetch or self.sys1_perception is None:
@@ -270,6 +411,7 @@ class StreamedCellExecutor:
         sys1_perception: Optional[Sys1PerceptionProtocol] = None,
         get_frame_id: Callable[[], int] = lambda: 0,
         get_sim_step: Callable[[], Optional[int]] = lambda: None,
+        on_before_exec: Optional[Callable[[], None]] = None,
         clock: Optional[Callable[[], float]] = None,
     ) -> None:
         self.cell_id = cell_id
@@ -280,6 +422,7 @@ class StreamedCellExecutor:
         self.sys1_perception = sys1_perception
         self._get_frame_id = get_frame_id
         self._get_sim_step = get_sim_step
+        self._on_before_exec = on_before_exec
         self._clock = clock
 
         self.json_extractor = IncrementalJsonCodeExtractor(target_key="code")
@@ -425,6 +568,8 @@ class StreamedCellExecutor:
             t0 = mono_now(self._clock)
             if self._first_exec_start_mono is None:
                 self._first_exec_start_mono = t0
+            if self._on_before_exec is not None:
+                self._on_before_exec()
             sb = self._get_sim_step()
             out = self._run_statement(stmt.code)
             t1 = mono_now(self._clock)
@@ -569,12 +714,26 @@ class DuplexEpisodeRunner:
         """Run one HexaShell episode under either `sync_baseline` (verbatim) or `robodive_v2`."""
         from hexashell.runtime.episode import Episode
 
+        # Unified startup protocol gate (identically enforced for sync_baseline and robodive_v2)
+        if bool(getattr(settings, "depth", False)):
+            raise ComplianceError("Zero-sim-depth protocol violation: settings.depth must be False")
+        if bool(getattr(settings, "skills", False)):
+            raise ComplianceError("Zero-task-skills protocol violation: settings.skills must be False")
         self.cfg.validate_compliance(
             active_model=str(getattr(settings, "model", "")),
             active_effort=getattr(settings, "reasoning_effort", None),
         )
+        # Apply symmetric low-token budget caps identically across baseline and v2 if configured
+        if self.cfg.max_turns_cap is not None and hasattr(settings, "max_turns"):
+            settings.max_turns = min(int(settings.max_turns), int(self.cfg.max_turns_cap))
+        if self.cfg.images_max_cap is not None and hasattr(settings, "images_max"):
+            settings.images_max = min(int(settings.images_max), int(self.cfg.images_max_cap))
+        if self.cfg.images_low_cap is not None and hasattr(settings, "images_low"):
+            settings.images_low = min(int(settings.images_low), int(self.cfg.images_low_cap))
+
         out_dir = Path(result_dir)
         self.tracker.start_episode()
+        dispatch_lock = threading.RLock()
 
         if self.cfg.mode == "sync_baseline":
             # 100% verbatim upstream HexaShell baseline path with passive wall-clock wrapper
@@ -583,18 +742,22 @@ class DuplexEpisodeRunner:
 
             def _passive_dispatch(name: str, args: tuple, kwargs: dict) -> Any:
                 op = str(name or "").strip().lower()
-                if op == "depth" and not bool(getattr(settings, "depth", False)):
+                if op == "depth":
                     raise ComplianceError("Zero-sim-depth violation in sync_baseline")
                 if op in ("goto", "gripper", "home", "wait", "arc", "both") and not kwargs.get("dry_run"):
                     with self.tracker.span("sim_motion"):
-                        return orig_dispatch(name, args, kwargs)
+                        with dispatch_lock:
+                            return orig_dispatch(name, args, kwargs)
                 if op in ("find", "measure", "to_world"):
                     with self.tracker.span("perception_wait"):
-                        return orig_dispatch(name, args, kwargs)
+                        with dispatch_lock:
+                            return orig_dispatch(name, args, kwargs)
                 if op in ("look", "look_from", "image"):
                     with self.tracker.span("render"):
-                        return orig_dispatch(name, args, kwargs)
-                return orig_dispatch(name, args, kwargs)
+                        with dispatch_lock:
+                            return orig_dispatch(name, args, kwargs)
+                with dispatch_lock:
+                    return orig_dispatch(name, args, kwargs)
 
             session.dispatch = _passive_dispatch
             try:
@@ -608,6 +771,7 @@ class DuplexEpisodeRunner:
                             lambda: orig_dispatch("wait", (1,), {}),
                             hz=self.cfg.realtime_stress_hz,
                             stop_cond=lambda: bool(session.over),
+                            dispatch_lock=dispatch_lock,
                         )
                         ticker.start()
                     try:
@@ -636,10 +800,12 @@ class DuplexEpisodeRunner:
         orig_dispatch = session.dispatch
         adapter = StreamingGatewayAdapter(None, config=self.cfg, clock=self._clock)
         disturbance_seen_in_turn = [False]
+        inflight_ctx: Dict[str, str] = {"call_id": "call_inflight_k2", "code": ""}
 
         def _get_current_fk() -> Mapping[str, Any]:
             try:
-                st = orig_dispatch("state", (), {})
+                with dispatch_lock:
+                    st = orig_dispatch("state", (), {})
                 if isinstance(st, Mapping):
                     return st
                 at = getattr(st, "at", None)
@@ -657,15 +823,13 @@ class DuplexEpisodeRunner:
             if not pred_fk:
                 return
             est_rem_s = max(self.cfg.k2_min_remaining_s, float(kwargs.get("_est_duration_s", 2.0)))
-            snap_msgs = list(ep.conv.wire())
-            snap_msgs.append(
-                {
-                    "role": "user",
-                    "content": (
-                        f"[In-flight async_cruise motion {name} -> predicted pose {pred_fk}; "
-                        "prepare next cell assuming clean arrival.]"
-                    ),
-                }
+            # Build 100% OpenAI-legal deep-copied snapshot (never mutates live ep.conv!)
+            snap_msgs = build_k2_standby_messages_snapshot(
+                ep.conv.wire(),
+                inflight_call_id=inflight_ctx.get("call_id") or f"call_k2_t{ep.turns + 1}",
+                inflight_code=inflight_ctx.get("code") or f"# in-flight {name}",
+                motion_name=name,
+                pred_fk=pred_fk,
             )
 
             def _standby_planner(
@@ -674,9 +838,10 @@ class DuplexEpisodeRunner:
                 feedback: Optional[str],
                 cancel_ev: threading.Event,
             ) -> Tuple[str, StreamingReply, List[Dict[str, Any]]]:
-                msgs = list(frozen_msgs)
+                msgs = copy.deepcopy(list(frozen_msgs))
                 if feedback:
                     msgs.append({"role": "user", "content": feedback})
+                validate_openai_message_sequence(msgs)
                 rep = adapter.ask_streaming(
                     msgs,
                     ep.tools,
@@ -712,13 +877,23 @@ class DuplexEpisodeRunner:
             sys1_perception=self.sys1_perception,
             get_current_fk=_get_current_fk,
             on_async_cruise_enter=_on_async_cruise,
+            dispatch_lock=dispatch_lock,
             clock=self._clock,
         )
         session.dispatch = interceptor.dispatch
         try:
             ep._setup()
             adapter.gateway = ep.gateway
-            self._run_duplex_loop(ep, interceptor, orig_dispatch, adapter, _get_current_fk, disturbance_seen_in_turn)
+            self._run_duplex_loop(
+                ep,
+                interceptor,
+                orig_dispatch,
+                adapter,
+                _get_current_fk,
+                disturbance_seen_in_turn,
+                dispatch_lock,
+                inflight_ctx,
+            )
         finally:
             self.double_buffer.close()
             ep._wrap_up()
@@ -755,6 +930,8 @@ class DuplexEpisodeRunner:
         adapter: StreamingGatewayAdapter,
         get_current_fk: Callable[[], Mapping[str, Any]],
         disturbance_seen_in_turn: List[bool],
+        dispatch_lock: threading.RLock,
+        inflight_ctx: Dict[str, str],
     ) -> None:
         """Full-duplex streaming loop preserving HexaShell's exact Conversation & Verdict semantics."""
         s = ep.s
@@ -809,6 +986,11 @@ class DuplexEpisodeRunner:
                 # Stream live SSE turn with statement-level AST dispatch & speculative SAM 3 prefetch
                 exec_by_idx: Dict[int, StreamedCellExecutor] = {}
                 exec_lock = threading.Lock()
+                ticker: Optional[RealtimeHoldStillTicker] = None
+
+                def _pause_ticker_before_exec() -> None:
+                    if ticker is not None:
+                        ticker.pause()
 
                 def _on_delta(call_idx: int, tool_name: str, arg_delta: str, _ts: float) -> None:
                     if tool_name != "python":
@@ -818,6 +1000,8 @@ class DuplexEpisodeRunner:
                         if ex is None:
                             ep.cells += 1
                             cid = ep.cells
+                            inflight_ctx["call_id"] = f"call_{ep.turns + 1}_{call_idx}"
+                            inflight_ctx["code"] = ""
                             ex = StreamedCellExecutor(
                                 cell_id=cid,
                                 run_statement=lambda code: self._run_kernel_stmt(ep.kernel, code),
@@ -826,18 +1010,20 @@ class DuplexEpisodeRunner:
                                 tracker=self.tracker,
                                 sys1_perception=self.sys1_perception,
                                 get_sim_step=lambda: ep.session.step,
+                                on_before_exec=_pause_ticker_before_exec,
                                 clock=self._clock,
                             )
                             ex.start()
                             exec_by_idx[call_idx] = ex
                     ex.on_arg_delta(arg_delta)
+                    inflight_ctx["code"] = ex.json_extractor.full_code
 
-                ticker = None
                 if self.cfg.clock_mode == "realtime_hold_still_20hz":
                     ticker = RealtimeHoldStillTicker(
                         lambda: raw_dispatch("wait", (1,), {}),
                         hz=self.cfg.realtime_stress_hz,
                         stop_cond=lambda: bool(ep.session.over) or self.tracker.is_in_motion,
+                        dispatch_lock=dispatch_lock,
                     )
                     ticker.start()
 
@@ -943,8 +1129,7 @@ class DuplexEpisodeRunner:
             calls=list(res.calls),
         )
 
-    @staticmethod
-    def _write_breakdown(folder: Path, breakdown: EpisodeLatencyBreakdown) -> None:
+    def _write_breakdown(self, folder: Path, breakdown: EpisodeLatencyBreakdown) -> None:
         try:
             bdict = breakdown.to_dict()
             target = Path(folder) / "robodive_latency.json"
@@ -955,6 +1140,10 @@ class DuplexEpisodeRunner:
                 res = json.loads(res_path.read_text(encoding="utf-8"))
                 res["robodive_mode"] = bdict["mode"]
                 res["clock_mode"] = bdict["clock_mode"]
+                if self.cfg.eval_tier_tag:
+                    res["eval_tier_tag"] = self.cfg.eval_tier_tag
+                if self.cfg.dev_proxy_only:
+                    res["dev_proxy_only"] = True
                 res["latency_breakdown"] = bdict
                 for k in (
                     "completion_time_s",
@@ -962,8 +1151,16 @@ class DuplexEpisodeRunner:
                     "cloud_wait_s",
                     "render_s",
                     "perception_s",
+                    "perception_wait_s",
                     "idle_wait_ratio",
                     "first_turn_ttft_s",
+                    "turns",
+                    "overlap_saved_s",
+                    "stream_ast_lead_s",
+                    "prefetch_saved_s",
+                    "jev_turns_saved",
+                    "preempt_count",
+                    "preempt_reaction_ms_p50",
                 ):
                     res[k] = bdict[k]
                 res_path.write_text(json.dumps(res, indent=2), encoding="utf-8")
