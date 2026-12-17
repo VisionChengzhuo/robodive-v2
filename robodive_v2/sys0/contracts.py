@@ -307,6 +307,12 @@ class PreemptReceipt:
     fresh_frame_id: int = 0
     residual_goal: Optional[Tuple[float, ...]] = None
     reason: str = ""
+    # Codex P0-2/P0-3 provenance binding fields (prevent cross-episode/arm/grasp/target/goal bleed):
+    episode_uid: str = ""
+    grasp_rev: int = -1
+    anchor_id: str = ""
+    goal_rev: int = -1
+    obs_step: int = -1
 
 
 @dataclass(frozen=True)
