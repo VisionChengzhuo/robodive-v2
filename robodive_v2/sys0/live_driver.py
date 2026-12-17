@@ -47,6 +47,15 @@ class LiveMotionHookConfig:
     enable_pre_commit_chase: bool = True
     enable_d17_grasp_backoff: bool = True
     enable_bimanual_k4_recovery: bool = True
+    # Wave-3 v1-proven object-agnostic guards (directly targeting 8/11 sync48 failures):
+    enable_corridor_obstruction_guard: bool = True  # T4j: repeated blocked/short corridor note (>=2 in 5cm XY)
+    enable_loaded_lift_soft_breakaway: bool = True  # T5o: softer speed on pure vertical post-grasp lift
+    corridor_cluster_xy_m: float = 0.05
+    corridor_min_repeats: int = 2
+    loaded_lift_speed_mps: float = 0.14
+    loaded_lift_min_dz_m: float = 0.025
+    loaded_lift_max_dz_m: float = 0.14
+    loaded_lift_max_horiz_m: float = 0.04
     # Only segment very long horizontal async_cruise traverses >= 22cm (max 2 segments = at most 1
     # midpoint settle stop!) so normal 10–21cm moves and vertical descents incur ZERO extra step tax!
     segment_min_trigger_m: float = 0.22
@@ -60,6 +69,62 @@ class LiveMotionHookConfig:
     # Cameras polled for pure-RGB mid-motion monitoring (never depth!)
     monitor_cams_liberopro2: Tuple[str, ...] = ("agentview",)
     monitor_cams_robodojo: Tuple[str, ...] = ("head",)
+
+
+class RepeatedCorridorObstructionTracker:
+    """T4j object-agnostic repeated collision/short-stop corridor tracker (0ms on healthy moves).
+
+    Detects when an arm repeatedly hits `blocked` or `short of target` (>=12mm residual) within
+    the same 5cm XY corridor and emits a pure-geometry retraction/clearance note to break
+    repeated stall loops without any task or object hardcoding. Cleared every episode.
+    """
+
+    def __init__(self, *, cluster_xy_m: float = 0.05, min_repeats: int = 2) -> None:
+        self.cluster_xy_m = float(cluster_xy_m)
+        self.min_repeats = max(2, int(min_repeats))
+        self._hits_by_arm: Dict[str, List[Tuple[float, float, float]]] = {}
+
+    def reset(self) -> None:
+        self._hits_by_arm.clear()
+
+    def observe_move(
+        self,
+        arm: str,
+        move_obj: Any,
+        *,
+        target_xyz: Optional[Sequence[float]] = None,
+    ) -> Optional[str]:
+        if move_obj is None:
+            return None
+        blocked = bool(getattr(move_obj, "blocked", False))
+        reached = getattr(move_obj, "reached", True)
+        err_mm = float(getattr(move_obj, "err_mm", 0.0) or 0.0)
+        lag_mm = float(getattr(move_obj, "lag_mm", 0.0) or 0.0)
+        is_obstructed = blocked or (reached is False and max(err_mm, lag_mm) >= 12.0)
+        if not is_obstructed:
+            return None
+
+        tgt = target_xyz if target_xyz is not None else getattr(move_obj, "target", None)
+        at = getattr(move_obj, "at", None)
+        ref = tgt if (tgt is not None and len(tgt) >= 3) else at
+        if ref is None or len(ref) < 3:
+            return None
+        rx, ry, rz = float(ref[0]), float(ref[1]), float(ref[2])
+        if not (math.isfinite(rx) and math.isfinite(ry) and math.isfinite(rz)):
+            return None
+
+        hist = self._hits_by_arm.setdefault(str(arm), [])
+        hist.append((rx, ry, rz))
+        near = [h for h in hist if math.hypot(h[0] - rx, h[1] - ry) <= self.cluster_xy_m]
+        if len(near) < self.min_repeats:
+            return None
+        at_z = float(at[2]) if (at is not None and len(at) >= 3) else rz
+        return (
+            f"[sys0_corridor_guard] repeated obstruction (N={len(near)}) within "
+            f"{self.cluster_xy_m*100:.0f}cm XY of ({rx:.3f}, {ry:.3f}) (stopped near z={at_z:.3f}): "
+            "do not repeat the same straight-line approach; back out along the blocked axis and "
+            "adjust approach height (+4-6cm or clear vertical offset) or lateral entry angle before retrying."
+        )
 
 
 class Sys0LiveMotionHook:
@@ -86,6 +151,10 @@ class Sys0LiveMotionHook:
         # Per-pose once-only Pre-Close guard: if System-2 explicitly retries gripper("close")
         # within 3.5cm of an already-intercepted/chased pose, obey System-2 immediately (never loop!).
         self._last_pre_close_xy_by_arm: Dict[str, Tuple[float, float]] = {}
+        self.corridor_tracker = RepeatedCorridorObstructionTracker(
+            cluster_xy_m=self.cfg.corridor_cluster_xy_m,
+            min_repeats=self.cfg.corridor_min_repeats,
+        )
         self.stats: Dict[str, int] = {
             "segmented_gotos": 0,
             "midmotion_rgb_polls": 0,
@@ -95,6 +164,8 @@ class Sys0LiveMotionHook:
             "pre_commit_intercepts": 0,
             "d17_backoffs": 0,
             "k4_recoveries": 0,
+            "corridor_guard_notes": 0,
+            "loaded_lift_soft_ramps": 0,
         }
 
     def reset_episode(self) -> None:
@@ -102,6 +173,7 @@ class Sys0LiveMotionHook:
         with self._lock:
             self._frame_seq = 0
             self._last_pre_close_xy_by_arm.clear()
+            self.corridor_tracker.reset()
             for k in self.stats:
                 self.stats[k] = 0
 
@@ -248,6 +320,46 @@ class Sys0LiveMotionHook:
         with dispatch_lock:
             return raw_dispatch("goto", (seg_xyz,), kw)
 
+    def _annotate_corridor_guard(self, arm: str, move_obj: Any, *, target_xyz: Optional[Sequence[float]] = None) -> Any:
+        if (not self.cfg.enable_corridor_obstruction_guard) or move_obj is None:
+            return move_obj
+        note = self.corridor_tracker.observe_move(arm, move_obj, target_xyz=target_xyz)
+        if note and hasattr(move_obj, "notes") and isinstance(move_obj.notes, list):
+            move_obj.notes.append(note)
+            self.stats["corridor_guard_notes"] += 1
+        return move_obj
+
+    def _maybe_apply_loaded_lift_soft_ramp(
+        self,
+        arm: str,
+        p_cur: np.ndarray,
+        p_goal: np.ndarray,
+        kwargs: dict,
+    ) -> dict:
+        """T5o object-agnostic soft-breakaway loaded lift ramp (zero tax on empty/horizontal moves)."""
+        if not self.cfg.enable_loaded_lift_soft_breakaway or bool(kwargs.get("dry_run", False)):
+            return kwargs
+        ch = self.engine.dual_arm.channels.get(arm)
+        if ch is None or not ch.is_holding:
+            return kwargs
+        dz = float(p_goal[2] - p_cur[2])
+        horiz = math.hypot(float(p_goal[0] - p_cur[0]), float(p_goal[1] - p_cur[1]))
+        if not (
+            self.cfg.loaded_lift_min_dz_m <= dz <= self.cfg.loaded_lift_max_dz_m
+            and horiz <= self.cfg.loaded_lift_max_horiz_m
+        ):
+            return kwargs
+        out_kw = dict(kwargs)
+        if self.cfg.benchmark == "robodojo":
+            if "gentle" not in out_kw or out_kw["gentle"] is None:
+                out_kw["gentle"] = True
+                self.stats["loaded_lift_soft_ramps"] += 1
+        else:
+            if out_kw.get("speed") is None:
+                out_kw["speed"] = float(self.cfg.loaded_lift_speed_mps)
+                self.stats["loaded_lift_soft_ramps"] += 1
+        return out_kw
+
     def _dispatch_preemptible_goto(
         self,
         raw_dispatch: Callable[[str, tuple, dict], Any],
@@ -255,7 +367,39 @@ class Sys0LiveMotionHook:
         args: tuple,
         kwargs: dict,
     ) -> Any:
-        """Execute long-range async_cruise `goto` in preemptible segments with live pure-RGB polling."""
+        """Execute `goto` with T5o loaded lift soft-breakaway, T4j corridor guard & optional preemption."""
+        if bool(kwargs.get("dry_run", False)):
+            with dispatch_lock:
+                return raw_dispatch("goto", args, kwargs)
+
+        arm, xyz, by, kw = self._parse_goto_signature(args, kwargs)
+        cur_at: Optional[Tuple[float, float, float]] = None
+        if self.cfg.enable_loaded_lift_soft_breakaway or (
+            self.cfg.enable_segmented_preempt and self.cfg.benchmark != "robodojo"
+        ):
+            try:
+                with dispatch_lock:
+                    st0 = raw_dispatch("state", (), {})
+                cur_at = self._sync_engine_state(st0, arm)
+            except Exception:
+                cur_at = None
+
+        p_goal_est: Optional[np.ndarray] = None
+        eff_kwargs = kwargs
+        if cur_at is not None:
+            p_cur = np.asarray(cur_at, dtype=np.float64)
+            p_goal = (
+                np.asarray([float(xyz[0]), float(xyz[1]), float(xyz[2])], dtype=np.float64)
+                if xyz is not None
+                else p_cur.copy()
+            )
+            if by is not None:
+                p_goal = p_goal + np.asarray([float(by[0]), float(by[1]), float(by[2])], dtype=np.float64)
+            if np.all(np.isfinite(p_goal)):
+                p_goal_est = p_goal
+                eff_kwargs = self._maybe_apply_loaded_lift_soft_ramp(arm, p_cur, p_goal, kwargs)
+                kw = dict(eff_kwargs)
+
         # On RoboDojo, HexaShell `motion=v2` relies on an uninterrupted trapezoidal cruise profile
         # across the table (chopping adds ramp+settle tax with zero dynamic-teleport benefit).
         if (
@@ -263,44 +407,24 @@ class Sys0LiveMotionHook:
             or self.cfg.benchmark == "robodojo"
             or self._on_rgb_frame_cb is None
             or (self._is_tracking_armed_fn is not None and not self._is_tracking_armed_fn())
-            or bool(kwargs.get("dry_run", False))
-            or bool(kwargs.get("contact", False))
-            or bool(kwargs.get("gentle", False))
+            or bool(eff_kwargs.get("contact", False))
+            or bool(eff_kwargs.get("gentle", False))
+            or cur_at is None
+            or p_goal_est is None
         ):
             with dispatch_lock:
-                return raw_dispatch("goto", args, kwargs)
-
-        arm, xyz, by, kw = self._parse_goto_signature(args, kwargs)
-        try:
-            with dispatch_lock:
-                st0 = raw_dispatch("state", (), {})
-        except Exception:
-            with dispatch_lock:
-                return raw_dispatch("goto", args, kwargs)
-
-        cur_at = self._sync_engine_state(st0, arm)
-        if cur_at is None:
-            with dispatch_lock:
-                return raw_dispatch("goto", args, kwargs)
+                mv = raw_dispatch("goto", args, eff_kwargs)
+            return self._annotate_corridor_guard(arm, mv, target_xyz=p_goal_est)
 
         p_cur = np.asarray(cur_at, dtype=np.float64)
-        if xyz is not None:
-            p_goal = np.asarray([float(xyz[0]), float(xyz[1]), float(xyz[2])], dtype=np.float64)
-        else:
-            p_goal = p_cur.copy()
-        if by is not None:
-            p_goal = p_goal + np.asarray([float(by[0]), float(by[1]), float(by[2])], dtype=np.float64)
-
+        p_goal = p_goal_est.copy()
         dist_m = float(np.linalg.norm(p_goal - p_cur))
         horiz_m = float(math.hypot(float(p_goal[0] - p_cur[0]), float(p_goal[1] - p_cur[1])))
         # Never split normal <22cm moves or pure vertical descents/lifts (avoids redundant settle stops!)
-        if (
-            dist_m < self.cfg.segment_min_trigger_m
-            or horiz_m < self.cfg.segment_min_horiz_m
-            or not np.all(np.isfinite(p_goal))
-        ):
+        if dist_m < self.cfg.segment_min_trigger_m or horiz_m < self.cfg.segment_min_horiz_m:
             with dispatch_lock:
-                return raw_dispatch("goto", args, kwargs)
+                mv = raw_dispatch("goto", args, eff_kwargs)
+            return self._annotate_corridor_guard(arm, mv, target_xyz=p_goal)
 
         n_segs = min(self.cfg.max_segments, max(2, int(math.ceil(dist_m / max(0.03, self.cfg.segment_length_m)))))
         self.stats["segmented_gotos"] += 1
@@ -382,7 +506,7 @@ class Sys0LiveMotionHook:
                     pass
             if accumulated_notes and hasattr(last_move, "notes") and isinstance(last_move.notes, list):
                 last_move.notes.extend(accumulated_notes)
-        return last_move
+        return self._annotate_corridor_guard(arm, last_move, target_xyz=p_goal)
 
     def _make_refused_grip(
         self,

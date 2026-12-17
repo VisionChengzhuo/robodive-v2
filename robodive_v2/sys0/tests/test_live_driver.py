@@ -312,6 +312,62 @@ class TestSys0LiveMotionHook(unittest.TestCase):
         self.assertAlmostEqual(grip_positions[0][1], 0.241, places=3)
         self.assertTrue(any("pre_commit_chase" in n for n in g.notes))
 
+    def test_wave3_t4j_corridor_guard_and_t5o_loaded_lift_soft_breakaway(self) -> None:
+        eng = build_liberopro2_panda_sys0_engine()
+        pos = [0.68, -0.14, 0.03]
+        holding = [False]
+        seen_kwargs: List[dict] = []
+        block_next = [False]
+
+        def raw_dispatch(name: str, args: tuple, kwargs: dict) -> Any:
+            if name == "state":
+                return _MockState(at=(pos[0], pos[1], pos[2]), holding=holding[0])
+            if name == "goto":
+                seen_kwargs.append(dict(kwargs))
+                tgt = args[0]
+                if block_next[0]:
+                    return _MockMove(at=(pos[0], pos[1], pos[2]), reached=False, blocked=True)
+                pos[0], pos[1], pos[2] = tgt[0], tgt[1], tgt[2]
+                return _MockMove(at=tgt, reached=True, blocked=False)
+            return None
+
+        hook = Sys0LiveMotionHook(eng, config=LiveMotionHookConfig(benchmark="liberopro2"))
+        w = hook.wrap_dispatch(raw_dispatch, threading.RLock())
+
+        # 1. Empty vertical lift -> NO speed cap!
+        holding[0] = False
+        w("goto", ((0.68, -0.14, 0.11),), {})
+        self.assertIsNone(seen_kwargs[-1].get("speed"))
+        self.assertEqual(hook.stats["loaded_lift_soft_ramps"], 0)
+
+        # 2. Loaded pure vertical lift -> T5o speed=0.14 applied automatically!
+        pos[:] = [0.68, -0.14, 0.03]
+        holding[0] = True
+        w("goto", ((0.68, -0.14, 0.11),), {})
+        self.assertAlmostEqual(seen_kwargs[-1].get("speed"), 0.14, places=3)
+        self.assertEqual(hook.stats["loaded_lift_soft_ramps"], 1)
+
+        # 3. Loaded horizontal carry -> NO speed cap (zero cruise tax)!
+        w("goto", ((0.55, 0.05, 0.11),), {})
+        self.assertIsNone(seen_kwargs[-1].get("speed"))
+        self.assertEqual(hook.stats["loaded_lift_soft_ramps"], 1)
+
+        # 4. T4j RepeatedCorridorObstructionTracker: 1st block silent, 2nd block within 5cm XY emits guard note!
+        block_next[0] = True
+        mv1 = w("goto", ((0.680, -0.136, 0.194),), {})
+        self.assertEqual(hook.stats["corridor_guard_notes"], 0)
+        self.assertFalse(any("corridor_guard" in n for n in mv1.notes))
+
+        mv2 = w("goto", ((0.685, -0.140, 0.190),), {})
+        self.assertEqual(hook.stats["corridor_guard_notes"], 1)
+        self.assertTrue(any("corridor_guard" in n for n in mv2.notes))
+
+        # 5. reset_episode clears corridor history (zero cross-episode memory!)
+        hook.reset_episode()
+        mv3 = w("goto", ((0.680, -0.136, 0.194),), {})
+        self.assertEqual(hook.stats["corridor_guard_notes"], 0)
+        self.assertFalse(any("corridor_guard" in n for n in mv3.notes))
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

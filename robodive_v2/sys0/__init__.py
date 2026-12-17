@@ -40,7 +40,7 @@ from .hexashell_bridge import (
     build_robodojo_sys0_engine,
     run_preemptible_follow_step,
 )
-from .live_driver import LiveMotionHookConfig, Sys0LiveMotionHook
+from .live_driver import LiveMotionHookConfig, RepeatedCorridorObstructionTracker, Sys0LiveMotionHook
 from .otg import (
     AnchorBinding,
     ControlSnapshot,
@@ -111,6 +111,7 @@ __all__ = [
     "PureRGBCollisionScene",
     "QueuedOpEntry",
     "QueuedPhase",
+    "RepeatedCorridorObstructionTracker",
     "SafetyEnvelope",
     "SafetyTier",
     "SceneObstacleBox",
