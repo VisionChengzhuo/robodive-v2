@@ -185,6 +185,76 @@ def code_is_read_only_observation(code: str) -> bool:
 
 
 _PARTIAL_LOOK_ONLY_RE = re.compile(r"""\brobot\.(?:look|look_from)\s*\(""")
+_PARTIAL_IRREVERSIBLE_RELEASE_RE = re.compile(
+    r"""\brobot\.gripper\s*\([^)\n]*['"]open['"]|\bgrip\s*=\s*['"]open['"]|['"]grip['"]\s*:\s*['"]open['"]""",
+    re.IGNORECASE,
+)
+
+
+def _is_open_opening_expr(node: Optional[ast.AST]) -> bool:
+    if node is None:
+        return False
+    s = _const_str(node)
+    if s is not None:
+        return s.strip().lower() == "open"
+    if isinstance(node, ast.Constant) and isinstance(node.value, (int, float)) and not isinstance(node.value, bool):
+        return float(node.value) >= 0.5
+    return False
+
+
+def code_has_irreversible_release(code: str) -> bool:
+    """Return True if `code` calls an irreversible gripper open/release (`gripper(..., 'open')`,
+    `goto(..., grip='open')`, or `both(..., dict(grip='open'))`).
+
+    Used by K=2 double-buffering to prevent speculative blind standbys from executing an
+    irreversible release without inspecting a fresh visual frame first.
+    """
+    if not code or not code.strip():
+        return False
+    try:
+        tree = ast.parse(code, "<k2_release>", "exec")
+    except SyntaxError:
+        return _PARTIAL_IRREVERSIBLE_RELEASE_RE.search(code) is not None
+    for node in ast.walk(tree):
+        if not isinstance(node, ast.Call):
+            continue
+        rname = _extract_robot_call_name(node)
+        if rname is None or _is_dry_run_true(node):
+            continue
+        if rname == "gripper":
+            for a in node.args:
+                if _is_open_opening_expr(a):
+                    return True
+            for kw in node.keywords:
+                if kw.arg in ("opening", "grip") and _is_open_opening_expr(kw.value):
+                    return True
+        elif rname == "goto":
+            for kw in node.keywords:
+                if kw.arg == "grip" and _is_open_opening_expr(kw.value):
+                    return True
+        elif rname == "both":
+            for kw in node.keywords:
+                if kw.arg in ("left", "right"):
+                    if isinstance(kw.value, ast.Dict):
+                        for dk, dv in zip(kw.value.keys, kw.value.values):
+                            if _const_str(dk) == "grip" and _is_open_opening_expr(dv):
+                                return True
+                    elif (
+                        isinstance(kw.value, ast.Call)
+                        and isinstance(kw.value.func, ast.Name)
+                        and kw.value.func.id == "dict"
+                    ):
+                        for dkw in kw.value.keywords:
+                            if dkw.arg == "grip" and _is_open_opening_expr(dkw.value):
+                                return True
+    return False
+
+
+def code_has_partial_irreversible_release(code: str) -> bool:
+    """Fast mid-stream check detecting an irreversible gripper release before `[DONE]`."""
+    if not code:
+        return False
+    return _PARTIAL_IRREVERSIBLE_RELEASE_RE.search(code) is not None
 
 
 def code_has_leading_look_without_motion(code: str) -> bool:

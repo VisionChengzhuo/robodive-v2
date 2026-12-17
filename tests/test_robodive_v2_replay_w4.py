@@ -331,3 +331,154 @@ def test_wave4_never_launches_or_swaps_k2_on_measure_or_zero_motion_turn1(tmp_pa
     assert bd.k2_zero_wait_swaps == 0
     assert bd.overlap_saved_s == 0.0
 
+
+def test_wave4b_k2_irreversible_release_ban_and_prompt_profiles(tmp_path: Path) -> None:
+    """Verify #180/#181/#189 Wave-4B guards: K=2 bans irreversible release, 3-arm prompts strictly compliant."""
+    import re
+    import threading
+    from robodive_v2.duplex.contracts import DryRunReport
+    from robodive_v2.duplex.double_buffer import DoubleBufferCoordinator, StandbyCandidate
+    from robodive_v2.duplex.engine import (
+        ROBODIVE_V2_PROMPT_ARM_A,
+        ROBODIVE_V2_PROMPT_ARM_B,
+        ROBODIVE_V2_TWO_HANDS_API_NOTE,
+        build_robodive_v2_harness_addendum,
+    )
+    from robodive_v2.duplex.latency_tracker import LatencyBreakdownTracker
+    from robodive_v2.duplex.responses_gateway import ResponsesApiGateway
+    from robodive_v2.duplex.safety_boundary import SafetyBoundaryController
+    from robodive_v2.duplex.stream_ast import (
+        code_has_irreversible_release,
+        code_has_partial_irreversible_release,
+    )
+    from robodive_v2.duplex.streaming_gateway import StreamingReply
+
+    # 1) AST + partial irreversible release detection
+    assert code_has_irreversible_release("robot.goto((0.5, 0.2, 0.1)); robot.gripper('open')") is True
+    assert code_has_irreversible_release("robot.gripper('left', 'open')") is True
+    assert code_has_irreversible_release("robot.gripper(1.0)") is True
+    assert code_has_irreversible_release("robot.goto((0.5, 0.2, 0.1), grip='open')") is True
+    assert code_has_irreversible_release("robot.both(left=dict(grip='open'), right=dict(by=(0,0,0.1)))") is True
+    assert code_has_irreversible_release("robot.goto((0.5, 0.2, 0.1)); robot.gripper('close')") is False
+    assert code_has_irreversible_release("robot.both(left=dict(xyz=(0.1,0.2,0.8)), right=dict(grip='close'))") is False
+    assert code_has_partial_irreversible_release("robot.goto((0.5, 0.2, 0.1)); robot.gripper('open") is False
+    assert code_has_partial_irreversible_release("robot.goto((0.5, 0.2, 0.1)); robot.gripper('open')") is True
+    assert code_has_partial_irreversible_release("robot.both(left=dict(grip='open'") is True
+
+    # 2) DoubleBufferCoordinator rejects K=2 standby containing irreversible release (both worker & swap)
+    cfg = DuplexConfig(mode="robodive_v2")
+    safety = SafetyBoundaryController(cfg)
+    tracker = LatencyBreakdownTracker(mode="robodive_v2")
+    tracker.start_episode()
+    db = DoubleBufferCoordinator(cfg, safety, tracker)
+    try:
+        bad_code = "robot.goto((0.50, 0.20, 0.12)); robot.gripper('open')"
+        dummy_rep = StreamingReply(
+            text="",
+            calls=[{"id": "c1", "type": "function", "function": {"name": "python", "arguments": json.dumps({"code": bad_code})}}],
+            finish_reason="tool_calls",
+            usage={"prompt": 10, "completion": 5, "cached": 0, "reasoning": 0},
+        )
+        ok_launch, _ = db.spawn_standby(
+            planner_fn=lambda _m, _fk, _fb, _ev: (bad_code, dummy_rep, []),
+            messages_snapshot=[{"role": "system", "content": "sys"}, {"role": "user", "content": "go"}],
+            predicted_start_fk={"at": (0.40, 0.10, 0.20)},
+            remaining_est_s=2.0,
+            progress_frac=0.3,
+        )
+        assert ok_launch is True
+        dec = db.await_and_validate_swap({"at": (0.40, 0.10, 0.20)}, cell_ok=True)
+        assert dec.accepted is False
+
+        # Direct swap-time guard test (defense-in-depth)
+        db._standby = StandbyCandidate(
+            generation=safety.generation,
+            code=bad_code,
+            reply=dummy_rep,
+            dry_run=DryRunReport(ok=True, est_duration_s=1.0, predicted_end_fk={"at": (0.50, 0.20, 0.12)}, provenance="pure_rgb_fk"),
+            plan_started_mono=0.1,
+            plan_ready_mono=0.2,
+            predicted_start_fk={"at": (0.40, 0.10, 0.20)},
+        )
+        dec2 = db.await_and_validate_swap({"at": (0.40, 0.10, 0.20)}, cell_ok=True)
+        assert dec2.accepted is False and dec2.reason == "k2_irreversible_release_blocked"
+    finally:
+        db.close()
+
+    # 3) Prompt addenda strictly obey all 5 verifier redlines (#179/#183)
+    forbidden_words = [
+        "libero", "robodojo", "robotwin", "urai",
+        "d01", "d02", "d03", "d05", "d07", "d08", "d09", "d10", "d11", "d16", "s15", "s18",
+        "bowl", "plate", "mug", "drawer", "basket", "cloth", "book", "caddy",
+        "cheese", "box", "doll", "cup", "bottle", "stove", "microwave", "cabinet",
+    ]
+    for name, txt in (
+        ("arm_a", ROBODIVE_V2_PROMPT_ARM_A),
+        ("arm_b", ROBODIVE_V2_PROMPT_ARM_B),
+        ("two_hands", ROBODIVE_V2_TWO_HANDS_API_NOTE),
+    ):
+        low = txt.lower()
+        for fw in forbidden_words:
+            assert re.search(rf"\b{re.escape(fw)}\b", low) is None, f"Forbidden word {fw!r} in {name}"
+
+    assert build_robodive_v2_harness_addendum(prompt_profile="off", enable_compound_cell_prompt=True, two_hands=True) == ""
+    assert build_robodive_v2_harness_addendum(prompt_profile="arm_a", enable_compound_cell_prompt=False, two_hands=True) == ""
+    a_single = build_robodive_v2_harness_addendum(prompt_profile="arm_a", enable_compound_cell_prompt=True, two_hands=False)
+    b_dual = build_robodive_v2_harness_addendum(prompt_profile="arm_b", enable_compound_cell_prompt=True, two_hands=True)
+    assert "robot.both(" not in a_single
+    assert "robot.both(" in b_dual
+    assert "Turn 1" in b_dual
+
+    # 4) sync_baseline NEVER mutates system prompt; robodive_v2 appends statically once
+    class _FakeConv:
+        def __init__(self, sys_txt: str) -> None:
+            self.messages = [{"role": "system", "content": sys_txt}, {"role": "user", "content": "hi"}]
+
+    class _FakeRec:
+        def __init__(self, d: Path) -> None:
+            self.dir = d
+            self.events: List[Dict[str, Any]] = []
+
+        def event(self, ev: Dict[str, Any]) -> None:
+            self.events.append(ev)
+
+    class _FakeEp:
+        def __init__(self, d: Path, two_hands: bool) -> None:
+            self.conv = _FakeConv("BASE_SYS")
+            self.rec = _FakeRec(d)
+            self.s = type("S", (), {"two_hands": two_hands})()
+            self.session = type("Sess", (), {"proxy": "both_proxy" if two_hands else "proxy"})()
+
+    ep_sync = _FakeEp(tmp_path, two_hands=True)
+    DuplexEpisodeRunner(DuplexConfig(mode="sync_baseline", prompt_profile="arm_b"))._maybe_append_streaming_harness_note(ep_sync)
+    assert ep_sync.conv.messages[0]["content"] == "BASE_SYS"
+
+    ep_v2 = _FakeEp(tmp_path, two_hands=True)
+    DuplexEpisodeRunner(DuplexConfig(mode="robodive_v2", prompt_profile="arm_b"))._maybe_append_streaming_harness_note(ep_v2)
+    assert ep_v2.conv.messages[0]["content"].startswith("BASE_SYS")
+    assert "robot.both(" in ep_v2.conv.messages[0]["content"]
+    assert any(e.get("kind") == "robodive_v2_harness_note" for e in ep_v2.rec.events)
+
+    # 5) ResponsesApiGateway optional per-episode prompt_cache_key (Arm C) + CLI flags
+    gw_no_key = ResponsesApiGateway("https://example.invalid/v1", "k", "gpt-6.2-astra")
+    gw_with_key = ResponsesApiGateway("https://example.invalid/v1", "k", "gpt-6.2-astra", prompt_cache_key="robodive-ep-123")
+    try:
+        b0 = gw_no_key.body([{"role": "system", "content": "s"}, {"role": "user", "content": "u"}], [])
+        b1 = gw_with_key.body([{"role": "system", "content": "s"}, {"role": "user", "content": "u"}], [])
+        assert "prompt_cache_key" not in b0
+        assert b1.get("prompt_cache_key") == "robodive-ep-123"
+    finally:
+        gw_no_key.close()
+        gw_with_key.close()
+
+    ns = build_arg_parser().parse_args(
+        ["--bench", "liberopro2", "--task", "t", "--seed", "1", "--out", "/tmp/o", "--prompt-profile", "arm_c"]
+    )
+    assert ns.prompt_profile == "arm_c"
+    from robodive_v2.integrated import config_from_args
+
+    ic_c = config_from_args(ns)
+    dc_c = ic_c.to_duplex_config()
+    assert dc_c.prompt_profile == "arm_c" and dc_c.enable_prompt_cache_key is True
+
+

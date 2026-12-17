@@ -343,6 +343,7 @@ class ResponsesApiGateway(Gateway):
         stream: bool = True,
         log: Callable[[dict], None] | None = None,
         ca_file: str | None = None,
+        prompt_cache_key: str | None = None,
     ) -> None:
         super().__init__(
             base_url,
@@ -358,6 +359,7 @@ class ResponsesApiGateway(Gateway):
         )
         base = base_url.rstrip("/")
         self.url = base if base.endswith("/responses") else f"{base}/responses"
+        self.prompt_cache_key = str(prompt_cache_key).strip()[:64] if prompt_cache_key else None
 
     @classmethod
     def from_hexashell_gateway(
@@ -365,6 +367,7 @@ class ResponsesApiGateway(Gateway):
         gw: Gateway,
         *,
         log: Optional[Callable[[dict], None]] = None,
+        prompt_cache_key: Optional[str] = None,
     ) -> "ResponsesApiGateway":
         """Create a `ResponsesApiGateway` reusing the exact auth header & transport config of `gw`."""
         auth = gw._http.headers.get("Authorization", "")
@@ -384,11 +387,14 @@ class ResponsesApiGateway(Gateway):
             retries=gw.retries,
             stream=gw.stream,
             log=log or gw.log,
+            prompt_cache_key=prompt_cache_key,
         )
 
     def settings(self) -> Dict[str, Any]:
         out = super().settings()
         out["api_protocol"] = "responses"
+        if self.prompt_cache_key:
+            out["prompt_cache_key"] = self.prompt_cache_key
         return out
 
     def body(
@@ -403,6 +409,8 @@ class ResponsesApiGateway(Gateway):
             "input": input_items,
             "store": False,
         }
+        if self.prompt_cache_key:
+            body["prompt_cache_key"] = self.prompt_cache_key
         if instructions:
             body["instructions"] = instructions
         if tools:

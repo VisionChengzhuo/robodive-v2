@@ -26,6 +26,7 @@ import queue
 import threading
 import time
 import traceback
+import uuid
 from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence, Tuple
 
 from .contracts import (
@@ -57,7 +58,9 @@ from .stream_ast import (
     SpeculativePerceptionScanner,
     StreamedStatement,
     _PARTIAL_MEASURE_OR_FIND_RE,
+    code_has_irreversible_release,
     code_has_leading_look_without_motion,
+    code_has_partial_irreversible_release,
     code_has_post_motion_barrier,
     code_has_post_motion_measure_or_find,
     encode_point_query,
@@ -68,6 +71,69 @@ from .streaming_gateway import StreamingGatewayAdapter, StreamingReply
 
 # Sentinel marking end of statement stream queue
 _STREAM_EOF = object()
+
+# Static, immutable, 100% task/object/benchmark/disturbance-agnostic system-prompt addenda.
+# Appended ONCE at episode setup ONLY when `mode == "robodive_v2"` (never in `sync_baseline`)
+# to preserve prefix KV-cache stability and zero upstream `hexashell/` modification.
+ROBODIVE_V2_PROMPT_ARM_A = """
+
+# Full-Duplex Streaming Execution Runtime
+
+This runtime executes top-level Python statements incrementally as you stream them and prefetches perception queries concurrently with streaming. Use these general execution practices to reduce unnecessary round-trips while preserving precision:
+
+1. **Avoid zero-action observation-only turns**: When localizing targets, place `robot.measure(...)` calls near the top of the cell so the runtime prefetches them concurrently while streaming, then immediately execute the first safe approach `robot.goto(...)` in the same cell using those Python variables (guarded by `if target and target.ok:`) instead of ending the turn just to print coordinates.
+2. **Write compound multi-step cells with proprioceptive guards**: Once target coordinates are measured in Python variables, chain deterministic sub-sequences in one cell rather than splitting each short hop into a separate reply:
+   - Combine approach, descend, gripper close, `holding` check, lift, and transit above the next destination in one cell (`if m.ok: ...; g = robot.gripper(...); if g.holding: ...`).
+   - Prefer concise semicolon- or newline-separated top-level statements so earlier statements dispatch while later statements are still streaming.
+   - Always check return flags (`ok`, `reached`, `holding`) before advancing to the next stage; if a check fails, stop early and call `robot.look()` to inspect and recover cleanly.
+3. **Call `robot.look()` intentionally, not reflexively**: Attach fresh images when visual verification is genuinely needed (e.g., before an unverified contact or release, after an unexpected failure or `not holding`, or when a target has not yet been localized). Skip redundant `look()`-only confirmation turns after clean, proprioceptively verified intermediate moves.
+4. **Runtime motion safeguards**: Pre-close target-shift checks and repeated corridor-obstruction advisories run automatically inside the motion layer; if a motion returns blocked or short of target, read its `notes` and adjust your path instead of repeating the identical segment.
+"""
+
+ROBODIVE_V2_PROMPT_ARM_B = """
+
+# Full-Duplex Streaming Execution Runtime (Compound Cell Policy)
+
+This runtime executes top-level Python statements incrementally as you stream them and prefetches perception queries concurrently with streaming. Every extra model reply adds several seconds of cloud latency, so pack complete, safely guarded sub-tasks into each cell:
+
+1. **Always act on Turn 1 (zero measure-only turns)**: Put all initial `robot.measure(...)` calls at the very top of your first cell so they prefetch concurrently while streaming, then IMMEDIATELY branch on their returned coordinates in the SAME cell to execute your first full `approach -> descend -> gripper close -> if g.holding: lift -> transit above destination` sequence. Do NOT end Turn 1 after only calling `measure()` or `print()`!
+2. **Chain full pick-lift-transit phases into a single guarded cell**: Whenever target and destination coordinates are stored in Python variables, execute the entire deterministic pick-and-carry phase in one cell using proprioceptive checks (`if m.ok: ...; g = robot.gripper(...); if g.holding: ...`). Only pause for `robot.look()` right before an unverified precision contact/release or immediately upon a failed check (`not m.ok` / `not g.holding`).
+3. **Eliminate redundant intermediate confirmation turns**: Never spend a reply solely to call `robot.look()` or `print(robot.state())` after a clean move, and never split a single approach+grasp or lift+transit into separate turns when coordinates are already known. Prefer concise top-level statements (`;` or newlines) so earlier statements begin executing while later ones finish streaming.
+4. **Runtime motion safeguards**: Pre-close target-shift checks and repeated corridor-obstruction advisories run automatically in the motion layer; if a motion returns blocked or short of target, inspect its `notes` and replan the path rather than retrying the identical segment.
+"""
+
+ROBODIVE_V2_TWO_HANDS_API_NOTE = """
+
+## Coordinated Dual-Arm API (`two_hands=True`)
+
+- `robot.both(left=None, right=None, together=False)`: Moves both arms concurrently in the same simulation steps (costing `max(steps_left, steps_right)` rather than their sum).
+  - `left` and `right` are dicts of `robot.goto` keyword arguments (without `dry_run`), e.g. `dict(xyz=(x, y, z), pitch=90)` or `dict(by=(0, 0, 0.1))`, or `dict(grip='close')` / `dict(grip='open')` for gripper-only actuation; omit either side to move one arm.
+  - Set `together=True` when both arms should start and finish on the same step (synchronized bimanual motion); leave `together=False` for independent parallel motions.
+  - Returns `Both` with `.left`, `.right` (`Move` or `Grip`), and `.steps`.
+  - Prefer `robot.both(...)` whenever two arms can approach, grasp, lift, transit, or retract independently and collision-free in parallel, instead of executing serial single-arm moves across separate turns.
+"""
+
+
+def build_robodive_v2_harness_addendum(
+    *,
+    prompt_profile: str,
+    enable_compound_cell_prompt: bool,
+    two_hands: bool,
+) -> str:
+    """Build the static, immutable RoboDive v2 system-prompt addendum (empty when disabled)."""
+    if not enable_compound_cell_prompt:
+        return ""
+    prof = str(prompt_profile or "arm_a").strip().lower()
+    if prof == "off":
+        return ""
+    parts: List[str] = []
+    if prof in ("arm_b", "arm_c"):
+        parts.append(ROBODIVE_V2_PROMPT_ARM_B)
+    else:
+        parts.append(ROBODIVE_V2_PROMPT_ARM_A)
+    if two_hands:
+        parts.append(ROBODIVE_V2_TWO_HANDS_API_NOTE)
+    return "".join(parts)
 
 
 def validate_openai_message_sequence(messages: Sequence[Mapping[str, Any]]) -> None:
@@ -131,7 +197,8 @@ def build_k2_standby_messages_snapshot(
         f"[In-flight async_cruise motion {motion_name} -> predicted terminal pose {dict(pred_fk)}; "
         "assuming this cell completes cleanly (reached target and holding securely if grasping), "
         "write the next executable Python cell directly using your known measured 3D coordinates "
-        "without redundant look()-only confirmation turns.]"
+        "without redundant look()-only confirmation turns. Do not include irreversible gripper "
+        "open/release calls in this speculative cell; focus on safe transit, approach, hover, or grasp prep.]"
     )
 
     # Check if there is a trailing assistant(tool_calls) with unanswered tool_call_ids
@@ -993,7 +1060,7 @@ class DuplexEpisodeRunner:
             #   >=2 objects have been 3D-measured in EpisodeThingCache!
             if code_has_post_motion_measure_or_find(code_txt):
                 return True
-            if "gripper(" in code_txt and ("'open'" in code_txt or '"open"' in code_txt):
+            if code_has_irreversible_release(code_txt):
                 return True
             if self.live_sys1_hook is None:
                 return True
@@ -1045,8 +1112,9 @@ class DuplexEpisodeRunner:
                     if tname != "python":
                         return
                     k2_extractor.feed(adelta)
-                    if code_has_leading_look_without_motion(k2_extractor.full_code):
-                        # Mid-stream early cancel of read-only K=2 standbys (saves 4–5s dead wait!)
+                    cur_code = k2_extractor.full_code
+                    if code_has_leading_look_without_motion(cur_code) or code_has_partial_irreversible_release(cur_code):
+                        # Mid-stream early cancel of read-only OR irreversible-release K=2 standbys!
                         cancel_ev.set()
 
                 rep = adapter.ask_streaming(
@@ -1101,8 +1169,8 @@ class DuplexEpisodeRunner:
             # Guard 2: Never launch cell-start K=2 if cell performs ANY `measure`/`find`
             if _PARTIAL_MEASURE_OR_FIND_RE.search(code_txt) is not None:
                 return
-            # Guard 3: Never launch on E-place (`gripper('open')`)
-            if "gripper(" in code_txt and ("'open'" in code_txt or '"open"' in code_txt):
+            # Guard 3: Never launch on E-place (`gripper('open')` / `grip='open'`)
+            if code_has_irreversible_release(code_txt):
                 return
             # Guard 4: Independently require EpisodeThingCache >= 2 measured objects
             recorded = 0
@@ -1243,6 +1311,7 @@ class DuplexEpisodeRunner:
         session.dispatch = interceptor.dispatch
         try:
             ep._setup()
+            self._maybe_append_streaming_harness_note(ep)
             self._maybe_wrap_responses_gateway(ep)
             adapter.gateway = ep.gateway
             # Bind live HexaShell dispatch to perception prefetcher once session.open() has run
@@ -1276,6 +1345,49 @@ class DuplexEpisodeRunner:
             self._write_breakdown(ep.rec.dir, breakdown)
         return breakdown
 
+    def _maybe_append_streaming_harness_note(self, ep: Any) -> None:
+        """Append the static, immutable RoboDive v2 streaming execution addendum ONCE after `_setup()`.
+
+        Strictly restricted to `mode == "robodive_v2"` (never touches `sync_baseline` or upstream
+        `hexashell/`). Appended ONCE to `conv.messages[0]` before Turn 1 so prefix KV-cache stays
+        100% stable across all turns, and transparently recorded in `prompt.md` + `events.jsonl`.
+        """
+        if self.cfg.mode != "robodive_v2" or ep.conv is None or not getattr(ep.conv, "messages", None):
+            return
+        two_hands = bool(getattr(ep.s, "two_hands", False)) or (
+            "both_proxy" in str(getattr(getattr(ep, "session", None), "proxy", ""))
+        )
+        addendum = build_robodive_v2_harness_addendum(
+            prompt_profile=self.cfg.prompt_profile,
+            enable_compound_cell_prompt=self.cfg.enable_compound_cell_prompt,
+            two_hands=two_hands,
+        )
+        if not addendum:
+            return
+        sys_msg = ep.conv.messages[0]
+        if str(sys_msg.get("role") or "") != "system":
+            return
+        base_sys = str(sys_msg.get("content") or "")
+        sys_msg["content"] = base_sys + addendum
+        try:
+            prompt_file = Path(ep.rec.dir) / "prompt.md"
+            if prompt_file.is_file():
+                orig_txt = prompt_file.read_text(encoding="utf-8")
+                if base_sys and orig_txt.startswith(base_sys):
+                    prompt_file.write_text(base_sys + addendum + orig_txt[len(base_sys) :], encoding="utf-8")
+                else:
+                    prompt_file.write_text(orig_txt + addendum, encoding="utf-8")
+            ep.rec.event(
+                {
+                    "kind": "robodive_v2_harness_note",
+                    "prompt_profile": self.cfg.prompt_profile,
+                    "two_hands_doc": two_hands,
+                    "addendum_chars": len(addendum),
+                }
+            )
+        except Exception:
+            pass
+
     def _maybe_wrap_responses_gateway(self, ep: Any) -> None:
         """Swap HexaShell's Chat Completions Gateway to `/v1/responses` when explicitly configured."""
         if (
@@ -1288,7 +1400,13 @@ class DuplexEpisodeRunner:
         from .responses_gateway import ResponsesApiGateway
 
         old_gw = ep.gateway
-        ep.gateway = ResponsesApiGateway.from_hexashell_gateway(old_gw, log=ep.rec.event)
+        use_cache_key = bool(self.cfg.enable_prompt_cache_key) or (
+            self.cfg.mode == "robodive_v2" and str(self.cfg.prompt_profile).strip().lower() == "arm_c"
+        )
+        cache_key = f"robodive-{uuid.uuid4().hex[:20]}" if use_cache_key else None
+        ep.gateway = ResponsesApiGateway.from_hexashell_gateway(
+            old_gw, log=ep.rec.event, prompt_cache_key=cache_key
+        )
         try:
             old_gw.close()
         except Exception:
@@ -1369,8 +1487,7 @@ class DuplexEpisodeRunner:
             turn_had_error = False
             turn_note_changed = False
             if (
-                self.cfg.enable_sys1_jev_verify
-                and self.live_sys1_hook is not None
+                self.live_sys1_hook is not None
                 and hasattr(self.live_sys1_hook, "capture_cell_before_frame")
             ):
                 try:
@@ -1641,7 +1758,7 @@ class DuplexEpisodeRunner:
                     and not disturbance_seen_in_turn[0]
                 ):
                     cell_code = str(inflight_ctx.get("code") or "")
-                    has_grip_open = "gripper(" in cell_code and ("'open'" in cell_code or '"open"' in cell_code)
+                    has_grip_open = code_has_irreversible_release(cell_code)
                     has_grip_close = "gripper(" in cell_code and ("'close'" in cell_code or '"close"' in cell_code)
                     holding_now = bool(cur_fk_now["holding"]) if "holding" in cur_fk_now else None
                     v_mode = (
@@ -1650,11 +1767,30 @@ class DuplexEpisodeRunner:
                         else ("grasp_verify" if has_grip_close else "motion_verify")
                     )
 
-                    # Wave-3c Deterministic Layer-0 Proprioceptive + Pure-RGB FrameValidityGate (0ms!):
-                    # - Type E-place (`gripper('open')`): NEVER optimistic swap (if episode did not
-                    #   auto-end, Astra must inspect the fresh `look()` image).
-                    # - Type E-grasp (`gripper('close')`): requires `holding_now is True` + clean motion + valid RGB frame.
-                    # - Type D (`motion_verify`): requires clean motion (`reached`, `!blocked`, `!dropped`) + valid RGB frame.
+                    # Wave-4 (<1ms CPU) pure-RGB non-robot tabletop abrupt-change guard:
+                    # rejects K=2 swap on sudden non-robot scene changes (e.g. teleported container/obstacle)
+                    # while ignoring D09 global exposure jumps.
+                    scene_changed_outside_robot = False
+                    scene_change_reason = "skipped"
+                    if (
+                        self.live_sys1_hook is not None
+                        and hasattr(self.live_sys1_hook, "check_scene_changed_outside_robot")
+                    ):
+                        try:
+                            sc_flag, sc_why = self.live_sys1_hook.check_scene_changed_outside_robot(
+                                getattr(ep.session, "host", None),
+                                consume_before=not self.cfg.enable_sys1_jev_verify,
+                            )
+                            scene_changed_outside_robot = bool(sc_flag)
+                            scene_change_reason = str(sc_why or "")
+                        except Exception:
+                            scene_changed_outside_robot = False
+                            scene_change_reason = "error"
+
+                    # Wave-4 Deterministic Layer-0 Proprioceptive + Pure-RGB FrameValidity + SceneChange Gate (0–1ms!):
+                    # - Type E-place (`gripper('open')` / `grip='open'`): NEVER optimistic swap.
+                    # - Type E-grasp (`gripper('close')`): requires `holding_now is True` + clean motion + valid RGB + no scene change.
+                    # - Type D (`motion_verify`): requires clean motion (`reached`, `!blocked`, `!dropped`) + valid RGB + no scene change.
                     proprio_ok = False
                     proprio_reason = "ok"
                     if has_grip_open:
@@ -1663,6 +1799,8 @@ class DuplexEpisodeRunner:
                         proprio_reason = "motion_not_clean_blocked_or_short"
                     elif not interceptor.last_frame_valid:
                         proprio_reason = "frame_validity_gate_failed"
+                    elif scene_changed_outside_robot:
+                        proprio_reason = scene_change_reason or "scene_changed_outside_robot"
                     elif has_grip_close and holding_now is not True:
                         proprio_reason = f"grasp_not_holding(holding={holding_now})"
                     else:
@@ -1729,6 +1867,8 @@ class DuplexEpisodeRunner:
                             "holding_now": holding_now,
                             "motion_clean": bool(interceptor.last_motion_clean),
                             "frame_valid": bool(interceptor.last_frame_valid),
+                            "scene_changed_outside_robot": bool(scene_changed_outside_robot),
+                            "scene_change_reason": scene_change_reason,
                         }
                     )
                     if proprio_ok:

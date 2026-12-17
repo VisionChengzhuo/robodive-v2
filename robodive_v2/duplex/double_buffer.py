@@ -35,7 +35,7 @@ from .contracts import (
 )
 from .latency_tracker import LatencyBreakdownTracker
 from .safety_boundary import SafetyBoundaryController
-from .stream_ast import code_is_read_only_observation
+from .stream_ast import code_has_irreversible_release, code_is_read_only_observation
 from .streaming_gateway import StreamingReply
 
 # Background planner callable:
@@ -233,6 +233,10 @@ class DoubleBufferCoordinator:
                     # Reject pure read-only/look-only K=2 standby cells (zero physical motion!)
                     # so we never burn a turn on redundant `print(state); look()` instead of fresh Astra.
                     return None
+                if (code or "").strip() and code_has_irreversible_release(code):
+                    # Never commit a speculative K=2 standby containing an irreversible gripper release;
+                    # System-2 must inspect a fresh visual frame before opening/releasing.
+                    return None
 
                 if self.sys0 is not None:
                     dry = self.sys0.dry_run_cell(parsed_ops, frozen_fk, scene_geom)
@@ -376,6 +380,15 @@ class DoubleBufferCoordinator:
             )
             self.tracker.record_k2_discard()
             return SwapDecision(accepted=False, reason="dry_run_not_ok", tail_wait_s=tail_wait_s)
+
+        if (cand.code or "").strip() and code_has_irreversible_release(cand.code):
+            self.tracker.record_background_cloud_span(
+                cand.plan_started_mono, cand.plan_ready_mono, committed=False
+            )
+            self.tracker.record_k2_discard()
+            return SwapDecision(
+                accepted=False, reason="k2_irreversible_release_blocked", tail_wait_s=tail_wait_s
+            )
 
         fk_ok, fk_reason = _fk_within_tolerance(
             cand.predicted_start_fk,

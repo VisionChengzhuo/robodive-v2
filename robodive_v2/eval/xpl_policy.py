@@ -62,6 +62,14 @@ def build_robodojo_integrated_config(cfg: Mapping[str, Any] | None = None) -> In
     two_hands_raw = _env_or_cfg(raw, "two_hands", None)
     two_hands_val: bool | None = None if two_hands_raw is None else _as_bool(two_hands_raw, True)
 
+    prompt_profile = str(_env_or_cfg(raw, "prompt_profile", "arm_a")).strip().lower()
+    if prompt_profile not in ("off", "arm_a", "arm_b", "arm_c"):
+        raise ValueError(f"Invalid ROBODIVE_PROMPT_PROFILE={prompt_profile!r}")
+    enable_compound = _as_bool(_env_or_cfg(raw, "enable_compound_cell_prompt", True), True) and (
+        prompt_profile != "off"
+    )
+    enable_cache_key = _as_bool(_env_or_cfg(raw, "enable_prompt_cache_key", False), False)
+
     return IntegratedConfig(
         benchmark="robodojo",
         mode=mode,  # type: ignore[arg-type]
@@ -79,6 +87,9 @@ def build_robodojo_integrated_config(cfg: Mapping[str, Any] | None = None) -> In
         enable_speculative_prefetch=_as_bool(_env_or_cfg(raw, "enable_speculative_prefetch", True), True),
         enable_k2_double_buffer=_as_bool(_env_or_cfg(raw, "enable_k2_double_buffer", True), True),
         enable_commit_lock_barrier=_as_bool(_env_or_cfg(raw, "enable_commit_lock_barrier", True), True),
+        enable_compound_cell_prompt=enable_compound,
+        prompt_profile=prompt_profile,  # type: ignore[arg-type]
+        enable_prompt_cache_key=enable_cache_key,
         enable_sys1_jev_verify=_as_bool(_env_or_cfg(raw, "enable_sys1_jev_verify", False), False),
         enable_sys1_motion_monitor=_as_bool(_env_or_cfg(raw, "enable_sys1_motion_monitor", True), True),
         enable_t3j_triangulation=_as_bool(_env_or_cfg(raw, "enable_t3j_triangulation", False), False),

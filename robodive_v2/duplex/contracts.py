@@ -33,6 +33,7 @@ from typing import (
 # Modes, Safety Tiers & Provenance Guards
 # ---------------------------------------------------------------------------
 ExecutionMode = Literal["sync_baseline", "robodive_v2"]
+PromptProfile = Literal["off", "arm_a", "arm_b", "arm_c"]
 SimClockMode = Literal["official_stepped", "realtime_hold_still_20hz"]
 StreamCancelMode = Literal["logical_drain", "hard_close"]
 ApiProtocol = Literal["chat_completions", "responses"]
@@ -113,6 +114,9 @@ class DuplexConfig:
     enable_sys1_jev_verify: bool = False  # Off by default until A/B confirms net gain
     enable_sys0_midmotion_preempt: bool = True
     enable_commit_lock_barrier: bool = True
+    enable_compound_cell_prompt: bool = True
+    prompt_profile: PromptProfile = "arm_a"
+    enable_prompt_cache_key: bool = False
 
     # Strict model/effort compliance pin (never downgrade reasoning effort for latency)
     pinned_model: Optional[str] = None

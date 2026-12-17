@@ -48,6 +48,7 @@ from .duplex.contracts import (
     PreemptReceipt as DuplexPreemptReceipt,
     PrefetchRequest as DuplexPrefetchRequest,
     PrefetchResult as DuplexPrefetchResult,
+    PromptProfile,
     SimClockMode,
     SubgoalVerifyRequest as DuplexSubgoalVerifyRequest,
     validate_provenance,
@@ -120,6 +121,9 @@ class IntegratedConfig:
     enable_speculative_prefetch: bool = True
     enable_k2_double_buffer: bool = True
     enable_commit_lock_barrier: bool = True
+    enable_compound_cell_prompt: bool = True
+    prompt_profile: PromptProfile = "arm_a"
+    enable_prompt_cache_key: bool = False
 
     # Independent System-1 / Perception ablation switches (advanced JEV OFF by default!)
     enable_sys1_jev_verify: bool = False
@@ -167,6 +171,10 @@ class IntegratedConfig:
             enable_sys1_jev_verify=is_v2 and self.enable_sys1_jev_verify,
             enable_sys0_midmotion_preempt=is_v2 and self.enable_sys0_midmotion_preempt,
             enable_commit_lock_barrier=is_v2 and self.enable_commit_lock_barrier,
+            enable_compound_cell_prompt=is_v2 and self.enable_compound_cell_prompt,
+            prompt_profile=self.prompt_profile if is_v2 else "off",
+            enable_prompt_cache_key=bool(self.enable_prompt_cache_key)
+            or (is_v2 and str(self.prompt_profile).strip().lower() == "arm_c"),
             pinned_model=self.pinned_model,
             pinned_reasoning_effort=eff,
             allow_effort_downgrade=self.dev_proxy_only,
@@ -239,6 +247,10 @@ class IntegratedConfig:
                 "speculative_prefetch": self.enable_speculative_prefetch,
                 "k2_double_buffer": self.enable_k2_double_buffer,
                 "commit_lock_barrier": self.enable_commit_lock_barrier,
+                "compound_cell_prompt": self.enable_compound_cell_prompt,
+                "prompt_profile": self.prompt_profile if self.mode == "robodive_v2" else "off",
+                "prompt_cache_key": bool(self.enable_prompt_cache_key)
+                or (self.mode == "robodive_v2" and str(self.prompt_profile).strip().lower() == "arm_c"),
                 "sys1_jev_verify": self.enable_sys1_jev_verify,
                 "sys1_motion_monitor": self.enable_sys1_motion_monitor,
                 "t3j_triangulation": self.enable_t3j_triangulation,
@@ -980,6 +992,14 @@ def build_arg_parser() -> argparse.ArgumentParser:
     ap.add_argument("--disable-stream-ast", action="store_true")
     ap.add_argument("--disable-prefetch", action="store_true")
     ap.add_argument("--disable-k2", action="store_true")
+    ap.add_argument("--disable-compound-prompt", action="store_true")
+    ap.add_argument(
+        "--prompt-profile",
+        default="arm_a",
+        choices=("off", "arm_a", "arm_b", "arm_c"),
+        help="Static RoboDive v2 streaming execution harness profile (ignored in sync_baseline)",
+    )
+    ap.add_argument("--enable-prompt-cache-key", action="store_true")
     ap.add_argument("--enable-jev", action="store_true")
     ap.add_argument("--disable-preempt", action="store_true")
     ap.add_argument("--enable-t3j", action="store_true")
@@ -1003,6 +1023,9 @@ def config_from_args(args: argparse.Namespace) -> IntegratedConfig:
         enable_stream_ast_dispatch=not args.disable_stream_ast,
         enable_speculative_prefetch=not args.disable_prefetch,
         enable_k2_double_buffer=not args.disable_k2,
+        enable_compound_cell_prompt=(not args.disable_compound_prompt) and (args.prompt_profile != "off"),
+        prompt_profile=args.prompt_profile,
+        enable_prompt_cache_key=bool(args.enable_prompt_cache_key),
         enable_sys1_jev_verify=bool(args.enable_jev),
         enable_sys0_midmotion_preempt=not args.disable_preempt,
         enable_t3j_triangulation=bool(args.enable_t3j),
