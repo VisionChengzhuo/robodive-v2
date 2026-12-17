@@ -107,6 +107,79 @@ def code_has_post_motion_measure_or_find(code: str) -> bool:
     return _PARTIAL_MEASURE_OR_FIND_RE.search(tail) is not None
 
 
+_READ_ONLY_CALL_NAMES = frozenset(
+    {
+        "print",
+        "len",
+        "str",
+        "repr",
+        "round",
+        "min",
+        "max",
+        "abs",
+        "range",
+        "list",
+        "tuple",
+        "dict",
+        "set",
+        "int",
+        "float",
+        "bool",
+        "dir",
+        "type",
+        "getattr",
+        "hasattr",
+        "isinstance",
+        "format",
+        "state",
+        "task",
+        "look",
+        "look_from",
+        "image",
+        "camera",
+        "things",
+        "to_world",
+        "to_pixel",
+        "find",
+        "measure",
+    }
+)
+
+
+def code_is_read_only_observation(code: str) -> bool:
+    """Return True if `code` contains ZERO physical action calls (only read/print/look/measure).
+
+    Used by K=2 double-buffering to reject useless read-only standby cells (e.g.
+    `print(robot.state()); robot.look('all')`) while accepting both direct `robot.goto/gripper/both`
+    and user-defined REPL helpers (`place(...)`, `picklow(...)`, `go(...)`).
+    """
+    if not code or not code.strip():
+        return True
+    try:
+        tree = ast.parse(code, "<k2_ro>", "exec")
+    except SyntaxError:
+        return True
+    saw_any_call = False
+    saw_any_action = False
+    for node in ast.walk(tree):
+        if not isinstance(node, ast.Call):
+            continue
+        saw_any_call = True
+        rname = _extract_robot_call_name(node)
+        if rname is not None:
+            if rname in _MOTION_CALL_NAMES and not _is_dry_run_true(node):
+                saw_any_action = True
+                break
+            continue
+        # Non-robot call (e.g. builtin `print` vs REPL helper `place(...)` / `go(...)`)
+        fn = node.func
+        cname = fn.id if isinstance(fn, ast.Name) else (fn.attr if isinstance(fn, ast.Attribute) else "")
+        if cname and cname not in _READ_ONLY_CALL_NAMES:
+            saw_any_action = True
+            break
+    return saw_any_call and (not saw_any_action)
+
+
 def estimate_cell_terminal_fk(code: str, fallback_fk: dict) -> dict:
     """Estimate terminal TCP `{'at': (x, y, z)}` from the LAST non-dry-run `robot.goto(...)` in `code`.
 

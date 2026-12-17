@@ -1655,6 +1655,80 @@ def test_wave3c_terminal_fk_and_layer0_proprio_k2_gate() -> None:
     rt.close()
 
 
+def test_wave3d_k2_no_double_swap_and_reject_read_only_standby() -> None:
+    """Wave-3d (#157): prevent in-flight await double-swap race & reject pure read-only K=2 standbys."""
+    from robodive_v2.duplex.contracts import DuplexConfig
+    from robodive_v2.duplex.double_buffer import DoubleBufferCoordinator
+    from robodive_v2.duplex.latency_tracker import LatencyBreakdownTracker
+    from robodive_v2.duplex.safety_boundary import SafetyBoundaryController
+    from robodive_v2.duplex.stream_ast import code_is_read_only_observation
+    from robodive_v2.duplex.streaming_gateway import StreamingReply
+
+    # 1) Read-only standby filter: rejects pure state/look/print, accepts robot motion & REPL helpers!
+    assert code_is_read_only_observation("print(robot.state()); print(robot.task); robot.look('all', tile=True)") is True
+    assert code_is_read_only_observation("robot.goto((0.5, 0.1, 0.2), dry_run=True); print('ok')") is True
+    assert code_is_read_only_observation("print(robot.goto((0.71, 0.15, 0.08))); robot.gripper('open')") is False
+    assert code_is_read_only_observation("place(R, 1, 0, high=0.827); robot.look('right_wrist')") is False
+
+    cfg = DuplexConfig(mode="robodive_v2")
+    safety = SafetyBoundaryController(cfg)
+    tracker = LatencyBreakdownTracker(mode="robodive_v2")
+    tracker.start_episode()
+    db = DoubleBufferCoordinator(cfg, safety, tracker)
+
+    # 2) In-flight await MUST NOT leave `_standby` populated (zero double-swap!)
+    def _slow_planner(msgs, fk, fb, cancel_ev):
+        time.sleep(0.04)
+        rep = StreamingReply(
+            text="",
+            calls=[{"id": "c_k2", "type": "function", "function": {"name": "python", "arguments": '{"code": "robot.goto((0.7,0.1,0.1))"}'}}],
+            finish_reason="tool_calls",
+            usage={"prompt": 100, "completion": 20, "cached": 50, "reasoning": 0},
+            seconds=0.04,
+        )
+        return "robot.goto((0.7,0.1,0.1))", rep, []
+
+    ok, _ = db.spawn_standby(
+        planner_fn=_slow_planner,
+        messages_snapshot=[{"role": "user", "content": "hi"}],
+        predicted_start_fk={"at": (0.6, 0.1, 0.1)},
+        remaining_est_s=2.0,
+        progress_frac=0.5,
+    )
+    assert ok is True
+    # Immediately await while worker is STILL in-flight (reproduces the exact #157 race!)
+    dec1 = db.await_and_validate_swap({"at": (0.6, 0.1, 0.1)}, cell_ok=True)
+    assert dec1.accepted is True and dec1.candidate is not None
+    # Critical: `_standby` MUST be cleared — `has_standby_or_inflight` MUST be False!
+    assert db.has_standby_or_inflight is False
+    dec2 = db.await_and_validate_swap({"at": (0.6, 0.1, 0.1)}, cell_ok=True)
+    assert dec2.accepted is False and dec2.reason == "no_standby_candidate"
+
+    # 3) Pure read-only standby reply MUST be rejected cleanly (returns no_standby_candidate)
+    def _ro_planner(msgs, fk, fb, cancel_ev):
+        rep = StreamingReply(
+            text="",
+            calls=[{"id": "c_ro", "type": "function", "function": {"name": "python", "arguments": '{"code": "print(robot.state()); robot.look(\'all\')"}'}}],
+            finish_reason="tool_calls",
+            usage={"prompt": 100, "completion": 20, "cached": 50, "reasoning": 0},
+            seconds=0.01,
+        )
+        return "print(robot.state()); robot.look('all')", rep, []
+
+    ok_ro, _ = db.spawn_standby(
+        planner_fn=_ro_planner,
+        messages_snapshot=[{"role": "user", "content": "hi"}],
+        predicted_start_fk={"at": (0.6, 0.1, 0.1)},
+        remaining_est_s=2.0,
+        progress_frac=0.5,
+    )
+    assert ok_ro is True
+    dec_ro = db.await_and_validate_swap({"at": (0.6, 0.1, 0.1)}, cell_ok=True)
+    assert dec_ro.accepted is False and dec_ro.reason == "no_standby_candidate"
+    db.close()
+
+
+
 
 
 

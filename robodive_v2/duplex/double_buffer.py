@@ -35,6 +35,7 @@ from .contracts import (
 )
 from .latency_tracker import LatencyBreakdownTracker
 from .safety_boundary import SafetyBoundaryController
+from .stream_ast import code_is_read_only_observation
 from .streaming_gateway import StreamingReply
 
 # Background planner callable:
@@ -161,6 +162,7 @@ class DoubleBufferCoordinator:
         self._inflight_started_mono: float = 0.0
         self._inflight_generation: int = -1
         self._standby: Optional[StandbyCandidate] = None
+        self._consumed_standby_keys: set[Tuple[int, float]] = set()
 
     def close(self) -> None:
         self.invalidate_standby("coordinator_closed")
@@ -227,6 +229,10 @@ class DoubleBufferCoordinator:
                     return None
                 if not reply.calls and not (code or "").strip():
                     return None
+                if (code or "").strip() and code_is_read_only_observation(code):
+                    # Reject pure read-only/look-only K=2 standby cells (zero physical motion!)
+                    # so we never burn a turn on redundant `print(state); look()` instead of fresh Astra.
+                    return None
 
                 if self.sys0 is not None:
                     dry = self.sys0.dry_run_cell(parsed_ops, frozen_fk, scene_geom)
@@ -254,7 +260,10 @@ class DoubleBufferCoordinator:
                     with self._lock:
                         if cancel_ev.is_set() or self.safety.generation != target_gen:
                             return None
-                        self._standby = cand
+                        # Only publish to `_standby` if `await_and_validate_swap` has NOT already
+                        # claimed this future (prevents double-swap of the same candidate!).
+                        if self._inflight_cancel is cancel_ev:
+                            self._standby = cand
                     return cand
 
                 # Dry-run rejected candidate BEFORE execution: feed back for rewrite while arm moves!
@@ -340,9 +349,19 @@ class DoubleBufferCoordinator:
                 with self.tracker.span("cloud_wait"):
                     cand = fut.result(timeout=timeout_s)
                 tail_wait_s = max(0.0, mono_now(self._clock) - t_w0)
+            if cand is not None:
+                with self._lock:
+                    if self._standby is cand:
+                        self._standby = None
 
         if cand is None:
             return SwapDecision(accepted=False, reason="no_standby_candidate", tail_wait_s=tail_wait_s)
+
+        cand_key = (int(cand.generation), float(cand.plan_started_mono))
+        with self._lock:
+            if cand_key in self._consumed_standby_keys:
+                return SwapDecision(accepted=False, reason="standby_already_consumed", tail_wait_s=tail_wait_s)
+            self._consumed_standby_keys.add(cand_key)
 
         if cand.generation != self.safety.generation:
             self.tracker.record_background_cloud_span(
