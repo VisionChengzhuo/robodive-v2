@@ -196,6 +196,93 @@ class TestSys0LiveMotionHook(unittest.TestCase):
         # 1st failed straight-line + 2nd K=4 via midpoint + 3rd final target
         self.assertEqual(len(both_calls), 3)
 
+    def test_wave2_zero_step_tax_on_short_and_vertical_moves_plus_pre_close_d01_chase(self) -> None:
+        eng = build_liberopro2_panda_sys0_engine()
+        pos = [0.60, 0.16, 0.14]
+        goto_calls: List[Tuple[float, float, float]] = []
+        grip_positions: List[Tuple[float, float, float]] = []
+
+        def raw_dispatch(name: str, args: tuple, kwargs: dict) -> Any:
+            if name == "state":
+                return _MockState(at=(pos[0], pos[1], pos[2]), step=len(goto_calls) * 5)
+            if name == "image":
+                return np.zeros((32, 32, 3), dtype=np.uint8)
+            if name == "goto":
+                tgt = args[0]
+                goto_calls.append(tgt)
+                pos[0], pos[1], pos[2] = tgt[0], tgt[1], tgt[2]
+                return _MockMove(at=tgt, steps=6)
+            if name == "gripper":
+                grip_positions.append((pos[0], pos[1], pos[2]))
+                return _MockGrip(holding=True)
+            return None
+
+        # Pending D01 8.8cm shift caught at end of descent (reproduces real Astra canary!)
+        pending = [
+            PreemptReceipt(
+                accepted=True,
+                deferred_commit_lock=False,
+                action_taken="hot_swap",
+                preempt_latency_ms=0.14,
+                arm="single",
+                residual_goal=(0.620, 0.241, 0.020, 0.0, 0.0, 0.0),
+                reason="smooth_hotswap_chase:88.0mm",
+            )
+        ]
+
+        def consume_pending():
+            return pending.pop(0) if pending else None
+
+        hook = Sys0LiveMotionHook(
+            eng,
+            config=LiveMotionHookConfig(benchmark="liberopro2"),
+            on_rgb_frame_cb=lambda _p: (None, None),
+            consume_pending_receipt_fn=consume_pending,
+        )
+        w = hook.wrap_dispatch(raw_dispatch, threading.RLock())
+
+        # 1. Pure vertical descent (12cm) MUST NOT be segmented (zero extra settle stops!)
+        w("goto", ((0.596, 0.159, 0.020),), {})
+        self.assertEqual(len(goto_calls), 1)
+        self.assertEqual(hook.stats["segmented_gotos"], 0)
+
+        # 2. Normal 15cm horizontal carry (<22cm) MUST NOT be segmented!
+        pos[:] = [0.60, 0.16, 0.10]
+        w("goto", ((0.72, 0.16, 0.10),), {})
+        self.assertEqual(len(goto_calls), 2)
+        self.assertEqual(hook.stats["segmented_gotos"], 0)
+
+        # 2b. Even a 30cm move MUST NOT be segmented when tracking is NOT armed!
+        hook_unarmed = Sys0LiveMotionHook(
+            eng,
+            config=LiveMotionHookConfig(benchmark="liberopro2"),
+            on_rgb_frame_cb=lambda _p: (None, None),
+            is_tracking_armed_fn=lambda: False,
+        )
+        w_unarmed = hook_unarmed.wrap_dispatch(raw_dispatch, threading.RLock())
+        pos[:] = [0.30, 0.0, 0.25]
+        goto_calls.clear()
+        w_unarmed("goto", ((0.60, 0.0, 0.25),), {})
+        self.assertEqual(len(goto_calls), 1)
+        self.assertEqual(hook_unarmed.stats["segmented_gotos"], 0)
+
+        # 3. Pre-Close One-Shot Chase consumes pending D01 8.8cm hot_swap and grasps AT moved target!
+        pos[:] = [0.596, 0.159, 0.020]
+        goto_calls.clear()
+        g = w("gripper", ("close",), {})
+        self.assertEqual(hook.stats["pre_commit_chase_swaps"], 1)
+        # Lifted to z=0.070 -> shifted to (0.620, 0.241, 0.070) -> descended to (0.620, 0.241, 0.020)
+        self.assertEqual(len(goto_calls), 3)
+        self.assertAlmostEqual(goto_calls[0][2], 0.070, places=3)
+        self.assertAlmostEqual(goto_calls[2][0], 0.620, places=3)
+        self.assertAlmostEqual(goto_calls[2][1], 0.241, places=3)
+        self.assertAlmostEqual(goto_calls[2][2], 0.020, places=3)
+        # Closed gripper directly on the moved target!
+        self.assertEqual(len(grip_positions), 1)
+        self.assertAlmostEqual(grip_positions[0][0], 0.620, places=3)
+        self.assertAlmostEqual(grip_positions[0][1], 0.241, places=3)
+        self.assertTrue(any("pre_commit_chase" in n for n in g.notes))
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
