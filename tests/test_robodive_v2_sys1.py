@@ -423,3 +423,82 @@ def test_live_sim_sys1_hook_end_to_end():
     assert hook.telemetry_snapshot()["preempt_emitted"] == 1
     facade.close()
 
+
+def test_live_hook_tall_object_zero_parallax_and_unarmed_validity_and_monochrome():
+    from types import SimpleNamespace
+
+    # Oblique ~45 deg camera looking at origin from (0, -0.7, 0.7)
+    eye = np.array([0.0, -0.7, 0.7], dtype=np.float64)
+    target = np.array([0.0, 0.0, 0.0], dtype=np.float64)
+    z_axis = eye - target  # OpenGL camera +Z points back toward eye
+    z_axis /= np.linalg.norm(z_axis)
+    x_axis = np.cross(np.array([0.0, 0.0, 1.0]), z_axis)
+    x_axis /= np.linalg.norm(x_axis)
+    y_axis = np.cross(z_axis, x_axis)
+    pose_gl = np.eye(4)
+    pose_gl[:3, 0] = x_axis
+    pose_gl[:3, 1] = y_axis
+    pose_gl[:3, 2] = z_axis
+    pose_gl[:3, 3] = eye
+    cam = Camera("agentview", focal=320.0, pose=pose_gl, width=320, height=240)
+
+    def _mono_scene(world_pt: tuple[float, float, float]) -> np.ndarray:
+        im = np.full((240, 320, 3), 120, dtype=np.uint8)
+        im[:35, :] = (65, 65, 65)
+        im[210:, :] = (90, 90, 90)
+        cv2.rectangle(im, (15, 50), (60, 110), (70, 70, 70), -1)
+        px = cam.pixel(world_pt)
+        u, v = int(round(px[0])), int(round(px[1]))
+        # Monochrome high-contrast white/dark mug (a/b chroma std == 0!)
+        cv2.rectangle(im, (u - 10, v - 10), (u + 10, v + 10), (245, 245, 245), -1)
+        cv2.circle(im, (u, v), 5, (30, 30, 30), -1)
+        return im
+
+    class _Host:
+        def __init__(self, img, rmask=None):
+            self.img = img
+            self.rmask = np.zeros((240, 320), dtype=bool) if rmask is None else rmask
+            self.depth = False
+
+        def views(self):
+            return {"agentview": SimpleNamespace(image=self.img, camera=cam, robot=self.rmask)}
+
+        def _tcp(self):
+            t = np.eye(4)
+            t[2, 3] = 0.4
+            return t
+
+    mon = PureRGBMotionMonitor(move_thresh_m=0.025)
+    emitted = []
+    hook = LiveSimSys1Hook(mon, None, on_preempt=emitted.append, benchmark="liberopro2")
+
+    # 1. Even BEFORE any track is armed, FrameValidityGate still catches D08 blackout!
+    host = _Host(np.zeros((240, 320, 3), dtype=np.uint8))
+    rep0, sig0 = hook.on_after_dispatch("wait", (1,), {}, None, host=host, sim_step=1)
+    assert rep0 is not None and rep0.valid is False and rep0.blackout_or_low_var is True and sig0 is None
+
+    # 2. Occluded reference patch refuses to arm
+    host.img = _mono_scene((0.0, 0.0, 0.0))
+    tall_thing = SimpleNamespace(id=2, label="white mug", found=True, center_xyz=(0.0, 0.0, 0.0), top=0.14)
+    hook.on_after_dispatch("measure", ("white mug",), {}, tall_thing, host=host, sim_step=2)
+    host.rmask = np.ones((240, 320), dtype=bool)
+    hook.on_before_dispatch("goto", ((0.0, 0.0, 0.20),), {}, host=host)
+    assert hook.telemetry_snapshot()["tracks_armed"] == 0
+
+    # 3. Unoccluded tall static monochrome mug -> arms cleanly, 0 false preempts despite top=0.14 vs center_z=0.0!
+    host.rmask = np.zeros((240, 320), dtype=bool)
+    hook.on_before_dispatch("goto", ((0.0, 0.0, 0.20),), {}, host=host)
+    assert hook.telemetry_snapshot()["tracks_armed"] == 1
+    rep_static, sig_static = hook.on_after_dispatch("goto", ((0.0, 0.0, 0.20),), {}, None, host=host, sim_step=3)
+    assert rep_static is not None and rep_static.valid is True
+    assert sig_static is None and len(emitted) == 0
+
+    # 4. Real 6cm horizontal shift of monochrome mug -> fires target_moved with dz == 0.0!
+    host.img = _mono_scene((0.06, 0.0, 0.0))
+    rep_mv, sig_mv = hook.on_after_dispatch("goto", ((0.0, 0.0, 0.20),), {}, None, host=host, sim_step=4)
+    assert rep_mv is not None and rep_mv.valid is True
+    assert sig_mv is not None and sig_mv.kind == "target_moved"
+    assert abs(sig_mv.delta_xyz_m[2]) < 1e-4
+    assert sig_mv.displacement_m >= 0.045
+
+
