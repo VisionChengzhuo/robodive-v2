@@ -1387,6 +1387,114 @@ class TestSys0LiveMotionHook(unittest.TestCase):
         w_on("gripper", ("open",), {})
         self.assertEqual(open_calls[0], 1)
 
+    def test_wave8c_codex_p02_p03_binding_and_blocked_chase_guards(self) -> None:
+        eng = build_liberopro2_panda_sys0_engine()
+        pending_rc: List[Any] = []
+        close_calls = [0]
+        block_leg1 = [False]
+
+        @dataclass
+        class _MeasuredState:
+            at: Tuple[float, float, float]
+            holding: bool = False
+            gripper: float = 0.88
+            width_m: float = 0.072
+            step: int = 40
+            steps_left: int = 260
+
+        def raw_dispatch(name: str, args: tuple, kwargs: dict) -> Any:
+            if name == "state":
+                return _MeasuredState(at=(0.50, 0.00, 0.08))
+            if name == "goto":
+                if block_leg1[0]:
+                    return _MockMove(at=(0.51, 0.00, 0.10), steps=12, reached=False, blocked=True)
+                return _MockMove(at=args[0], steps=7, reached=True)
+            if name == "gripper":
+                close_calls[0] += 1
+                return _MockGrip(holding=True)
+            return None
+
+        hook = Sys0LiveMotionHook(
+            eng,
+            config=LiveMotionHookConfig(benchmark="liberopro2", enable_pre_open_chase=True),
+            consume_pending_receipt_fn=lambda: pending_rc.pop(0) if pending_rc else None,
+        )
+        w = hook.wrap_dispatch(raw_dispatch, threading.RLock())
+
+        # 1. P0-2 B: Ordinary non-segmented goto MUST sync shared_state target & bump goal_rev!
+        w("goto", ((0.50, 0.00, 0.08),), {})
+        ep_uid, _, g_rev, _, goal_rev, _ = hook.get_binding_tuple("single")
+        self.assertEqual(goal_rev, 1)
+        snap = eng.dual_arm.get_channel("single").shared_state.snapshot()
+        self.assertAlmostEqual(float(snap.target_tcp[0]), 0.50, places=3)
+
+        # 2. P0-2 C: Cross-episode, cross-arm, cross-grasp, cross-anchor, cross-goal receipts ALL dropped!
+        hook.set_active_anchor("single", "target_B")
+        for bad_rc in (
+            PreemptReceipt(True, False, "abort_replan", 0.05, "single", episode_uid="wrong_ep"),
+            PreemptReceipt(True, False, "abort_replan", 0.05, "left", episode_uid=ep_uid),
+            PreemptReceipt(True, False, "abort_replan", 0.05, "single", episode_uid=ep_uid, grasp_rev=g_rev + 1),
+            PreemptReceipt(True, False, "abort_replan", 0.05, "single", episode_uid=ep_uid, goal_rev=goal_rev - 1),
+            PreemptReceipt(True, False, "abort_replan", 0.05, "single", episode_uid=ep_uid, anchor_id="target_A"),
+        ):
+            self.assertFalse(hook._is_receipt_valid_for_binding(bad_rc, arm="single", cur_sim_step=40))
+        self.assertEqual(hook.stats["stale_binding_receipts_dropped"], 5)
+
+        # Matching binding tuple is ACCEPTED!
+        good_rc = PreemptReceipt(
+            True,
+            False,
+            "hot_swap",
+            0.05,
+            "single",
+            residual_goal=(0.56, 0.02, 0.08, math.pi, 0.0, 0.0),
+            episode_uid=ep_uid,
+            grasp_rev=g_rev,
+            anchor_id="target_B",
+            goal_rev=goal_rev,
+            obs_step=40,
+        )
+        self.assertTrue(hook._is_receipt_valid_for_binding(good_rc, arm="single", cur_sim_step=40))
+
+        # 3. P0-2 A: If mid-motion hot_swap already applied for this goal_rev, pre-commit MUST NOT double-apply!
+        hook._applied_midmotion_goal_rev_by_arm["single"] = goal_rev
+        self.assertFalse(hook._is_receipt_valid_for_binding(good_rc, arm="single", cur_sim_step=40))
+        hook._applied_midmotion_goal_rev_by_arm.clear()
+
+        # 4. P0-3: Blocked chase leg MUST NOT fall through to blind gripper("close"), AND preserves 12 steps + live width!
+        block_leg1[0] = True
+        pending_rc.append(good_rc)
+        g_blk = w("gripper", ("close",), {})
+        self.assertEqual(close_calls[0], 0)  # NEVER closed blindly after blocked chase!
+        self.assertEqual(g_blk.steps, 12)  # Preserves real consumed chase steps!
+        self.assertAlmostEqual(g_blk.width_m, 0.072, places=3)
+        self.assertAlmostEqual(g_blk.opening, 0.88, places=3)
+        self.assertEqual(g_blk.steps_left, 260)
+
+        # 5. P0-3: A new goto (bumping goal_rev) to the SAME XY MUST NOT suppress refusal from old goal_rev!
+        block_leg1[0] = False
+        w("goto", ((0.50, 0.00, 0.08),), {})
+        _, _, g_rev2, _, goal_rev2, _ = hook.get_binding_tuple("single")
+        self.assertEqual(goal_rev2, 2)
+        # Out-of-radius shift (20cm > 12cm) MUST refuse cleanly instead of falling through to blind close!
+        pending_rc.append(
+            PreemptReceipt(
+                True,
+                False,
+                "hot_swap",
+                0.05,
+                "single",
+                residual_goal=(0.70, 0.00, 0.08, math.pi, 0.0, 0.0),
+                episode_uid=ep_uid,
+                grasp_rev=g_rev2,
+                anchor_id="target_B",
+                goal_rev=goal_rev2,
+            )
+        )
+        g_oor = w("gripper", ("close",), {})
+        self.assertEqual(close_calls[0], 0)
+        self.assertTrue(any("chase_out_of_radius" in n for n in g_oor.notes))
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
