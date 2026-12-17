@@ -258,20 +258,45 @@ def code_has_partial_irreversible_release(code: str) -> bool:
 
 
 def count_non_dry_run_gotos(code: str) -> int:
-    """Count non-dry-run `robot.goto(...)` / `robot.both(...)` calls in `code` (0 on parse failure)."""
+    """Count non-dry-run `robot.goto(...)` / `robot.both(...)` calls in `code`, including calls
+    to local wrapper helpers (`def go(...): ... robot.goto(...)`). Returns 0 on parse failure.
+    """
     if not code or not code.strip():
         return 0
     try:
         tree = ast.parse(code, "<k2_goto_cnt>", "exec")
     except SyntaxError:
         return 0
-    cnt = 0
+    wrapper_names: Set[str] = set()
+    def_nodes: Set[int] = set()
     for node in ast.walk(tree):
-        if isinstance(node, ast.Call):
-            rname = _extract_robot_call_name(node)
-            if rname in ("goto", "both") and not _is_dry_run_true(node):
-                cnt += 1
-    return cnt
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            def_nodes.add(id(node))
+            for sub in ast.walk(node):
+                if isinstance(sub, ast.Call):
+                    rname = _extract_robot_call_name(sub)
+                    if rname in ("goto", "both") and not _is_dry_run_true(sub):
+                        wrapper_names.add(node.name)
+                        break
+
+    def _walk_outside_defs(stmts: Sequence[ast.AST]) -> int:
+        cnt = 0
+        for st in stmts:
+            if id(st) in def_nodes:
+                continue
+            for node in ast.walk(st):
+                if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                    continue
+                if isinstance(node, ast.Call):
+                    rname = _extract_robot_call_name(node)
+                    if rname in ("goto", "both") and not _is_dry_run_true(node):
+                        cnt += 1
+                    elif isinstance(node.func, ast.Name) and node.func.id in wrapper_names:
+                        if not _is_dry_run_true(node):
+                            cnt += 1
+        return cnt
+
+    return _walk_outside_defs(tree.body)
 
 
 def code_has_leading_look_without_motion(code: str) -> bool:

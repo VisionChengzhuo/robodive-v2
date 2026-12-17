@@ -76,30 +76,39 @@ _STREAM_EOF = object()
 # Static, immutable, 100% task/object/benchmark/disturbance-agnostic system-prompt addenda.
 # Appended ONCE at episode setup ONLY when `mode == "robodive_v2"` (never in `sync_baseline`)
 # to preserve prefix KV-cache stability and zero upstream `hexashell/` modification.
+ROBODIVE_V2_PROMPT_W5_LIGHT = """
+
+# Full-Duplex Streaming Execution Runtime (Light Move-First)
+
+This runtime executes top-level Python statements incrementally as you stream them and prefetches perception queries concurrently with streaming:
+
+1. **Move-First on localized targets**: Place `robot.measure(...)` calls near the top of the cell so they prefetch while streaming. Check `Thing` validity with `t.found` (never `t.ok`; only `Move` has `.ok`/`.reached` and `Grip` has `.holding`). Whenever your immediate pick target has `t.found`, execute at least the safe approach `robot.goto(...)` in the same cell rather than ending Turn 1 with zero motion.
+2. **Preserve precision on tight contacts & releases**: Use `dry_run=True` to verify reachability and call `robot.look()` before tight/articulated contact or an unverified release (`t.warning` or `not t.found`). Keep wrist orientation consistent across consecutive moves to conserve step budget.
+3. **Avoid redundant confirmation turns**: Skip `look()`-only turns after clean, proprioceptively verified free-space moves (`m.ok` / `g.holding`). If a motion returns `BLOCKED`, `short of target`, or `NotExecuted`, read its `notes` and adjust clearance or approach angle rather than repeating the identical move.
+"""
+
 ROBODIVE_V2_PROMPT_ARM_A = """
 
 # Full-Duplex Streaming Execution Runtime
 
-This runtime executes top-level Python statements incrementally as you stream them and prefetches perception queries concurrently with streaming. Use these general execution practices to reduce unnecessary round-trips while preserving precision:
+This runtime executes top-level Python statements incrementally as you stream them and prefetches perception queries concurrently with streaming. Use these general execution practices to minimize round-trips while maintaining high precision:
 
-1. **Avoid zero-action turns when targets are clearly localized**: Place `robot.measure(...)` calls near the top of the cell so the runtime prefetches them concurrently while streaming. Check `Thing` validity with `t.found and not t.warning and len(t.views) >= 2` (never access `t.ok` — `Thing` has `.found`, `.warning`, `.views`, `.center`, `.top`; only `Move` has `.ok`/`.reached` and `Grip` has `.holding`). Whenever targets return clean multi-view measurements, immediately execute the first safe approach `robot.goto(...)` in the same cell using those variables instead of ending the turn just to print coordinates.
-2. **Guard uncertain or constrained contacts before descending**: If any target has `not t.found`, a `t.warning` (e.g., single-view rough estimate or partial occlusion), or requires tight/articulated contact alignment, do NOT blindly chain a long descend-and-close sequence—move to a clear pre-contact vantage and call `robot.look()` to verify 3D alignment before descending into contact.
-3. **Write compound multi-step cells with proprioceptive guards**: Once target and destination coordinates are cleanly measured in Python variables, chain deterministic free-space sub-sequences in one cell (`m = robot.goto(...); if m.ok: ...; g = robot.gripper(...); if g.holding: ...`) combining approach, descend, gripper close, `holding` check, lift, and transit above the next destination. Prefer concise semicolon- or newline-separated top-level statements; if any motion fails (`not m.ok`), stops short/blocked, or `not g.holding`, stop the chain immediately and call `robot.look()` to inspect and recover cleanly.
-4. **Call `robot.look()` intentionally and conserve step budget**: Attach fresh images before an unverified precision contact or release, after an unexpected failure or `not holding`, or when localizing a single-view/occluded target. Skip redundant `look()`-only confirmation turns after clean, proprioceptively verified free-space moves. Keep approach orientation consistent across consecutive moves to avoid costly unnecessary wrist flips.
-5. **Runtime motion safeguards**: Pre-close target-shift checks and repeated corridor-obstruction advisories run automatically inside the motion layer; if a motion returns `BLOCKED` or `short of target`, read its `notes` and adjust clearance or approach angle rather than repeating the identical segment.
+1. **Move-First with per-stage checks (avoid zero-action turns)**: Place `robot.measure(...)` calls near the top of the cell so they prefetch concurrently while streaming. Check `Thing` validity with `t.found` (never access `t.ok` — `Thing` has `.found`, `.warning`, `.views`, `.center`, `.top`; only `Move` has `.ok`/`.reached` and `Grip` has `.holding`). Decouple pick and place checks: as soon as your immediate pick target has `t.found`, execute the safe approach/pick/lift in the SAME cell—even if the destination still needs a closer `robot.look()` afterward.
+2. **One cohesive sub-goal per concise cell**: Keep cells concise (~5–15 lines) and focused on one deterministic sub-goal guarded by proprioceptive checks (`m = robot.goto(...); if m.ok: ...; g = robot.gripper(...); if g.holding: ...`), rather than writing oversized 30-line multi-stage scripts or splitting single hops into separate turns. Prefer concise top-level statements (`;` or newlines) so earlier statements execute while later ones stream.
+3. **Verify tight or constrained contacts before committing**: Before engaging a tight/articulated contact or an unverified release, use `dry_run=True` to verify reachability and call `robot.look()` when geometry is uncertain (`t.warning` or `not t.found`). Keep approach orientation consistent across consecutive moves to conserve step budget and avoid costly unnecessary wrist flips.
+4. **Skip reflexive `look()`-only turns & follow runtime motion notes**: Call `robot.look()` intentionally (before unverified precision contact/release, on `not m.ok` / `not g.holding`, or to locate an unfound target)—not after clean, proprioceptively verified free-space moves. If a motion returns `BLOCKED` or `short of target`, inspect its `notes` and adjust clearance or approach angle rather than repeating the identical segment.
 """
 
 ROBODIVE_V2_PROMPT_ARM_B = """
 
-# Full-Duplex Streaming Execution Runtime (Fast Compound Cell Policy)
+# Full-Duplex Streaming Execution Runtime (Fast Move-First Policy)
 
-This runtime executes top-level Python statements incrementally as you stream them and prefetches perception queries concurrently with streaming. Every extra model reply adds several seconds of cloud latency, so pack complete, safely guarded sub-tasks into each cell whenever geometry is cleanly verified:
+This runtime executes top-level Python statements incrementally as you stream them and prefetches perception queries concurrently with streaming. Every extra reply adds several seconds of cloud latency, so keep each cell concise and productive:
 
-1. **Act on Turn 1 whenever targets are cleanly localized**: Put all initial `robot.measure(...)` calls at the very top of your first cell so they prefetch concurrently while streaming. Always guard `Thing` results with `t.found and not t.warning and len(t.views) >= 2` (never use `t.ok` — `Thing` has `.found`, `.warning`, `.views`, `.center`, `.top`; only `Move` has `.ok`/`.reached` and `Grip` has `.holding`). When the needed targets pass that clean multi-view check, IMMEDIATELY chain `approach -> descend -> gripper close -> if g.holding: lift -> transit above destination` in the SAME cell instead of ending Turn 1 after `measure()`/`print()`.
-2. **Never rush uncertain or constrained contacts**: If any target has `not t.found`, a `t.warning` (single-view rough estimate or partial occlusion), or requires tight/articulated contact alignment, stop after moving to a clear inspection vantage and call `robot.look()` to confirm exact 3D alignment before descending into contact.
-3. **Chain full pick-lift-transit phases into a single guarded cell**: Whenever target and destination coordinates are stored cleanly in Python variables, execute the entire deterministic pick-and-carry phase in one cell guarded by proprioceptive checks (`if m.ok: ...; g = robot.gripper(...); if g.holding: ...`), pausing for `robot.look()` only right before an unverified precision contact/release or upon any failed check (`not m.ok` / `not g.holding`).
-4. **Eliminate redundant turns and unnecessary wrist flips**: Never spend a reply solely to call `robot.look()` or `print(robot.state())` after a clean move, keep approach orientation consistent to conserve step budget, and prefer concise top-level statements (`;` or newlines) so earlier statements execute while later ones stream.
-5. **Runtime motion safeguards**: Pre-close target-shift checks and repeated corridor-obstruction advisories run automatically in the motion layer; if a motion returns `BLOCKED` or `short of target`, inspect its `notes` and adjust clearance or approach geometry rather than retrying the identical segment.
+1. **Move-First on Turn 1**: Place initial `robot.measure(...)` calls at the top of Turn 1 so they prefetch concurrently. Check `Thing` validity with `t.found` (never `t.ok`; only `Move` has `.ok`/`.reached` and `Grip` has `.holding`). As soon as the pick target has `t.found`, immediately chain `approach -> descend -> gripper close -> if g.holding: lift` (and transit above the destination if its coordinates are also `found` without warning) in the SAME cell—do not end Turn 1 after only printing coordinates.
+2. **Concise 1-subgoal cells with proprioceptive guards**: Keep cells concise (~5–15 lines) using top-level statements (`;` or newlines) guarded by `if m.ok:` and `if g.holding:`. If any check fails (`not m.ok` / `not g.holding`), stop immediately and call `robot.look()` to recover.
+3. **Protect tight contacts and releases**: For tight/articulated contact alignment or uncertain geometry (`not t.found` or strong `t.warning`), check reachability with `dry_run=True` and call `robot.look()` at a pre-contact vantage before descending or releasing. Keep wrist orientation consistent across hops to conserve step budget.
+4. **Skip redundant confirmation turns & read motion notes**: Never spend a reply solely to call `robot.look()` or `print(robot.state())` after a clean move. If a motion returns `BLOCKED` or `short of target`, read its `notes` and change clearance or approach geometry rather than retrying the identical segment.
 """
 
 ROBODIVE_V2_TWO_HANDS_API_NOTE = """
@@ -127,7 +136,9 @@ def build_robodive_v2_harness_addendum(
     if prof == "off":
         return ""
     parts: List[str] = []
-    if prof in ("arm_b", "arm_c", "w4b_fast"):
+    if prof == "w5_light":
+        parts.append(ROBODIVE_V2_PROMPT_W5_LIGHT)
+    elif prof in ("arm_b", "arm_c", "w4b_fast", "w5_fast"):
         parts.append(ROBODIVE_V2_PROMPT_ARM_B)
     else:
         parts.append(ROBODIVE_V2_PROMPT_ARM_A)
@@ -255,6 +266,58 @@ def build_k2_standby_messages_snapshot(
     return snap
 
 
+class LatestFrameHub:
+    """Doppio-inspired single-slot latest-frame & monotonic frame-sequence bus.
+
+    Maintains ONE authoritative monotonic `frame_seq` across StreamedCellExecutor (speculative
+    prefetch), DuplexDispatchInterceptor (`sync_settle_barrier` + `invalidate_before`), and
+    System-1 monitoring. Heartbeat ticks never advance `real_change_seq`.
+    """
+
+    def __init__(self, *, clock: Optional[Callable[[], float]] = None) -> None:
+        self._clock = clock
+        self._lock = threading.Lock()
+        self._frame_seq: int = 1
+        self._real_change_seq: int = 1
+        self._latest: FrameObsSnapshot = FrameObsSnapshot(
+            frame_id=1,
+            mono_ts=mono_now(clock),
+            sim_step=0,
+            generation=0,
+        )
+
+    def current_seq(self) -> int:
+        with self._lock:
+            return self._frame_seq
+
+    def latest_snapshot(self) -> FrameObsSnapshot:
+        with self._lock:
+            return self._latest
+
+    def advance_after_motion(self, *, sim_step: int = 0, generation: int = 0) -> int:
+        """Record motion end at the pre-advance `end_fid` and advance hub to `end_fid + 1`.
+
+        Returns `end_fid` so callers can call:
+          `safety.record_motion_completed(end_fid)`
+          `sys1_perception.invalidate_before(end_fid + 1)`
+        while all subsequent Turn-(t+1) prefetches immediately read `current_seq() == end_fid + 1`
+        (preventing post-motion Turn 2+ prefetches from being silently dropped!).
+        """
+        now = mono_now(self._clock)
+        with self._lock:
+            end_fid = self._frame_seq
+            next_fid = end_fid + 1
+            self._frame_seq = next_fid
+            self._real_change_seq = next_fid
+            self._latest = FrameObsSnapshot(
+                frame_id=next_fid,
+                mono_ts=now,
+                sim_step=int(sim_step),
+                generation=int(generation),
+            )
+            return end_fid
+
+
 @dataclass
 class StatementExecOutcome:
     """Outcome of running one streamed statement against a persistent REPL kernel."""
@@ -356,6 +419,7 @@ class DuplexDispatchInterceptor:
         sys1_perception: Optional[Sys1PerceptionProtocol] = None,
         get_current_fk: Optional[Callable[[], Mapping[str, Any]]] = None,
         get_latest_frame: Optional[Callable[[], Optional[FrameObsSnapshot]]] = None,
+        on_motion_completed_fid: Optional[Callable[[], int]] = None,
         settle_step_fn: Optional[Callable[[], Optional[FrameObsSnapshot]]] = None,
         on_async_cruise_enter: Optional[Callable[[str, tuple, dict], None]] = None,
         on_before_dispatch: Optional[Callable[[str, tuple, dict, bool], None]] = None,
@@ -371,6 +435,7 @@ class DuplexDispatchInterceptor:
         self.sys1_perception = sys1_perception
         self._get_current_fk = get_current_fk
         self._get_latest_frame = get_latest_frame
+        self._on_motion_completed_fid = on_motion_completed_fid
         self._settle_step_fn = settle_step_fn
         self._on_async_cruise_enter = on_async_cruise_enter
         self._on_before_dispatch = on_before_dispatch
@@ -511,8 +576,11 @@ class DuplexDispatchInterceptor:
                         if "short of target" in nl or "blocked" in nl or "jammed" in nl:
                             self.last_motion_clean = False
                             break
-            latest = self._get_latest_frame() if self._get_latest_frame is not None else None
-            end_fid = latest.frame_id if latest is not None else self._frame_counter
+            if self._on_motion_completed_fid is not None:
+                end_fid = int(self._on_motion_completed_fid())
+            else:
+                latest = self._get_latest_frame() if self._get_latest_frame is not None else None
+                end_fid = latest.frame_id if latest is not None else self._frame_counter
             self.safety.record_motion_completed(end_fid)
             if self.sys1_perception is not None:
                 self.sys1_perception.invalidate_before(end_fid + 1)
@@ -840,6 +908,7 @@ class DuplexEpisodeRunner:
         self.live_sys1_hook = live_sys1_hook
         self.live_sys0_hook = live_sys0_hook
         self.active_session: Any = None
+        self._active_frame_hub: Optional[LatestFrameHub] = None
         self._clock = clock
         self.safety = SafetyBoundaryController(config, clock=clock)
         self.last_record_dir: Optional[Path] = None
@@ -855,6 +924,11 @@ class DuplexEpisodeRunner:
             sys0=sys0_motion,
             clock=clock,
         )
+
+    @property
+    def current_frame_seq(self) -> int:
+        hub = self._active_frame_hub
+        return hub.current_seq() if hub is not None else 1
 
     def handle_disturbance(self, event: DisturbanceEvent) -> PreemptReceipt:
         """Route a pure-RGB `DisturbanceEvent` through `commit_lock` gate -> System-0 -> K=2 cancel."""
@@ -897,8 +971,24 @@ class DuplexEpisodeRunner:
 
         if receipt.accepted:
             self.tracker.record_preempt(reaction_ms=receipt.preempt_latency_ms, deferred_commit_lock=False)
-            if receipt.action_taken == "abort_replan":
-                self.double_buffer.invalidate_standby(f"preempt:{event.kind}")
+            if receipt.action_taken in ("abort_replan", "hot_swap"):
+                # Both abort_replan AND hot_swap alter target/terminal pose -> invalidate stale K=2!
+                self.double_buffer.invalidate_standby(f"preempt:{receipt.action_taken}:{event.kind}")
+                if self.live_sys1_hook is not None and hasattr(self.live_sys1_hook, "on_generation_change"):
+                    try:
+                        self.live_sys1_hook.on_generation_change(self.safety.generation)
+                    except Exception:
+                        pass
+                if self.live_sys0_hook is not None and hasattr(self.live_sys0_hook, "on_generation_change"):
+                    try:
+                        self.live_sys0_hook.on_generation_change(self.safety.generation)
+                    except Exception:
+                        pass
+                if self.sys1_verifier is not None and hasattr(self.sys1_verifier, "advance_generation"):
+                    try:
+                        self.sys1_verifier.advance_generation(self.safety.generation)
+                    except Exception:
+                        pass
         return receipt
 
     def run_hexashell_episode(
@@ -974,6 +1064,14 @@ class DuplexEpisodeRunner:
                     try:
                         with self.tracker.span("cloud_wait"):
                             reply = orig_ask(*a, **kw)
+                        if (
+                            self.cfg.preserve_reasoning_output
+                            and hasattr(ep.gateway, "record_assistant_output")
+                            and isinstance(getattr(reply, "raw_message", None), Mapping)
+                        ):
+                            raw_items = reply.raw_message.get("_responses_output")
+                            if isinstance(raw_items, list) and raw_items:
+                                ep.gateway.record_assistant_output(ep.turns, raw_items)
                         self.tracker.record_turn(1)
                         self.tracker.record_first_turn_ttft(getattr(reply, "seconds", None))
                         return reply
@@ -1003,6 +1101,8 @@ class DuplexEpisodeRunner:
         ep = Episode(session, settings, out_dir)
         orig_dispatch = session.dispatch
         adapter = StreamingGatewayAdapter(None, config=self.cfg, clock=self._clock)
+        frame_hub = LatestFrameHub(clock=self._clock)
+        self._active_frame_hub = frame_hub
         disturbance_seen_in_turn = [False]
         inflight_ctx: Dict[str, Any] = {
             "call_id": "call_inflight_k2",
@@ -1012,6 +1112,22 @@ class DuplexEpisodeRunner:
             "consecutive_k2_swaps": 0,
             "get_partial_stdout": lambda: "",
         }
+
+        def _get_tracked_3d_snapshot() -> Dict[str, Tuple[float, float, float]]:
+            hook = self.live_sys1_hook
+            if hook is None:
+                return {}
+            snap: Dict[str, Tuple[float, float, float]] = {}
+            try:
+                raw_targets = getattr(hook, "_measured_targets", None)
+                if isinstance(raw_targets, Mapping):
+                    for k, v in list(raw_targets.items()):
+                        c = v.get("center") if isinstance(v, Mapping) else getattr(v, "center", None)
+                        if isinstance(c, (list, tuple)) and len(c) >= 3:
+                            snap[str(k)] = (float(c[0]), float(c[1]), float(c[2]))
+            except Exception:
+                pass
+            return snap
 
         interceptor_ref: List[Optional[DuplexDispatchInterceptor]] = [None]
 
@@ -1102,7 +1218,26 @@ class DuplexEpisodeRunner:
             # Use end-of-cell terminal FK (e.g. post-lift pose in `descend -> close -> lift`) so
             # Commit-Time FK validation matches the final pose of multi-goto cells!
             term_fk = estimate_cell_terminal_fk(code_txt, dict(pred_fk))
-            est_rem_s = max(self.cfg.k2_min_remaining_s, float(kwargs.get("_est_duration_s", 2.0)))
+            # Mark variable/wrapper compound cells so Arrival Consistency Gate governs swap cleanly
+            literal_fk_check = estimate_cell_terminal_fk(code_txt, {})
+            if (not literal_fk_check or "at" not in literal_fk_check) and (
+                count_non_dry_run_gotos(code_txt) != 1 or interceptor.motion_goto_count > 1
+            ):
+                term_fk["approx_compound"] = True
+            # RTC-inspired adaptive motion estimate based on physical travel & observed rolling first_s
+            est_rem_s = float(kwargs.get("_est_duration_s", 0.0) or 0.0)
+            if est_rem_s <= 0.0:
+                cur_fk_now = _get_current_fk()
+                cur_at = cur_fk_now.get("at")
+                s_xyz = (
+                    (float(cur_at[0]), float(cur_at[1]), float(cur_at[2]))
+                    if isinstance(cur_at, (list, tuple)) and len(cur_at) >= 3
+                    else None
+                )
+                trav = estimate_cell_goto_travel_m(code_txt, s_xyz)
+                est_rem_s = max(self.cfg.k2_min_remaining_s, (trav / 0.14) if trav is not None else 2.0)
+            else:
+                est_rem_s = max(self.cfg.k2_min_remaining_s, est_rem_s)
             # Build 100% OpenAI-legal deep-copied snapshot (never mutates live ep.conv!)
             get_out_fn = inflight_ctx.get("get_partial_stdout")
             partial_out = str(get_out_fn() or "") if callable(get_out_fn) else ""
@@ -1159,6 +1294,7 @@ class DuplexEpisodeRunner:
                 planner_fn=_standby_planner,
                 messages_snapshot=snap_msgs,
                 predicted_start_fk=term_fk,
+                tracked_3d_snapshot=_get_tracked_3d_snapshot(),
                 remaining_est_s=est_rem_s,
                 progress_frac=max(self.cfg.k2_min_progress_frac, 0.25),
                 has_pending_barrier=interceptor.saw_post_motion_barrier_in_cell,
@@ -1223,18 +1359,21 @@ class DuplexEpisodeRunner:
             if not literal_term_fk or "at" not in literal_term_fk:
                 return
             term_fk = estimate_cell_terminal_fk(code_txt, cur_fk)
-            # Avoid negative-EV K=2 on tiny `<12cm` non-holding pre-grasp adjustment hops
+            # Avoid negative-EV K=2 on tiny pre-grasp hops (<20cm / <1.8s RTC floor) AND eliminate
+            # the K=2 Split-Turn Tax (#233): when already holding=True on a short carry move (<45cm),
+            # K=2 cannot legally include `gripper('open')` and would split a 1-turn place into 2 turns!
             holding_now = bool(cur_fk.get("holding", False))
-            if not has_grip_close and not holding_now and code_has_post_motion_barrier(code_txt):
-                travel_m = estimate_cell_goto_travel_m(code_txt, start_xyz)
-                if travel_m is not None and travel_m < 0.12:
+            travel_m = estimate_cell_goto_travel_m(code_txt, start_xyz)
+            if holding_now and not has_grip_close:
+                if travel_m is None or travel_m < 0.45:
                     return
-            _launch_k2_if_clear("cell_start_motion", (), {"_est_duration_s": 2.5}, term_fk)
+            if not has_grip_close and code_has_post_motion_barrier(code_txt):
+                if travel_m is not None and travel_m < 0.20:
+                    return
+            _launch_k2_if_clear("cell_start_motion", (), {"_est_duration_s": max(2.0, (travel_m / 0.14) if travel_m else 2.5)}, term_fk)
 
         def _on_async_cruise(name: str, args: tuple, kwargs: dict) -> None:
             if not self.cfg.enable_k2_double_buffer or ep.conv is None:
-                return
-            if self.double_buffer.has_standby_or_inflight:
                 return
             pred_fk = self._estimate_target_fk(name, args, kwargs)
             if not pred_fk:
@@ -1242,6 +1381,30 @@ class DuplexEpisodeRunner:
             code_txt = str(inflight_ctx.get("code") or "")
             if _k2_blocked_by_code(code_txt):
                 return
+            # Risk R1 fix (#213): if an earlier goto/wrapper (`def go(p): ...`) already launched K=2
+            # with a different predicted terminal pose (> k2_fk_pos_tol_m), immediately supersede it
+            # with the new goto's exact evaluated target pose instead of letting it fail fk_pos_drift!
+            if self.double_buffer.has_standby_or_inflight:
+                prev_fk = self.double_buffer.inflight_predicted_fk()
+                prev_at = prev_fk.get("at") if isinstance(prev_fk, Mapping) else None
+                new_at = pred_fk.get("at")
+                if (
+                    isinstance(prev_at, (list, tuple))
+                    and len(prev_at) >= 3
+                    and isinstance(new_at, (list, tuple))
+                    and len(new_at) >= 3
+                ):
+                    drift = (
+                        (float(prev_at[0]) - float(new_at[0])) ** 2
+                        + (float(prev_at[1]) - float(new_at[1])) ** 2
+                        + (float(prev_at[2]) - float(new_at[2])) ** 2
+                    ) ** 0.5
+                    if drift > self.cfg.k2_fk_pos_tol_m:
+                        self.double_buffer.invalidate_standby("superseded_by_later_goto")
+                    else:
+                        return
+                else:
+                    return
             if not bool(inflight_ctx.get("stream_done", True)):
                 # Defer K=2 until the rest of this cell's code finishes streaming (typically <0.3s)
                 # so trailing `; robot.look(...)` / `measure(...)` suppresses wasted cloud launches!
@@ -1253,20 +1416,31 @@ class DuplexEpisodeRunner:
             total_gotos = count_non_dry_run_gotos(code_txt)
             if (not literal_fk or "at" not in literal_fk) and total_gotos > 1 and interceptor.motion_goto_count < total_gotos:
                 return
-            # Skip tiny `<12cm` non-holding pre-grasp adjustment hops when cell ends with `look()`
+            # Skip tiny `<20cm` (<1.8s RTC floor) non-grasp hops AND eliminate K=2 Split-Turn Tax (#233)
+            # when already holding=True on a short carry-to-place move (<45cm)!
             has_grip_close = "gripper(" in code_txt and ("'close'" in code_txt or '"close"' in code_txt)
+            cur_fk = _get_current_fk()
+            holding_now = bool(cur_fk.get("holding", False))
+            cur_at = cur_fk.get("at")
+            start_xyz = (
+                (float(cur_at[0]), float(cur_at[1]), float(cur_at[2]))
+                if isinstance(cur_at, (list, tuple)) and len(cur_at) >= 3
+                else None
+            )
+            travel_m = estimate_cell_goto_travel_m(code_txt, start_xyz)
+            if travel_m is None and start_xyz is not None and isinstance(pred_fk.get("at"), (list, tuple)) and len(pred_fk["at"]) >= 3:
+                pa = pred_fk["at"]
+                travel_m = (
+                    (float(pa[0]) - start_xyz[0]) ** 2
+                    + (float(pa[1]) - start_xyz[1]) ** 2
+                    + (float(pa[2]) - start_xyz[2]) ** 2
+                ) ** 0.5
+            if holding_now and not has_grip_close:
+                if travel_m is None or travel_m < 0.45:
+                    return
             if not has_grip_close and code_has_post_motion_barrier(code_txt):
-                cur_fk = _get_current_fk()
-                if not bool(cur_fk.get("holding", False)):
-                    cur_at = cur_fk.get("at")
-                    start_xyz = (
-                        (float(cur_at[0]), float(cur_at[1]), float(cur_at[2]))
-                        if isinstance(cur_at, (list, tuple)) and len(cur_at) >= 3
-                        else None
-                    )
-                    travel_m = estimate_cell_goto_travel_m(code_txt, start_xyz)
-                    if travel_m is not None and travel_m < 0.12:
-                        return
+                if travel_m is not None and travel_m < 0.20:
+                    return
             _launch_k2_if_clear(name, args, kwargs, pred_fk)
 
         inflight_ctx["launch_k2_if_clear"] = _launch_k2_if_clear
@@ -1328,6 +1502,11 @@ class DuplexEpisodeRunner:
             tracker=self.tracker,
             sys1_perception=self.sys1_perception,
             get_current_fk=_get_current_fk,
+            get_latest_frame=frame_hub.latest_snapshot,
+            on_motion_completed_fid=lambda: frame_hub.advance_after_motion(
+                sim_step=int(session.step or 0),
+                generation=self.safety.generation,
+            ),
             on_async_cruise_enter=_on_async_cruise,
             on_before_dispatch=_on_before_disp,
             on_after_dispatch=_on_after_disp,
@@ -1341,6 +1520,7 @@ class DuplexEpisodeRunner:
         try:
             ep._setup()
             self._maybe_append_streaming_harness_note(ep)
+            self._maybe_apply_hysteresis_vision_window(ep)
             self._maybe_wrap_responses_gateway(ep)
             adapter.gateway = ep.gateway
             # Bind live HexaShell dispatch to perception prefetcher once session.open() has run
@@ -1355,6 +1535,8 @@ class DuplexEpisodeRunner:
                 disturbance_seen_in_turn,
                 dispatch_lock,
                 inflight_ctx,
+                frame_hub=frame_hub,
+                get_tracked_3d=_get_tracked_3d_snapshot,
             )
         except ComplianceError:
             raise
@@ -1364,6 +1546,7 @@ class DuplexEpisodeRunner:
             ep.rec.event({"kind": "error", "traceback": traceback.format_exc()})
         finally:
             self.active_session = None
+            self._active_frame_hub = None
             self.double_buffer.close()
             ep._wrap_up()
             session.dispatch = orig_dispatch
@@ -1417,6 +1600,40 @@ class DuplexEpisodeRunner:
         except Exception:
             pass
 
+    def _maybe_apply_hysteresis_vision_window(self, ep: Any) -> None:
+        """Apply append-only HysteresisVisionWindow (pins Turn-0, trims in batches at high-water mark).
+
+        Strictly `robodive_v2`-only when caller did not supply explicit `images_max_cap`/`images_low_cap`.
+        Keyed solely on runtime `two_hands` capability (zero benchmark names):
+        - single-arm: `14 -> 4`
+        - dual-arm (`two_hands=True`): `36 -> 16`
+        """
+        if (
+            self.cfg.mode != "robodive_v2"
+            or not self.cfg.enable_hysteresis_vision_window
+            or self.cfg.images_max_cap is not None
+            or self.cfg.images_low_cap is not None
+            or ep.conv is None
+        ):
+            return
+        two_hands = bool(getattr(ep.s, "two_hands", False)) or (
+            "both_proxy" in str(getattr(getattr(ep, "session", None), "proxy", ""))
+        )
+        hi, lo = (36, 16) if two_hands else (14, 4)
+        ep.conv.images_max = min(int(getattr(ep.conv, "images_max", hi)), hi)
+        ep.conv.images_low = min(int(getattr(ep.conv, "images_low", lo)), lo, ep.conv.images_max)
+        try:
+            ep.rec.event(
+                {
+                    "kind": "robodive_v2_hysteresis_vision_window",
+                    "images_max": ep.conv.images_max,
+                    "images_low": ep.conv.images_low,
+                    "two_hands": two_hands,
+                }
+            )
+        except Exception:
+            pass
+
     def _maybe_wrap_responses_gateway(self, ep: Any) -> None:
         """Swap HexaShell's Chat Completions Gateway to `/v1/responses` when explicitly configured."""
         if (
@@ -1432,7 +1649,10 @@ class DuplexEpisodeRunner:
         use_cache_key = bool(self.cfg.enable_prompt_cache_key)
         cache_key = f"robodive-{uuid.uuid4().hex[:20]}" if use_cache_key else None
         ep.gateway = ResponsesApiGateway.from_hexashell_gateway(
-            old_gw, log=ep.rec.event, prompt_cache_key=cache_key
+            old_gw,
+            log=ep.rec.event,
+            prompt_cache_key=cache_key,
+            preserve_reasoning_output=bool(self.cfg.preserve_reasoning_output),
         )
         try:
             old_gw.close()
@@ -1443,23 +1663,41 @@ class DuplexEpisodeRunner:
     def _estimate_target_fk(name: str, args: tuple, kwargs: dict) -> Dict[str, Any]:
         op = str(name or "").strip().lower()
         if op == "both":
+            arms_out: Dict[str, Dict[str, Any]] = {}
+            first_at: Optional[Tuple[float, float, float]] = None
+            first_arm: Optional[str] = None
             for arm_k in ("right", "left"):
                 spec = kwargs.get(arm_k)
                 if isinstance(spec, Mapping):
                     xyz = spec.get("xyz")
                     if isinstance(xyz, (list, tuple)) and len(xyz) >= 3:
-                        return {"at": (float(xyz[0]), float(xyz[1]), float(xyz[2])), "arm": arm_k}
+                        pt = (float(xyz[0]), float(xyz[1]), float(xyz[2]))
+                        arms_out[arm_k] = {"at": pt}
+                        if first_at is None:
+                            first_at = pt
+                            first_arm = arm_k
+            if arms_out and first_at is not None and first_arm is not None:
+                return {"at": first_at, "arm": first_arm, "arms": arms_out}
+            # Relative `by=` / `hand_by=` bimanual move: allow Arrival Consistency Gate validation
+            if any(isinstance(kwargs.get(ak), Mapping) for ak in ("left", "right")):
+                return {"approx_compound": True, "arm": "bimanual"}
             return {}
         if op != "goto":
             return {}
+        arm_name: Optional[str] = None
         xyz = kwargs.get("xyz")
-        if xyz is None:
-            if len(args) >= 2 and isinstance(args[0], str) and args[1] is not None:
+        if len(args) >= 2 and isinstance(args[0], str):
+            arm_name = args[0].strip().lower()
+            if xyz is None and args[1] is not None:
                 xyz = args[1]
-            elif len(args) >= 1 and not isinstance(args[0], str) and args[0] is not None:
-                xyz = args[0]
+        elif len(args) >= 1 and not isinstance(args[0], str) and args[0] is not None and xyz is None:
+            xyz = args[0]
+        if arm_name is None and isinstance(kwargs.get("arm"), str):
+            arm_name = kwargs["arm"].strip().lower()
         if isinstance(xyz, (list, tuple)) and len(xyz) >= 3:
             out: Dict[str, Any] = {"at": (float(xyz[0]), float(xyz[1]), float(xyz[2]))}
+            if arm_name in ("left", "right"):
+                out["arm"] = arm_name
             if all(kwargs.get(k) is not None for k in ("pitch", "yaw", "roll")):
                 out["angles"] = (float(kwargs["pitch"]), float(kwargs["yaw"]), float(kwargs["roll"]))
             return out
@@ -1475,6 +1713,8 @@ class DuplexEpisodeRunner:
         disturbance_seen_in_turn: List[bool],
         dispatch_lock: threading.RLock,
         inflight_ctx: Dict[str, Any],
+        frame_hub: Optional[LatestFrameHub] = None,
+        get_tracked_3d: Optional[Callable[[], Dict[str, Tuple[float, float, float]]]] = None,
     ) -> None:
         """Full-duplex streaming loop preserving HexaShell's exact Conversation & Verdict semantics."""
         from hexashell.runtime.llm import GatewayError
@@ -1513,6 +1753,21 @@ class DuplexEpisodeRunner:
             disturbance_seen_in_turn[0] = False
             turn_had_error = False
             turn_note_changed = False
+            if self.live_sys1_hook is not None and hasattr(self.live_sys1_hook, "on_generation_change"):
+                try:
+                    self.live_sys1_hook.on_generation_change(self.safety.generation, turn_id=ep.turns)
+                except Exception:
+                    pass
+            if self.live_sys0_hook is not None and hasattr(self.live_sys0_hook, "on_generation_change"):
+                try:
+                    self.live_sys0_hook.on_generation_change(self.safety.generation)
+                except Exception:
+                    pass
+            if self.sys1_verifier is not None and hasattr(self.sys1_verifier, "advance_generation"):
+                try:
+                    self.sys1_verifier.advance_generation(self.safety.generation, turn_id=ep.turns)
+                except Exception:
+                    pass
             if (
                 self.live_sys1_hook is not None
                 and hasattr(self.live_sys1_hook, "capture_cell_before_frame")
@@ -1535,6 +1790,14 @@ class DuplexEpisodeRunner:
                 inflight_ctx["consecutive_k2_swaps"] = int(inflight_ctx.get("consecutive_k2_swaps", 0)) + 1
                 ep.turns += 1
                 self.tracker.record_turn(1)
+                if (
+                    self.cfg.preserve_reasoning_output
+                    and hasattr(ep.gateway, "record_assistant_output")
+                    and isinstance(getattr(reply, "raw_message", None), Mapping)
+                ):
+                    raw_items = reply.raw_message.get("_responses_output")
+                    if isinstance(raw_items, list) and raw_items:
+                        ep.gateway.record_assistant_output(ep.turns - 1, raw_items)
                 for k in ep.tokens:
                     ep.tokens[k] += reply.usage.get(k, 0)
                 calls = [ep._normalise(c, i) for i, c in enumerate(reply.calls)]
@@ -1564,7 +1827,76 @@ class DuplexEpisodeRunner:
                 if callable(cell_start_fn):
                     cell_start_fn(cand_used.code)
                 for call in calls:
-                    ep.conv.tool(call["id"], ep._answer(call))
+                    fn = call.get("function") or {}
+                    if fn.get("name") == "python":
+                        # Wave-5 (Doppio V3 fix): execute K=2 committed standby through
+                        # StreamedCellExecutor so ExecutedStatementLedger tracks every statement
+                        # cleanly if interrupted mid-cell!
+                        try:
+                            k2_code = str(json.loads(fn.get("arguments") or "{}").get("code") or "")
+                        except Exception:
+                            k2_code = cand_used.code
+                        ep.cells += 1
+                        cid = ep.cells
+                        ex_k2 = StreamedCellExecutor(
+                            cell_id=cid,
+                            run_statement=lambda code: self._run_kernel_stmt(ep.kernel, code),
+                            config=self.cfg,
+                            safety=self.safety,
+                            tracker=self.tracker,
+                            sys1_perception=self.sys1_perception,
+                            get_frame_id=(frame_hub.current_seq if frame_hub is not None else (lambda: 1)),
+                            get_sim_step=lambda: ep.session.step,
+                            clock=self._clock,
+                        )
+                        ex_k2.start()
+                        inflight_ctx["get_partial_stdout"] = lambda _ex=ex_k2: _ex.current_output
+                        before_step = ep.session.step
+                        ex_k2.on_arg_delta(json.dumps({"code": k2_code}, ensure_ascii=False))
+                        outcome, ledger = ex_k2.finish_stream(mono_now(self._clock))
+                        for c_rec in outcome.calls:
+                            ep.robot_calls[c_rec["name"]] = ep.robot_calls.get(c_rec["name"], 0) + 1
+                        text = outcome.output
+                        if outcome.error:
+                            turn_had_error = True
+                            text = (text.rstrip("\n") + "\n" if text.strip() else "") + outcome.error
+                        if ledger.interrupted_reason:
+                            text = (text.rstrip("\n") + "\n" if text.strip() else "") + ledger.format_for_system2()
+                        text = text.strip("\n") or "(no output)"
+                        after = ep.session.step
+                        status = [
+                            f"step {after} of {ep.session.step_limit}" if after is not None else "",
+                            f"reply {ep.turns} of {s.max_turns}",
+                        ]
+                        text += "\n— " + " · ".join(x for x in status if x)
+                        note = ep.session.cell_note()
+                        if note:
+                            turn_note_changed = True
+                            text += "\n" + note
+                            ep.rec.event({"kind": "cell_note", "cell": cid, "text": note})
+                            self.double_buffer.invalidate_standby("dynamic_instruction_changed")
+                        if outcome.stopped or ep.session.over:
+                            text += "\n" + ep._over_text()
+                        ep.rec.cell(
+                            cid,
+                            k2_code,
+                            {
+                                "output": outcome.output,
+                                "error": outcome.error,
+                                "stopped": outcome.stopped,
+                                "restarted": outcome.restarted,
+                                "seconds": round(outcome.elapsed_s, 2),
+                                "calls": outcome.calls,
+                                "step_before": before_step,
+                                "step_after": after,
+                                "turn": ep.turns,
+                                "streamed_ast": True,
+                                "k2_standby_exec": True,
+                            },
+                        )
+                        ep.conv.tool(call["id"], text)
+                    else:
+                        ep.conv.tool(call["id"], ep._answer(call))
             else:
                 # Stream live SSE turn with statement-level AST dispatch & speculative SAM 3 prefetch
                 inflight_ctx["consecutive_k2_swaps"] = 0
@@ -1595,6 +1927,7 @@ class DuplexEpisodeRunner:
                                 safety=self.safety,
                                 tracker=self.tracker,
                                 sys1_perception=self.sys1_perception,
+                                get_frame_id=(frame_hub.current_seq if frame_hub is not None else (lambda: 1)),
                                 get_sim_step=lambda: ep.session.step,
                                 on_before_exec=_pause_ticker_before_exec,
                                 clock=self._clock,
@@ -1673,6 +2006,14 @@ class DuplexEpisodeRunner:
                         cell_start_fn(str(inflight_ctx.get("code") or ""))
                 ep.turns += 1
                 self.tracker.record_turn(1)
+                if (
+                    self.cfg.preserve_reasoning_output
+                    and hasattr(ep.gateway, "record_assistant_output")
+                    and isinstance(getattr(reply, "raw_message", None), Mapping)
+                ):
+                    raw_items = reply.raw_message.get("_responses_output")
+                    if isinstance(raw_items, list) and raw_items:
+                        ep.gateway.record_assistant_output(ep.turns - 1, raw_items)
                 for k in ep.tokens:
                     ep.tokens[k] += reply.usage.get(k, 0)
                 calls = [ep._normalise(c, i) for i, c in enumerate(reply.calls)]
@@ -1816,7 +2157,21 @@ class DuplexEpisodeRunner:
                             scene_changed_outside_robot = False
                             scene_change_reason = "error"
 
-                    # Wave-4 Deterministic Layer-0 Proprioceptive + Pure-RGB FrameValidity + SceneChange Gate (0–1ms!):
+                    # Wave-5 Doppio asymmetric JEV aim-advisory check (0ms non-blocking poll when --enable-jev):
+                    # NEVER overrides proprioceptive success or halts motion; only cancels optimistic K=2
+                    # if calibrated target_detail (0% FPR @ <=0.10) flagged aim mismatch.
+                    aim_diverged = False
+                    if (
+                        self.cfg.enable_sys1_jev_verify
+                        and self.live_sys1_hook is not None
+                        and hasattr(self.live_sys1_hook, "poll_async_aim_advisory")
+                    ):
+                        try:
+                            aim_diverged, _aim_v = self.live_sys1_hook.poll_async_aim_advisory(timeout_s=0.0)
+                        except Exception:
+                            aim_diverged = False
+
+                    # Wave-5 Deterministic Arrival Consistency + Pure-RGB FrameValidity + SceneChange Gate (0–1ms!):
                     # - Type E-place (`gripper('open')` / `grip='open'`): NEVER optimistic swap.
                     # - Type E-grasp (`gripper('close')`): requires `holding_now is True` + clean motion + valid RGB + no scene change.
                     # - Type D (`motion_verify`): requires clean motion (`reached`, `!blocked`, `!dropped`) + valid RGB + no scene change.
@@ -1830,6 +2185,8 @@ class DuplexEpisodeRunner:
                         proprio_reason = "frame_validity_gate_failed"
                     elif scene_changed_outside_robot:
                         proprio_reason = scene_change_reason or "scene_changed_outside_robot"
+                    elif aim_diverged:
+                        proprio_reason = "sys1_aim_advisory_diverged"
                     elif has_grip_close and holding_now is not True:
                         proprio_reason = f"grasp_not_holding(holding={holding_now})"
                     else:
@@ -1903,12 +2260,29 @@ class DuplexEpisodeRunner:
                     if proprio_ok:
                         effective_barrier = False
 
+                # Wave-5 Arrival Consistency Gate (#221/#223): when proprioceptive Arrival Consistency
+                # passed cleanly (0 errors, every motion reached=True & !blocked & !dropped, valid RGB,
+                # no scene change, holding confirmed) on a multi-goto / variable / relative compound cell,
+                # pass `arrival_consistency_ok=True` so wrapper helpers (`def go(p): ...`) and `both(by=...)`
+                # are not falsely rejected by static-AST FK drift!
+                arrival_ok = (
+                    (not turn_had_error)
+                    and (not turn_note_changed)
+                    and (not disturbance_seen_in_turn[0])
+                    and interceptor.saw_motion_in_cell
+                    and (not interceptor.saw_post_motion_measure_in_cell)
+                    and interceptor.last_motion_clean
+                    and interceptor.last_frame_valid
+                    and (not effective_barrier)
+                )
                 swap = self.double_buffer.await_and_validate_swap(
                     cur_fk_now,
                     cell_ok=not turn_had_error,
                     instruction_changed=turn_note_changed,
+                    tracked_3d_now=(get_tracked_3d() if callable(get_tracked_3d) else None),
                     has_disturbance=disturbance_seen_in_turn[0],
                     has_settle_barrier=effective_barrier,
+                    arrival_consistency_ok=arrival_ok,
                 )
                 ep.rec.event(
                     {
@@ -1946,6 +2320,7 @@ class DuplexEpisodeRunner:
                 res = json.loads(res_path.read_text(encoding="utf-8"))
                 res["robodive_mode"] = bdict["mode"]
                 res["clock_mode"] = bdict["clock_mode"]
+                res["preserve_reasoning_output"] = bool(self.cfg.preserve_reasoning_output)
                 if self.cfg.eval_tier_tag:
                     res["eval_tier_tag"] = self.cfg.eval_tier_tag
                 if self.cfg.dev_proxy_only:

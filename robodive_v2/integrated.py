@@ -122,8 +122,10 @@ class IntegratedConfig:
     enable_k2_double_buffer: bool = True
     enable_commit_lock_barrier: bool = True
     enable_compound_cell_prompt: bool = True
-    prompt_profile: PromptProfile = "arm_a"
+    enable_hysteresis_vision_window: bool = True
+    prompt_profile: PromptProfile = "w5_safe"
     enable_prompt_cache_key: bool = False
+    preserve_reasoning_output: bool = False
 
     # Independent System-1 / Perception ablation switches (advanced JEV OFF by default!)
     enable_sys1_jev_verify: bool = False
@@ -172,8 +174,10 @@ class IntegratedConfig:
             enable_sys0_midmotion_preempt=is_v2 and self.enable_sys0_midmotion_preempt,
             enable_commit_lock_barrier=is_v2 and self.enable_commit_lock_barrier,
             enable_compound_cell_prompt=is_v2 and self.enable_compound_cell_prompt,
+            enable_hysteresis_vision_window=is_v2 and self.enable_hysteresis_vision_window,
             prompt_profile=self.prompt_profile if is_v2 else "off",
             enable_prompt_cache_key=bool(self.enable_prompt_cache_key),
+            preserve_reasoning_output=bool(self.preserve_reasoning_output),
             pinned_model=self.pinned_model,
             pinned_reasoning_effort=eff,
             allow_effort_downgrade=self.dev_proxy_only,
@@ -247,8 +251,10 @@ class IntegratedConfig:
                 "k2_double_buffer": self.enable_k2_double_buffer,
                 "commit_lock_barrier": self.enable_commit_lock_barrier,
                 "compound_cell_prompt": self.enable_compound_cell_prompt,
+                "hysteresis_vision_window": self.enable_hysteresis_vision_window,
                 "prompt_profile": self.prompt_profile if self.mode == "robodive_v2" else "off",
                 "prompt_cache_key": bool(self.enable_prompt_cache_key),
+                "preserve_reasoning_output": bool(self.preserve_reasoning_output),
                 "sys1_jev_verify": self.enable_sys1_jev_verify,
                 "sys1_motion_monitor": self.enable_sys1_motion_monitor,
                 "t3j_triangulation": self.enable_t3j_triangulation,
@@ -649,6 +655,8 @@ class RoboDiveV2Runtime:
             is_commit_locked_fn=lambda: self.runner.safety.is_commit_locked,
             consume_pending_receipt_fn=self._consume_pending_live_receipt,
             is_tracking_armed_fn=self.live_sys1_hook.has_active_track,
+            get_frame_id_fn=lambda: self.runner.current_frame_seq,
+            get_support_surface_z_fn=self.live_sys1_hook.get_nearest_cached_top_z,
         )
 
         self.runner = DuplexEpisodeRunner(
@@ -991,13 +999,19 @@ def build_arg_parser() -> argparse.ArgumentParser:
     ap.add_argument("--disable-prefetch", action="store_true")
     ap.add_argument("--disable-k2", action="store_true")
     ap.add_argument("--disable-compound-prompt", action="store_true")
+    ap.add_argument("--disable-hysteresis-window", action="store_true")
     ap.add_argument(
         "--prompt-profile",
-        default="w4b_safe",
-        choices=("off", "arm_a", "arm_b", "arm_c", "w4b_safe", "w4b_fast"),
+        default="w5_med",
+        choices=("off", "arm_a", "arm_b", "arm_c", "w4b_safe", "w4b_fast", "w5_light", "w5_med", "w5_safe", "w5_fast"),
         help="Static RoboDive v2 streaming execution harness profile (ignored in sync_baseline)",
     )
     ap.add_argument("--enable-prompt-cache-key", action="store_true")
+    ap.add_argument(
+        "--preserve-reasoning-output",
+        action="store_true",
+        help="Symmetric Responses API flag: include reasoning.encrypted_content & replay verbatim response.output (must match across baseline & v2)",
+    )
     ap.add_argument("--enable-jev", action="store_true")
     ap.add_argument("--disable-preempt", action="store_true")
     ap.add_argument("--enable-t3j", action="store_true")
@@ -1022,8 +1036,10 @@ def config_from_args(args: argparse.Namespace) -> IntegratedConfig:
         enable_speculative_prefetch=not args.disable_prefetch,
         enable_k2_double_buffer=not args.disable_k2,
         enable_compound_cell_prompt=(not args.disable_compound_prompt) and (args.prompt_profile != "off"),
+        enable_hysteresis_vision_window=not args.disable_hysteresis_window,
         prompt_profile=args.prompt_profile,
         enable_prompt_cache_key=bool(args.enable_prompt_cache_key),
+        preserve_reasoning_output=bool(args.preserve_reasoning_output),
         enable_sys1_jev_verify=bool(args.enable_jev),
         enable_sys0_midmotion_preempt=not args.disable_preempt,
         enable_t3j_triangulation=bool(args.enable_t3j),

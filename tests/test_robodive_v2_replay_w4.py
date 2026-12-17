@@ -341,6 +341,7 @@ def test_wave4b_k2_irreversible_release_ban_and_prompt_profiles(tmp_path: Path) 
     from robodive_v2.duplex.engine import (
         ROBODIVE_V2_PROMPT_ARM_A,
         ROBODIVE_V2_PROMPT_ARM_B,
+        ROBODIVE_V2_PROMPT_W5_LIGHT,
         ROBODIVE_V2_TWO_HANDS_API_NOTE,
         build_robodive_v2_harness_addendum,
     )
@@ -413,6 +414,7 @@ def test_wave4b_k2_irreversible_release_ban_and_prompt_profiles(tmp_path: Path) 
         "cheese", "box", "doll", "cup", "bottle", "stove", "microwave", "cabinet",
     ]
     for name, txt in (
+        ("w5_light", ROBODIVE_V2_PROMPT_W5_LIGHT),
         ("arm_a", ROBODIVE_V2_PROMPT_ARM_A),
         ("arm_b", ROBODIVE_V2_PROMPT_ARM_B),
         ("two_hands", ROBODIVE_V2_TWO_HANDS_API_NOTE),
@@ -423,15 +425,17 @@ def test_wave4b_k2_irreversible_release_ban_and_prompt_profiles(tmp_path: Path) 
 
     assert build_robodive_v2_harness_addendum(prompt_profile="off", enable_compound_cell_prompt=True, two_hands=True) == ""
     assert build_robodive_v2_harness_addendum(prompt_profile="arm_a", enable_compound_cell_prompt=False, two_hands=True) == ""
-    a_single = build_robodive_v2_harness_addendum(prompt_profile="w4b_safe", enable_compound_cell_prompt=True, two_hands=False)
-    b_dual = build_robodive_v2_harness_addendum(prompt_profile="w4b_fast", enable_compound_cell_prompt=True, two_hands=True)
+    a_single = build_robodive_v2_harness_addendum(prompt_profile="w5_safe", enable_compound_cell_prompt=True, two_hands=False)
+    b_dual = build_robodive_v2_harness_addendum(prompt_profile="w5_fast", enable_compound_cell_prompt=True, two_hands=True)
     assert "robot.both(" not in a_single
     assert "robot.both(" in b_dual
     assert "Turn 1" in b_dual
-    # Regression for #200 Bug #1: never teach hallucinated `target.ok`; teach real `Thing.found/.warning/.views`!
+    # Regression for #200 Bug #1 & #220/#225: never teach `target.ok` or all-or-nothing `len(t.views) >= 2`;
+    # teach exact `t.found`, `Move-First`, and `dry_run=True`!
     assert "target.ok" not in a_single and "target.ok" not in b_dual
-    assert "t.found and not t.warning and len(t.views) >= 2" in a_single
-    assert "t.found and not t.warning and len(t.views) >= 2" in b_dual
+    assert "len(t.views) >= 2" not in a_single and "len(t.views) >= 2" not in b_dual
+    assert "t.found" in a_single and "dry_run=True" in a_single
+    assert "t.found" in b_dual and "dry_run=True" in b_dual
 
     # 4) sync_baseline NEVER mutates system prompt; robodive_v2 appends statically once
     class _FakeConv:
@@ -498,5 +502,154 @@ def test_wave4b_k2_irreversible_release_ban_and_prompt_profiles(tmp_path: Path) 
     )
     assert config_from_args(ns_safe).to_duplex_config().enable_prompt_cache_key is False
     assert config_from_args(ns_fast).to_duplex_config().prompt_profile == "w4b_fast"
+
+
+def test_wave5_doppio_frame_hub_bimanual_fk_arrival_gate_and_reasoning_replay(tmp_path: Path) -> None:
+    """Verify all Wave-5 (#214/#221/#223/#224) fixes: Turn-2+ prefetch, hot_swap K=2 cancel,
+    bimanual matching-arm FK, Arrival Consistency Gate, HysteresisVisionWindow, and symmetric reasoning replay.
+    """
+    from robodive_v2.duplex.contracts import DisturbanceEvent, DryRunReport
+    from robodive_v2.duplex.double_buffer import DoubleBufferCoordinator, StandbyCandidate, _fk_within_tolerance
+    from robodive_v2.duplex.engine import DuplexEpisodeRunner, LatestFrameHub
+    from robodive_v2.duplex.latency_tracker import LatencyBreakdownTracker
+    from robodive_v2.duplex.responses_gateway import ResponsesApiGateway
+    from robodive_v2.duplex.safety_boundary import SafetyBoundaryController
+    from robodive_v2.duplex.stream_ast import count_non_dry_run_gotos
+    from robodive_v2.duplex.streaming_gateway import StreamingReply
+    from robodive_v2.perception.thing_cache import PrefetchRequest as PercReq, SpeculativePerceptionPrefetcher
+
+    # 1) LatestFrameHub keeps Turn-2+ speculative SAM 3 prefetches alive after motion invalidation!
+    hub = LatestFrameHub()
+    pf = SpeculativePerceptionPrefetcher(worker_fn=lambda r: ({"ok": r.query}, 0.01))
+    try:
+        assert hub.current_seq() == 1
+        assert pf.prefetch_perception(PercReq(req_id="t1", query="obj_a", op_kind="measure", frame_id=hub.current_seq(), mono_ts=time.monotonic())) is True
+        end_fid = hub.advance_after_motion(sim_step=30, generation=1)
+        pf.invalidate_before(end_fid + 1)
+        assert end_fid == 1 and hub.current_seq() == 2
+        # Turn-2 prefetch MUST NOT be silently dropped (was frame_id=0 < 2 before Wave-5!)
+        assert pf.prefetch_perception(PercReq(req_id="t2", query="obj_b", op_kind="measure", frame_id=hub.current_seq(), mono_ts=time.monotonic())) is True
+        res_t2 = pf.consume_prefetched("obj_b", min_frame_id=2, op_kind="measure", timeout_s=1.0)
+        assert res_t2 == ({"ok": "obj_b"}, 0.01)
+    finally:
+        pf.close()
+
+    # 2) Wrapper-aware `count_non_dry_run_gotos` catches `def go(p): return robot.goto(p); go(p1); go(p2)`
+    wrap_code = "def go(p):\n    return robot.goto(p)\ngo(p1)\ngo(p2)\n"
+    assert count_non_dry_run_gotos(wrap_code) == 2
+
+    # 3) Bimanual matching-arm FK check compares right-to-right (NOT right-to-left!)
+    pred_r = {"at": (0.24, -0.10, 0.88), "arm": "right"}
+    act_both = {
+        "at": (-0.22, -0.12, 0.88),  # default picked left arm
+        "arm": "left",
+        "arms": {
+            "left": {"at": (-0.22, -0.12, 0.88)},
+            "right": {"at": (0.242, -0.101, 0.881)},
+        },
+    }
+    ok_b, why_b = _fk_within_tolerance(pred_r, act_both, pos_tol_m=0.035, rot_tol_deg=15.0)
+    assert ok_b is True, why_b
+
+    # 4) Arrival Consistency Gate accepts `approx_compound` cells without brittle FK drift rejection,
+    #    while `hot_swap` disturbance cancels inflight K=2 and propagates generation!
+    cfg = DuplexConfig(mode="robodive_v2")
+    safety = SafetyBoundaryController(cfg)
+    tracker = LatencyBreakdownTracker(mode="robodive_v2")
+    tracker.start_episode()
+    db = DoubleBufferCoordinator(cfg, safety, tracker)
+    try:
+        good_code = "robot.goto((0.50, 0.20, 0.25))"
+        rep = StreamingReply(
+            text="",
+            calls=[{"id": "c1", "type": "function", "function": {"name": "python", "arguments": json.dumps({"code": good_code})}}],
+            finish_reason="tool_calls",
+            usage={"prompt": 10, "completion": 5, "cached": 0, "reasoning": 0},
+        )
+        db._standby = StandbyCandidate(
+            generation=safety.generation,
+            code=good_code,
+            reply=rep,
+            dry_run=DryRunReport(ok=True, est_duration_s=1.0, predicted_end_fk={"at": (0.5, 0.2, 0.25)}, provenance="pure_rgb_fk"),
+            plan_started_mono=0.1,
+            plan_ready_mono=0.2,
+            predicted_start_fk={"at": (0.10, 0.10, 0.10), "approx_compound": True},
+        )
+        dec = db.await_and_validate_swap(
+            {"at": (0.50, 0.20, 0.25)}, cell_ok=True, arrival_consistency_ok=True
+        )
+        assert dec.accepted is True and dec.reason == "committed"
+    finally:
+        db.close()
+
+    # hot_swap invalidates K=2 and bumps generation
+    gen_seen: List[int] = []
+
+    class _FakeHook:
+        def on_generation_change(self, g: int, turn_id=None) -> None:
+            gen_seen.append(g)
+
+    runner = DuplexEpisodeRunner(DuplexConfig(mode="robodive_v2"), live_sys1_hook=_FakeHook())
+    try:
+        g0 = runner.safety.generation
+        ev = DisturbanceEvent(
+            event_id=1, generation=g0, frame_id=1, mono_ts=1.0,
+            kind="target_moved", displacement_m=0.05, confidence=0.95,
+        )
+        rcpt = runner.handle_disturbance(ev)
+        assert rcpt.action_taken == "hot_swap"
+        assert runner.safety.generation > g0
+        assert gen_seen and gen_seen[-1] == runner.safety.generation
+    finally:
+        runner.double_buffer.close()
+
+    # 5) HysteresisVisionWindow applies ONLY in robodive_v2 (14->4 single-arm, 36->16 dual-arm)
+    class _ConvStub:
+        def __init__(self) -> None:
+            self.images_max = 90
+            self.images_low = 60
+
+    class _RecStub:
+        def event(self, _e) -> None:
+            pass
+
+    ep_s = type("Ep", (), {"conv": _ConvStub(), "s": type("S", (), {"two_hands": False})(), "session": type("Sess", (), {"proxy": "proxy"})(), "rec": _RecStub()})()
+    DuplexEpisodeRunner(DuplexConfig(mode="sync_baseline"))._maybe_apply_hysteresis_vision_window(ep_s)
+    assert ep_s.conv.images_max == 90 and ep_s.conv.images_low == 60
+
+    ep_1 = type("Ep", (), {"conv": _ConvStub(), "s": type("S", (), {"two_hands": False})(), "session": type("Sess", (), {"proxy": "proxy"})(), "rec": _RecStub()})()
+    DuplexEpisodeRunner(DuplexConfig(mode="robodive_v2"))._maybe_apply_hysteresis_vision_window(ep_1)
+    assert ep_1.conv.images_max == 14 and ep_1.conv.images_low == 4
+
+    ep_2 = type("Ep", (), {"conv": _ConvStub(), "s": type("S", (), {"two_hands": True})(), "session": type("Sess", (), {"proxy": "both_proxy"})(), "rec": _RecStub()})()
+    DuplexEpisodeRunner(DuplexConfig(mode="robodive_v2"))._maybe_apply_hysteresis_vision_window(ep_2)
+    assert ep_2.conv.images_max == 36 and ep_2.conv.images_low == 16
+
+    # 6) Symmetric `--preserve-reasoning-output`: OFF by default, includes reasoning.encrypted_content & replays output when ON
+    gw_off = ResponsesApiGateway("https://example.invalid/v1", "k", "gpt-6.2-astra", preserve_reasoning_output=False)
+    gw_on = ResponsesApiGateway("https://example.invalid/v1", "k", "gpt-6.2-astra", preserve_reasoning_output=True)
+    try:
+        msgs = [
+            {"role": "system", "content": "sys"},
+            {"role": "user", "content": "u1"},
+            {"role": "assistant", "content": "", "tool_calls": [{"id": "c1", "type": "function", "function": {"name": "python", "arguments": "{\"code\":\"x=1\"}"}}]},
+            {"role": "tool", "tool_call_id": "c1", "content": "ok"},
+        ]
+        b_off = gw_off.body(msgs, [])
+        assert "include" not in b_off
+        gw_on.record_assistant_output(
+            0,
+            [
+                {"type": "reasoning", "id": "rs_1", "encrypted_content": "ENC_BLOB"},
+                {"type": "function_call", "call_id": "c1", "name": "python", "arguments": "{\"code\":\"x=1\"}"},
+            ],
+        )
+        b_on = gw_on.body(msgs, [])
+        assert b_on.get("include") == ["reasoning.encrypted_content"]
+        assert any(it.get("type") == "reasoning" and it.get("encrypted_content") == "ENC_BLOB" for it in b_on["input"])
+    finally:
+        gw_off.close()
+        gw_on.close()
+
 
 

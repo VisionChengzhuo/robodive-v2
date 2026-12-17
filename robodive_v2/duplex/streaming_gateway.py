@@ -105,6 +105,7 @@ class _StreamAssembler:
         self.reasoning_parts: List[str] = []
         self.calls: Dict[int, Dict[str, Any]] = {}
         self._responses_item_to_idx: Dict[str, int] = {}
+        self.raw_output_items: List[Dict[str, Any]] = []
         self.finish_reason: Optional[str] = None
         self.usage: Dict[str, int] = _read_usage(None)
         self.ttft_s: Optional[float] = None
@@ -270,6 +271,9 @@ class _StreamAssembler:
             resp = chunk.get("response") or {}
             if resp.get("usage"):
                 self.usage = _read_usage(resp["usage"])
+            raw_out = resp.get("output")
+            if isinstance(raw_out, list):
+                self.raw_output_items = [dict(x) for x in raw_out if isinstance(x, dict)]
             if ev_type == "response.incomplete":
                 self.finish_reason = "length"
             else:
@@ -287,6 +291,8 @@ class _StreamAssembler:
             raw_msg["tool_calls"] = ordered_calls
         if reasoning:
             raw_msg["reasoning_content"] = reasoning
+        if self.raw_output_items:
+            raw_msg["_responses_output"] = list(self.raw_output_items)
         return StreamingReply(
             text=text,
             calls=ordered_calls,

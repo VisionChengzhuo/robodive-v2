@@ -104,6 +104,23 @@ def _fk_within_tolerance(
     pos_tol_m: float,
     rot_tol_deg: float,
 ) -> Tuple[bool, str]:
+    # Bimanual matching-arm validation (fixes Risk R2: prevents comparing right-arm target vs left-arm actual!)
+    act_arms = actual_fk.get("arms") if isinstance(actual_fk.get("arms"), Mapping) else None
+    pred_arms = predicted_fk.get("arms") if isinstance(predicted_fk.get("arms"), Mapping) else None
+    if act_arms and pred_arms:
+        for arm_name, p_sub in pred_arms.items():
+            if arm_name in act_arms and isinstance(p_sub, Mapping) and isinstance(act_arms[arm_name], Mapping):
+                ok_a, why_a = _fk_within_tolerance(
+                    p_sub, act_arms[arm_name], pos_tol_m=pos_tol_m, rot_tol_deg=rot_tol_deg
+                )
+                if not ok_a:
+                    return False, f"{arm_name}:{why_a}"
+        return True, "ok"
+    if act_arms and isinstance(predicted_fk.get("arm"), str):
+        arm_name = str(predicted_fk["arm"]).strip().lower()
+        if arm_name in act_arms and isinstance(act_arms[arm_name], Mapping):
+            actual_fk = act_arms[arm_name]
+
     p_pred, r_pred = _extract_pos_rot(predicted_fk)
     p_act, r_act = _extract_pos_rot(actual_fk)
     if p_pred is not None and p_act is not None:
@@ -156,11 +173,16 @@ class DoubleBufferCoordinator:
         self._clock = clock
 
         self._lock = threading.Lock()
-        self._executor = ThreadPoolExecutor(max_workers=2, thread_name_prefix="robodive-k2")
+        # Doppio Jobs-style isolated worker pool (max_workers=6 prevents zombie SSE drains
+        # during silent first_s thinking from starving newly launched K=2 standbys).
+        self._executor = ThreadPoolExecutor(max_workers=6, thread_name_prefix="robodive-k2")
         self._inflight_future: Optional[Future[Optional[StandbyCandidate]]] = None
         self._inflight_cancel: Optional[threading.Event] = None
         self._inflight_started_mono: float = 0.0
         self._inflight_generation: int = -1
+        self._active_job_id: int = 0
+        self._active_predicted_fk: Optional[Mapping[str, Any]] = None
+        self._retiring_futures: set[Future[Any]] = set()
         self._standby: Optional[StandbyCandidate] = None
         self._consumed_standby_keys: set[Tuple[int, float]] = set()
 
@@ -174,6 +196,15 @@ class DoubleBufferCoordinator:
             return self._standby is not None or (
                 self._inflight_future is not None and not self._inflight_future.done()
             )
+
+    def inflight_predicted_fk(self) -> Optional[Mapping[str, Any]]:
+        """Return the predicted terminal FK of the currently active/ready K=2 slot, if any."""
+        with self._lock:
+            if self._standby is not None:
+                return dict(self._standby.predicted_start_fk)
+            if self._inflight_future is not None and not self._inflight_future.done() and self._active_predicted_fk:
+                return dict(self._active_predicted_fk)
+            return None
 
     def spawn_standby(
         self,
@@ -208,9 +239,12 @@ class DoubleBufferCoordinator:
             target_gen = self.safety.generation
             cancel_ev = threading.Event()
             t_start = mono_now(self._clock)
+            self._active_job_id += 1
+            job_id = self._active_job_id
             self._inflight_cancel = cancel_ev
             self._inflight_started_mono = t_start
             self._inflight_generation = target_gen
+            self._active_predicted_fk = copy.deepcopy(dict(predicted_start_fk))
             self.tracker.record_k2_launch()
 
         # Deep-copy snapshot so live Conversation remains 100% untouched & append-only!
@@ -262,7 +296,7 @@ class DoubleBufferCoordinator:
                         rewrites_used=attempt,
                     )
                     with self._lock:
-                        if cancel_ev.is_set() or self.safety.generation != target_gen:
+                        if cancel_ev.is_set() or self.safety.generation != target_gen or job_id != self._active_job_id:
                             return None
                         # Only publish to `_standby` if `await_and_validate_swap` has NOT already
                         # claimed this future (prevents double-swap of the same candidate!).
@@ -271,6 +305,14 @@ class DoubleBufferCoordinator:
                     return cand
 
                 # Dry-run rejected candidate BEFORE execution: feed back for rewrite while arm moves!
+                with self._lock:
+                    is_still_active = (
+                        (not cancel_ev.is_set())
+                        and self.safety.generation == target_gen
+                        and job_id == self._active_job_id
+                    )
+                if not is_still_active:
+                    return None
                 self.tracker.record_k2_dry_run_reject()
                 feedback = (
                     f"Pre-execution dry_run rejected op #{dry.failed_op_idx}: "
@@ -284,12 +326,13 @@ class DoubleBufferCoordinator:
         return True, "launched"
 
     def invalidate_standby(self, reason: str) -> None:
-        """Immediately cancel in-flight standby stream (`<1 ms`), discard slot, bump generation."""
+        """Immediately cancel in-flight standby stream (`<1 ms`), retire slot cleanly, bump generation."""
         self.safety.bump_generation()
         now = mono_now(self._clock)
         with self._lock:
             had_work = False
             started = self._inflight_started_mono
+            self._active_job_id += 1
             if self._inflight_cancel is not None:
                 self._inflight_cancel.set()
             if self._standby is not None:
@@ -304,9 +347,14 @@ class DoubleBufferCoordinator:
                 had_work = True
                 if started > 0.0:
                     self.tracker.record_background_cloud_span(started, now, committed=False)
+                if not self._inflight_future.done():
+                    retiring = self._inflight_future
+                    self._retiring_futures.add(retiring)
+                    retiring.add_done_callback(lambda f: self._retiring_futures.discard(f))
             self._inflight_future = None
             self._inflight_cancel = None
             self._inflight_started_mono = 0.0
+            self._active_predicted_fk = None
             if had_work:
                 self.tracker.record_k2_discard()
 
@@ -319,6 +367,7 @@ class DoubleBufferCoordinator:
         tracked_3d_now: Optional[Mapping[str, Tuple[float, float, float]]] = None,
         has_disturbance: bool = False,
         has_settle_barrier: bool = False,
+        arrival_consistency_ok: bool = False,
         timeout_s: float = 120.0,
     ) -> SwapDecision:
         """Validate standby `Cell[t+1]` at `Cell[t]` completion, billing any unhidden wait tail."""
@@ -342,6 +391,7 @@ class DoubleBufferCoordinator:
             self._standby = None
             self._inflight_future = None
             self._inflight_cancel = None
+            self._active_predicted_fk = None
 
         tail_wait_s = 0.0
         if cand is None and fut is not None:
@@ -390,19 +440,21 @@ class DoubleBufferCoordinator:
                 accepted=False, reason="k2_irreversible_release_blocked", tail_wait_s=tail_wait_s
             )
 
-        fk_ok, fk_reason = _fk_within_tolerance(
-            cand.predicted_start_fk,
-            actual_fk,
-            pos_tol_m=self.cfg.k2_fk_pos_tol_m,
-            rot_tol_deg=self.cfg.k2_fk_rot_tol_deg,
-        )
-        if not fk_ok:
-            self.tracker.record_background_cloud_span(
-                cand.plan_started_mono, cand.plan_ready_mono, committed=False
+        skip_approx_fk = bool(arrival_consistency_ok and cand.predicted_start_fk.get("approx_compound"))
+        if not skip_approx_fk:
+            fk_ok, fk_reason = _fk_within_tolerance(
+                cand.predicted_start_fk,
+                actual_fk,
+                pos_tol_m=self.cfg.k2_fk_pos_tol_m,
+                rot_tol_deg=self.cfg.k2_fk_rot_tol_deg,
             )
-            self.tracker.record_k2_discard()
-            self.safety.bump_generation()
-            return SwapDecision(accepted=False, reason=fk_reason, tail_wait_s=tail_wait_s)
+            if not fk_ok:
+                self.tracker.record_background_cloud_span(
+                    cand.plan_started_mono, cand.plan_ready_mono, committed=False
+                )
+                self.tracker.record_k2_discard()
+                self.safety.bump_generation()
+                return SwapDecision(accepted=False, reason=fk_reason, tail_wait_s=tail_wait_s)
 
         if tracked_3d_now and cand.tracked_3d_snapshot:
             ev_ok, ev_reason = _evidence_3d_within_tolerance(cand.tracked_3d_snapshot, tracked_3d_now)

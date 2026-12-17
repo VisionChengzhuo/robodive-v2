@@ -78,10 +78,13 @@ def chat_tools_to_responses(tools: List[Dict[str, Any]]) -> List[Dict[str, Any]]
 
 def chat_messages_to_responses_input(
     messages: List[Dict[str, Any]],
+    *,
+    preserved_outputs: Optional[Mapping[int, List[Dict[str, Any]]]] = None,
 ) -> Tuple[Optional[str], List[Dict[str, Any]]]:
     """Convert HexaShell Chat Completions `messages` into `(instructions, input_items)`."""
     sys_parts: List[str] = []
     items: List[Dict[str, Any]] = []
+    assistant_idx = 0
 
     for msg in messages:
         role = str(msg.get("role") or "")
@@ -127,6 +130,13 @@ def chat_messages_to_responses_input(
             continue
 
         if role == "assistant":
+            cur_aidx = assistant_idx
+            assistant_idx += 1
+            if preserved_outputs is not None and cur_aidx in preserved_outputs:
+                for raw_item in preserved_outputs[cur_aidx]:
+                    if isinstance(raw_item, dict):
+                        items.append(dict(raw_item))
+                continue
             if isinstance(content, str) and content:
                 items.append(
                     {
@@ -175,6 +185,7 @@ class _ResponsesPieces:
         self.usage: Dict[str, int] = read_responses_usage(None)
         self.first_s: Optional[float] = None
         self.model: Optional[str] = None
+        self.raw_output_items: List[Dict[str, Any]] = []
 
     def add(self, data: str) -> Optional[Tuple[int, Any, str]]:
         try:
@@ -265,6 +276,9 @@ class _ResponsesPieces:
                 self.model = str(resp["model"])
             if resp.get("usage"):
                 self.usage = read_responses_usage(resp["usage"])
+            raw_out = resp.get("output")
+            if isinstance(raw_out, list):
+                self.raw_output_items = [dict(x) for x in raw_out if isinstance(x, dict)]
             # Fallback: extract any output items if deltas were skipped
             if not self.calls and not self.text:
                 self._extract_completed_output(resp.get("output") or [])
@@ -302,6 +316,8 @@ class _ResponsesPieces:
             message["tool_calls"] = [self.calls[i] for i in sorted(self.calls)]
         if self.reasoning:
             message["reasoning_content"] = "".join(self.reasoning)
+        if self.raw_output_items:
+            message["_responses_output"] = list(self.raw_output_items)
         return (
             200,
             {
@@ -344,6 +360,7 @@ class ResponsesApiGateway(Gateway):
         log: Callable[[dict], None] | None = None,
         ca_file: str | None = None,
         prompt_cache_key: str | None = None,
+        preserve_reasoning_output: bool = False,
     ) -> None:
         super().__init__(
             base_url,
@@ -360,6 +377,8 @@ class ResponsesApiGateway(Gateway):
         base = base_url.rstrip("/")
         self.url = base if base.endswith("/responses") else f"{base}/responses"
         self.prompt_cache_key = str(prompt_cache_key).strip()[:64] if prompt_cache_key else None
+        self.preserve_reasoning_output = bool(preserve_reasoning_output)
+        self._preserved_outputs: Dict[int, List[Dict[str, Any]]] = {}
 
     @classmethod
     def from_hexashell_gateway(
@@ -368,6 +387,7 @@ class ResponsesApiGateway(Gateway):
         *,
         log: Optional[Callable[[dict], None]] = None,
         prompt_cache_key: Optional[str] = None,
+        preserve_reasoning_output: bool = False,
     ) -> "ResponsesApiGateway":
         """Create a `ResponsesApiGateway` reusing the exact auth header & transport config of `gw`."""
         auth = gw._http.headers.get("Authorization", "")
@@ -388,6 +408,7 @@ class ResponsesApiGateway(Gateway):
             stream=gw.stream,
             log=log or gw.log,
             prompt_cache_key=prompt_cache_key,
+            preserve_reasoning_output=preserve_reasoning_output,
         )
 
     def settings(self) -> Dict[str, Any]:
@@ -395,7 +416,14 @@ class ResponsesApiGateway(Gateway):
         out["api_protocol"] = "responses"
         if self.prompt_cache_key:
             out["prompt_cache_key"] = self.prompt_cache_key
+        if self.preserve_reasoning_output:
+            out["preserve_reasoning_output"] = True
         return out
+
+    def record_assistant_output(self, assistant_turn_index: int, raw_output_items: List[Dict[str, Any]]) -> None:
+        """Record verbatim `response.output` items (including encrypted reasoning) for replay."""
+        if self.preserve_reasoning_output and raw_output_items:
+            self._preserved_outputs[int(assistant_turn_index)] = [dict(x) for x in raw_output_items if isinstance(x, dict)]
 
     def body(
         self,
@@ -403,12 +431,17 @@ class ResponsesApiGateway(Gateway):
         tools: List[Dict[str, Any]],
         tool_choice: str = "auto",
     ) -> Dict[str, Any]:
-        instructions, input_items = chat_messages_to_responses_input(messages)
+        instructions, input_items = chat_messages_to_responses_input(
+            messages,
+            preserved_outputs=(self._preserved_outputs if self.preserve_reasoning_output else None),
+        )
         body: Dict[str, Any] = {
             "model": self.model,
             "input": input_items,
             "store": False,
         }
+        if self.preserve_reasoning_output:
+            body["include"] = ["reasoning.encrypted_content"]
         if self.prompt_cache_key:
             body["prompt_cache_key"] = self.prompt_cache_key
         if instructions:

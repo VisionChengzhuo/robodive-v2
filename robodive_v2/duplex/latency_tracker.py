@@ -90,6 +90,7 @@ class LatencyBreakdownTracker:
         self._turns: int = 0
         self._sim_steps: int = 0
         self._first_turn_ttft_s: Optional[float] = None
+        self._turn_first_s_samples: List[float] = []
         self._overlap_saved_s: float = 0.0
         self._wasted_speculative_cloud_s: float = 0.0
         self._stream_ast_lead_s: float = 0.0
@@ -182,9 +183,20 @@ class LatencyBreakdownTracker:
     def record_first_turn_ttft(self, ttft_s: Optional[float]) -> None:
         if ttft_s is None:
             return
+        val = max(0.0, float(ttft_s))
         with self._lock:
+            self._turn_first_s_samples.append(val)
             if self._first_turn_ttft_s is None:
-                self._first_turn_ttft_s = max(0.0, float(ttft_s))
+                self._first_turn_ttft_s = val
+
+    @property
+    def rolling_first_s(self) -> Optional[float]:
+        """Rolling median/mean of observed per-turn `first_s` latencies for RTC adaptive K=2."""
+        with self._lock:
+            if not self._turn_first_s_samples:
+                return None
+            window = self._turn_first_s_samples[-4:]
+            return float(sum(window) / len(window))
 
     def record_background_cloud_span(
         self,
