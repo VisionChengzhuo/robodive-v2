@@ -1,0 +1,201 @@
+"""CPU unit tests for `Sys0LiveMotionHook` (live HexaShell dispatch integration)."""
+
+from __future__ import annotations
+
+import sys
+import threading
+import unittest
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any, List, Tuple
+
+import numpy as np
+
+REPO_ROOT = Path(__file__).resolve().parents[3]
+if str(REPO_ROOT) not in sys.path:
+    sys.path.insert(0, str(REPO_ROOT))
+
+from robodive_v2.sys0 import PreemptReceipt
+from robodive_v2.sys0.hexashell_bridge import build_liberopro2_panda_sys0_engine, build_robodojo_sys0_engine
+from robodive_v2.sys0.live_driver import LiveMotionHookConfig, Sys0LiveMotionHook
+
+
+@dataclass
+class _MockMove:
+    at: Tuple[float, float, float]
+    steps: int = 5
+    reached: bool = True
+    blocked: bool = False
+    dropped: bool = False
+    notes: List[str] = field(default_factory=list)
+
+
+@dataclass
+class _MockGrip:
+    holding: bool | None = True
+    steps: int = 4
+    notes: List[str] = field(default_factory=list)
+
+
+@dataclass
+class _MockState:
+    at: Tuple[float, float, float]
+    holding: bool = False
+    step: int = 10
+
+
+class TestSys0LiveMotionHook(unittest.TestCase):
+    def test_segmented_goto_midflight_hotswap_and_abort(self) -> None:
+        eng = build_liberopro2_panda_sys0_engine()
+        pos = [0.30, 0.00, 0.30]
+        sent_xyzs: List[Tuple[float, float, float]] = []
+        depth_called = [False]
+
+        def raw_dispatch(name: str, args: tuple, kwargs: dict) -> Any:
+            if name == "depth":
+                depth_called[0] = True
+                raise AssertionError("depth must NEVER be called!")
+            if name == "state":
+                return _MockState(at=(pos[0], pos[1], pos[2]), step=len(sent_xyzs) * 5)
+            if name == "image":
+                return np.zeros((32, 32, 3), dtype=np.uint8)
+            if name == "goto":
+                tgt = args[0]
+                sent_xyzs.append(tgt)
+                pos[0], pos[1], pos[2] = tgt[0], tgt[1], tgt[2]
+                return _MockMove(at=tgt, steps=6)
+            return None
+
+        # Simulate D01 6cm Y-shift detected after segment 1 -> hot_swap chases in SAME goto()!
+        poll_count = [0]
+
+        def on_rgb_hotswap(payload: dict):
+            poll_count[0] += 1
+            if poll_count[0] == 1:
+                return None, PreemptReceipt(
+                    accepted=True,
+                    deferred_commit_lock=False,
+                    action_taken="hot_swap",
+                    preempt_latency_ms=0.15,
+                    arm="single",
+                    residual_goal=(0.54, 0.06, 0.30, 0.0, 0.0, 0.0),
+                    reason="d01_shift_6cm",
+                )
+            return None, None
+
+        hook = Sys0LiveMotionHook(eng, config=LiveMotionHookConfig(benchmark="liberopro2"), on_rgb_frame_cb=on_rgb_hotswap)
+        wrapped = hook.wrap_dispatch(raw_dispatch, threading.RLock())
+        mv = wrapped("goto", ((0.54, 0.00, 0.30),), {})
+        self.assertFalse(depth_called[0])
+        self.assertGreaterEqual(len(sent_xyzs), 2)
+        # Final segment chased the hot-swapped Y=0.06 target!
+        self.assertAlmostEqual(sent_xyzs[-1][0], 0.54, places=3)
+        self.assertAlmostEqual(sent_xyzs[-1][1], 0.06, places=3)
+        self.assertEqual(hook.stats["midmotion_hot_swaps"], 1)
+        self.assertTrue(any("hot_swap" in n for n in mv.notes))
+
+        # Now simulate D05 sudden obstacle -> abort_replan stops remaining segments immediately!
+        sent_xyzs.clear()
+        pos[:] = [0.30, 0.00, 0.30]
+
+        def on_rgb_abort(payload: dict):
+            return None, PreemptReceipt(
+                accepted=True,
+                deferred_commit_lock=False,
+                action_taken="abort_replan",
+                preempt_latency_ms=0.10,
+                arm="single",
+                reason="sudden_obstacle_in_path",
+            )
+
+        hook2 = Sys0LiveMotionHook(eng, config=LiveMotionHookConfig(benchmark="liberopro2"), on_rgb_frame_cb=on_rgb_abort)
+        wrapped2 = hook2.wrap_dispatch(raw_dispatch, threading.RLock())
+        mv2 = wrapped2("goto", ((0.62, 0.00, 0.30),), {})
+        # Aborted right after segment 1 instead of executing all 4 segments!
+        self.assertEqual(len(sent_xyzs), 1)
+        self.assertFalse(mv2.reached)
+        self.assertEqual(hook2.stats["midmotion_aborts"], 1)
+
+    def test_pre_close_gate_and_d17_backoff_and_robodojo_k4_recovery(self) -> None:
+        eng = build_liberopro2_panda_sys0_engine()
+        grip_calls = [0]
+
+        def raw_dispatch(name: str, args: tuple, kwargs: dict) -> Any:
+            if name == "state":
+                return _MockState(at=(0.4, 0.0, 0.2))
+            if name == "image":
+                return np.zeros((32, 32, 3), dtype=np.uint8)
+            if name == "gripper":
+                grip_calls[0] += 1
+                return _MockGrip(holding=False)
+            if name == "wait":
+                return _MockMove(at=(0.4, 0.0, 0.2), steps=1)
+            return None
+
+        # Pre-close gate intercepts D01 abort before executing gripper("close")
+        hook = Sys0LiveMotionHook(
+            eng,
+            config=LiveMotionHookConfig(benchmark="liberopro2"),
+            on_rgb_frame_cb=lambda _p: (
+                None,
+                PreemptReceipt(
+                    accepted=True,
+                    deferred_commit_lock=False,
+                    action_taken="abort_replan",
+                    preempt_latency_ms=0.1,
+                    arm="single",
+                    reason="d01_before_close",
+                ),
+            ),
+        )
+        wrapped = hook.wrap_dispatch(raw_dispatch, threading.RLock())
+        res = wrapped("gripper", ("close",), {})
+        self.assertEqual(grip_calls[0], 0)
+        self.assertEqual(hook.stats["pre_commit_intercepts"], 1)
+        self.assertTrue(any("pre_commit_gate" in n for n in res.notes))
+
+        # D17 consecutive grasp failures trigger backoff recommendation note on 2nd miss
+        hook_d17 = Sys0LiveMotionHook(eng, config=LiveMotionHookConfig(benchmark="liberopro2"), on_rgb_frame_cb=None)
+        w17 = hook_d17.wrap_dispatch(raw_dispatch, threading.RLock())
+        w17("gripper", ("close",), {})
+        g2 = w17("gripper", ("close",), {})
+        self.assertEqual(hook_d17.stats["d17_backoffs"], 1)
+        self.assertTrue(any("d17_backoff" in n for n in g2.notes))
+
+        # RoboDojo K=4 collision recovery when native `both()` fails with arm clash
+        q_home = {
+            "left": np.array([0.0, 0.65, 0.85, -0.65, 0.0, 0.0]),
+            "right": np.array([0.0, 0.65, 0.85, -0.65, 0.0, 0.0]),
+        }
+        rd_eng = build_robodojo_sys0_engine(q_home)
+        pl0, _ = rd_eng.kin_by_arm["left"].fk_tcp(q_home["left"])
+        pr0, _ = rd_eng.kin_by_arm["right"].fk_tcp(q_home["right"])
+        both_calls: List[dict] = []
+
+        def rd_dispatch(name: str, args: tuple, kwargs: dict) -> Any:
+            if name == "both":
+                both_calls.append(dict(kwargs))
+                if len(both_calls) == 1:
+                    raise RuntimeError("the arms would come within 6 cm of each other on the way")
+                return {"ok": True}
+            return None
+
+        rd_hook = Sys0LiveMotionHook(rd_eng, config=LiveMotionHookConfig(benchmark="robodojo"))
+        w_rd = rd_hook.wrap_dispatch(rd_dispatch, threading.RLock())
+        out = w_rd(
+            "both",
+            (),
+            {
+                "left": {"xyz": (float(pl0[0] + 0.12), float(pl0[1] + 0.10), 0.98)},
+                "right": {"xyz": (float(pr0[0] - 0.12), float(pr0[1] + 0.10), 0.98)},
+                "together": True,
+            },
+        )
+        self.assertEqual(out, {"ok": True})
+        self.assertEqual(rd_hook.stats["k4_recoveries"], 1)
+        # 1st failed straight-line + 2nd K=4 via midpoint + 3rd final target
+        self.assertEqual(len(both_calls), 3)
+
+
+if __name__ == "__main__":
+    unittest.main(verbosity=2)
