@@ -1280,6 +1280,104 @@ class TestSys0LiveMotionHook(unittest.TestCase):
         self.assertAlmostEqual(seq_gotos[0][1][0], 0.45, places=3)
         self.assertAlmostEqual(seq_gotos[1][1][0], 0.35, places=3)
 
+    def test_wave8_opt_in_pre_open_chase_and_once_only_abort_override(self) -> None:
+        eng = build_liberopro2_panda_sys0_engine()
+        pending_rc: List[Any] = []
+        moved_pts: List[Tuple[float, float, float]] = []
+        open_calls = [0]
+        holding_now = [True]
+
+        def raw_dispatch(name: str, args: tuple, kwargs: dict) -> Any:
+            if name == "state":
+                return _MockState(at=(0.50, 0.00, 0.14), holding=holding_now[0])
+            if name == "goto":
+                moved_pts.append(args[0])
+                return _MockMove(at=args[0], steps=6, reached=True)
+            if name == "gripper":
+                open_calls[0] += 1
+                return _MockGrip(holding=False)
+            return None
+
+        def consume_rc() -> Any:
+            return pending_rc.pop(0) if pending_rc else None
+
+        # 1. Default enable_pre_open_chase=False MUST NOT intercept gripper("open")!
+        hook_def = Sys0LiveMotionHook(
+            eng,
+            config=LiveMotionHookConfig(benchmark="liberopro2"),
+            consume_pending_receipt_fn=consume_rc,
+        )
+        self.assertFalse(hook_def.cfg.enable_pre_open_chase)
+        pending_rc.append(
+            PreemptReceipt(
+                accepted=True,
+                deferred_commit_lock=False,
+                action_taken="hot_swap",
+                preempt_latency_ms=0.05,
+                arm="single",
+                residual_goal=(0.56, 0.04, 0.14, math.pi, 0.0, 0.0),
+                reason="receptacle_moved",
+            )
+        )
+        w_def = hook_def.wrap_dispatch(raw_dispatch, threading.RLock())
+        w_def("gripper", ("open",), {})
+        self.assertEqual(len(moved_pts), 0)
+        self.assertEqual(open_calls[0], 1)
+        self.assertEqual(len(pending_rc), 1)  # untouched!
+
+        # 2. Opt-in enable_pre_open_chase=True with holding=True chases D02 shifted receptacle before opening!
+        hook_on = Sys0LiveMotionHook(
+            eng,
+            config=LiveMotionHookConfig(benchmark="liberopro2", enable_pre_open_chase=True),
+            consume_pending_receipt_fn=consume_rc,
+        )
+        w_on = hook_on.wrap_dispatch(raw_dispatch, threading.RLock())
+        g_chase = w_on("gripper", ("open",), {})
+        self.assertEqual(hook_on.stats["pre_commit_chase_swaps"], 1)
+        self.assertEqual(len(moved_pts), 2)
+        self.assertAlmostEqual(moved_pts[-1][0], 0.56, places=3)
+        self.assertAlmostEqual(moved_pts[-1][1], 0.04, places=3)
+        self.assertTrue(any("sys0_pre_commit_chase" in n for n in g_chase.notes))
+
+        # 3. abort_replan on Pre-Open refuses ONCE (holding=True, steps=0) and obeys explicit retry within 3.5cm!
+        open_calls[0] = 0
+        pending_rc.append(
+            PreemptReceipt(
+                accepted=True,
+                deferred_commit_lock=False,
+                action_taken="abort_replan",
+                preempt_latency_ms=0.05,
+                arm="single",
+                residual_goal=(0.72, 0.15, 0.14, math.pi, 0.0, 0.0),
+                reason="large_receptacle_shift",
+            )
+        )
+        g_ref = w_on("gripper", ("open",), {})
+        self.assertEqual(open_calls[0], 0)
+        self.assertTrue(g_ref.holding)
+        self.assertEqual(g_ref.steps, 0)
+        self.assertTrue(any("opening again here will open" in n for n in g_ref.notes))
+        # Explicit retry within 3.5cm MUST open immediately (never deadlock!)
+        pending_rc.append(
+            PreemptReceipt(
+                accepted=True,
+                deferred_commit_lock=False,
+                action_taken="abort_replan",
+                preempt_latency_ms=0.05,
+                arm="single",
+                residual_goal=(0.72, 0.15, 0.14, math.pi, 0.0, 0.0),
+                reason="large_receptacle_shift",
+            )
+        )
+        w_on("gripper", ("open",), {})
+        self.assertEqual(open_calls[0], 1)
+
+        # 4. Empty-hand gripper("open") (holding=False) is NEVER intercepted!
+        holding_now[0] = False
+        open_calls[0] = 0
+        w_on("gripper", ("open",), {})
+        self.assertEqual(open_calls[0], 1)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
