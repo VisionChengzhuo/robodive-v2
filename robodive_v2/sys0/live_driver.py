@@ -1,0 +1,476 @@
+"""Zero-invasion live HexaShell dispatch hook for RoboDive v2 System-0.
+
+Bridges `Sys0ControlEngine` + `PureRGBMotionMonitor` directly into live HexaShell
+`session.dispatch(...)` calls in `robodive_v2` mode (never touched in `sync_baseline`):
+
+1. **Segmented Preemptible `goto`** (LIBERO-Pro 2.0 Dynamic & RoboDojo):
+   Splits long-range (`>= 10cm`), non-contact, non-gentle `async_cruise` `goto` moves into
+   bounded smooth segments (~8cm each). Between segments (zero sim pause, zero cloud wait),
+   polls pure-RGB camera frames (`image(...)` + `state()`, NEVER `depth()`), routes them
+   through `FrameValidityGate` -> `PureRGBMotionMonitor` -> `Sys0ControlEngine.request_preempt`:
+   - Small/medium target displacement (`2.5–12cm`, `D01`): hot-swaps remaining segment target
+     mid-flight inside the SAME `goto()` call!
+   - Large displacement (`>= 12cm`), sudden obstacle (`D05`), or carry drop (`D18`): aborts
+     remaining blind segments immediately, saving 15–40 wasted steps and returning fresh pose
+     notes for immediate System-2 replanning.
+2. **Pre-Close / Pre-Open Commit-Time Gate & D17 Grasp-Failure Backoff** on `gripper(...)`:
+   Polls one fresh pure-RGB frame right before locking into `commit_lock`, and mitigates
+   consecutive D17 forced grasp-failure windows via bounded object-agnostic backoff.
+3. **RoboDojo Real `X5A.urdf` `both()` K=4 Collision Recovery & Per-Arm Fault Isolation**:
+   If native straight-line `both()` refuses due to inter-arm proximity (`< 8cm`), automatically
+   computes a `K=4` collision-free homotopy midpoint pair via `Sys0ControlEngine.both(...)` and
+   executes it transparently; isolates single-arm faults with atomic gripper rollback.
+"""
+
+from __future__ import annotations
+
+import math
+import threading
+import time
+from dataclasses import dataclass
+from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence, Tuple
+
+import numpy as np
+
+from .contracts import PreemptReceipt, PreemptSignal
+from .engine import Sys0ControlEngine
+from .otg import euler_xyz_to_mat, mat_to_euler_xyz
+
+
+@dataclass(frozen=True)
+class LiveMotionHookConfig:
+    """Configuration for `Sys0LiveMotionHook` (100% object-agnostic, benchmark-general)."""
+
+    benchmark: str = "liberopro2"  # "liberopro2" | "robodojo"
+    enable_segmented_preempt: bool = True
+    enable_pre_commit_gate: bool = True
+    enable_d17_grasp_backoff: bool = True
+    enable_bimanual_k4_recovery: bool = True
+    # Only segment long-range async_cruise moves >= 10cm (zero overhead on short/contact moves)
+    segment_min_trigger_m: float = 0.10
+    segment_length_m: float = 0.08
+    max_segments: int = 4
+    # Cameras polled for pure-RGB mid-motion monitoring (never depth!)
+    monitor_cams_liberopro2: Tuple[str, ...] = ("agentview",)
+    monitor_cams_robodojo: Tuple[str, ...] = ("head",)
+
+
+class Sys0LiveMotionHook:
+    """Zero-invasion HexaShell `session.dispatch` wrapper activating live System-0 control."""
+
+    def __init__(
+        self,
+        engine: Sys0ControlEngine,
+        *,
+        config: Optional[LiveMotionHookConfig] = None,
+        on_rgb_frame_cb: Optional[Callable[[Dict[str, Any]], Tuple[Any, Optional[Any]]]] = None,
+        is_commit_locked_fn: Optional[Callable[[], bool]] = None,
+    ) -> None:
+        self.engine = engine
+        self.cfg = config if config is not None else LiveMotionHookConfig()
+        self._on_rgb_frame_cb = on_rgb_frame_cb
+        self._is_commit_locked_fn = is_commit_locked_fn
+        self._frame_seq: int = 0
+        self._lock = threading.Lock()
+        self.stats: Dict[str, int] = {
+            "segmented_gotos": 0,
+            "midmotion_rgb_polls": 0,
+            "midmotion_hot_swaps": 0,
+            "midmotion_aborts": 0,
+            "pre_commit_intercepts": 0,
+            "d17_backoffs": 0,
+            "k4_recoveries": 0,
+        }
+
+    def _next_frame_id(self) -> int:
+        with self._lock:
+            self._frame_seq += 1
+            return self._frame_seq
+
+    def _cams_to_poll(self) -> Tuple[str, ...]:
+        if self.cfg.benchmark == "robodojo":
+            return self.cfg.monitor_cams_robodojo
+        return self.cfg.monitor_cams_liberopro2
+
+    @staticmethod
+    def _extract_arm_at(state_obj: Any, arm: str) -> Optional[Tuple[float, float, float]]:
+        """Extract current 3D TCP position `(x, y, z)` from HexaShell LIBERO or RoboDojo State."""
+        if state_obj is None:
+            return None
+        if isinstance(state_obj, Mapping):
+            sub = state_obj.get(arm, state_obj)
+            if isinstance(sub, Mapping) and "at" in sub and sub["at"] is not None:
+                v = sub["at"]
+                return (float(v[0]), float(v[1]), float(v[2]))
+            return None
+        # RoboDojo State has `.left` / `.right` ArmState objects; LIBERO State has `.at` directly
+        sub = getattr(state_obj, arm, None) if arm in ("left", "right") else None
+        target = sub if sub is not None else state_obj
+        at = getattr(target, "at", None)
+        if at is not None and len(at) >= 3:
+            return (float(at[0]), float(at[1]), float(at[2]))
+        return None
+
+    @staticmethod
+    def _extract_holding(state_obj: Any, arm: str) -> Optional[bool]:
+        if state_obj is None:
+            return None
+        sub = getattr(state_obj, arm, None) if arm in ("left", "right") else None
+        target = sub if sub is not None else state_obj
+        h = getattr(target, "holding", None)
+        return None if h is None else bool(h)
+
+    @staticmethod
+    def _extract_step(state_obj: Any) -> int:
+        if state_obj is None:
+            return 0
+        for attr in ("step", "steps", "steps_used"):
+            val = getattr(state_obj, attr, None)
+            if isinstance(val, (int, float)):
+                return int(val)
+        return 0
+
+    def _sync_engine_state(self, state_obj: Any, arm: str) -> Optional[Tuple[float, float, float]]:
+        at = self._extract_arm_at(state_obj, arm)
+        hold = self._extract_holding(state_obj, arm)
+        if arm in self.engine.dual_arm.channels:
+            ch = self.engine.dual_arm.channels[arm]
+            if at is not None:
+                prev_rpy = ch.actual_tcp[3:6] if len(ch.actual_tcp) >= 6 else (0.0, 0.0, 0.0)
+                ch.actual_tcp = (at[0], at[1], at[2], float(prev_rpy[0]), float(prev_rpy[1]), float(prev_rpy[2]))
+            if hold is not None:
+                ch.is_holding = hold
+        return at
+
+    def _poll_pure_rgb_monitor(
+        self,
+        raw_dispatch: Callable[[str, tuple, dict], Any],
+        dispatch_lock: Any,
+        *,
+        arm: str,
+        is_heartbeat: bool = False,
+    ) -> Optional[Any]:
+        """Poll pure-RGB camera frame(s) + FK state (ZERO depth!) and invoke preemption callback."""
+        if self._on_rgb_frame_cb is None:
+            return None
+        rgb_by_cam: Dict[str, Any] = {}
+        state_obj = None
+        try:
+            with dispatch_lock:
+                state_obj = raw_dispatch("state", (), {})
+                for cam in self._cams_to_poll():
+                    img = raw_dispatch("image", (cam,), {})
+                    if img is not None:
+                        rgb_by_cam[cam] = img
+        except Exception:
+            return None
+
+        if not rgb_by_cam:
+            return None
+
+        at = self._sync_engine_state(state_obj, arm)
+        fid = self._next_frame_id()
+        self.stats["midmotion_rgb_polls"] += 1
+        payload = {
+            "frame_id": fid,
+            "mono_ts": time.monotonic(),
+            "sim_step": self._extract_step(state_obj),
+            "rgb_by_cam": rgb_by_cam,
+            "fk_state": {"at": at, "arm": arm} if at is not None else {"arm": arm},
+            "is_heartbeat": bool(is_heartbeat),
+        }
+        try:
+            _, receipt = self._on_rgb_frame_cb(payload)
+            return receipt
+        except Exception:
+            return None
+
+    def _parse_goto_signature(
+        self,
+        args: tuple,
+        kwargs: dict,
+    ) -> Tuple[str, Optional[Sequence[float]], Optional[Sequence[float]], dict]:
+        """Normalize LIBERO (`goto(xyz, ...)`) and RoboDojo (`goto(arm, xyz, ...)`) signatures."""
+        kw = dict(kwargs)
+        if self.cfg.benchmark == "robodojo":
+            arm = str(args[0]) if len(args) >= 1 else str(kw.get("arm", "left"))
+            xyz = args[1] if len(args) >= 2 else kw.get("xyz")
+        else:
+            arm = "single"
+            xyz = args[0] if len(args) >= 1 else kw.get("xyz")
+        by = kw.get("by")
+        return arm, xyz, by, kw
+
+    def _call_goto_segment(
+        self,
+        raw_dispatch: Callable[[str, tuple, dict], Any],
+        dispatch_lock: Any,
+        *,
+        arm: str,
+        seg_xyz: Tuple[float, float, float],
+        base_kwargs: Mapping[str, Any],
+        grip_override: Optional[Any] = None,
+    ) -> Any:
+        kw = dict(base_kwargs)
+        kw.pop("xyz", None)
+        kw.pop("by", None)
+        if grip_override is not None:
+            kw["grip"] = grip_override
+        elif "grip" in kw:
+            kw["grip"] = None
+        if self.cfg.benchmark == "robodojo":
+            kw.pop("arm", None)
+            with dispatch_lock:
+                return raw_dispatch("goto", (arm, seg_xyz), kw)
+        with dispatch_lock:
+            return raw_dispatch("goto", (seg_xyz,), kw)
+
+    def _dispatch_preemptible_goto(
+        self,
+        raw_dispatch: Callable[[str, tuple, dict], Any],
+        dispatch_lock: Any,
+        args: tuple,
+        kwargs: dict,
+    ) -> Any:
+        """Execute long-range async_cruise `goto` in preemptible segments with live pure-RGB polling."""
+        if (
+            not self.cfg.enable_segmented_preempt
+            or self._on_rgb_frame_cb is None
+            or bool(kwargs.get("dry_run", False))
+            or bool(kwargs.get("contact", False))
+            or bool(kwargs.get("gentle", False))
+        ):
+            with dispatch_lock:
+                return raw_dispatch("goto", args, kwargs)
+
+        arm, xyz, by, kw = self._parse_goto_signature(args, kwargs)
+        try:
+            with dispatch_lock:
+                st0 = raw_dispatch("state", (), {})
+        except Exception:
+            with dispatch_lock:
+                return raw_dispatch("goto", args, kwargs)
+
+        cur_at = self._sync_engine_state(st0, arm)
+        if cur_at is None:
+            with dispatch_lock:
+                return raw_dispatch("goto", args, kwargs)
+
+        p_cur = np.asarray(cur_at, dtype=np.float64)
+        if xyz is not None:
+            p_goal = np.asarray([float(xyz[0]), float(xyz[1]), float(xyz[2])], dtype=np.float64)
+        else:
+            p_goal = p_cur.copy()
+        if by is not None:
+            p_goal = p_goal + np.asarray([float(by[0]), float(by[1]), float(by[2])], dtype=np.float64)
+
+        dist_m = float(np.linalg.norm(p_goal - p_cur))
+        if dist_m < self.cfg.segment_min_trigger_m or not np.all(np.isfinite(p_goal)):
+            with dispatch_lock:
+                return raw_dispatch("goto", args, kwargs)
+
+        n_segs = min(self.cfg.max_segments, max(2, int(math.ceil(dist_m / max(0.03, self.cfg.segment_length_m)))))
+        self.stats["segmented_gotos"] += 1
+
+        # Keep Sys0 shared_state synced to active target for sub-ms hot_swap math
+        if arm in self.engine.dual_arm.channels:
+            ch = self.engine.dual_arm.channels[arm]
+            prev_rpy = ch.actual_tcp[3:6] if len(ch.actual_tcp) >= 6 else (0.0, 0.0, 0.0)
+            goal6 = (float(p_goal[0]), float(p_goal[1]), float(p_goal[2]), prev_rpy[0], prev_rpy[1], prev_rpy[2])
+            ch.shared_state.hot_swap(goal6, phase_name="live_goto_cruise", respect_commit_lock=False)
+
+        orig_grip = kw.get("grip")
+        total_steps = 0
+        accumulated_notes: List[str] = []
+        last_move = None
+        for seg_idx in range(n_segs):
+            # Recompute smooth linear interpolation from current live position to (possibly hot-swapped) goal
+            rem_segs = n_segs - seg_idx
+            frac = 1.0 / float(rem_segs)
+            seg_pt = p_cur + frac * (p_goal - p_cur)
+            seg_xyz = (float(seg_pt[0]), float(seg_pt[1]), float(seg_pt[2]))
+            # Send grip only on first segment (open on approach) or last segment (close)
+            grip_arg = None
+            if orig_grip is not None:
+                is_open_cmd = (isinstance(orig_grip, str) and orig_grip.lower() == "open") or (
+                    isinstance(orig_grip, (int, float)) and float(orig_grip) > 0.5
+                )
+                if (is_open_cmd and seg_idx == 0) or ((not is_open_cmd) and seg_idx == n_segs - 1):
+                    grip_arg = orig_grip
+
+            last_move = self._call_goto_segment(
+                raw_dispatch,
+                dispatch_lock,
+                arm=arm,
+                seg_xyz=seg_xyz,
+                base_kwargs=kw,
+                grip_override=grip_arg,
+            )
+            total_steps += int(getattr(last_move, "steps", 0) or 0)
+            at_now = getattr(last_move, "at", None)
+            if at_now is not None and len(at_now) >= 3:
+                p_cur = np.asarray([float(at_now[0]), float(at_now[1]), float(at_now[2])], dtype=np.float64)
+
+            # Stop immediately if HexaShell reported blocked/dropped/not reached
+            if bool(getattr(last_move, "blocked", False)) or bool(getattr(last_move, "dropped", False)):
+                break
+
+            # Between segments: poll live pure-RGB monitor for dynamic target shift / sudden obstacle!
+            if seg_idx < n_segs - 1:
+                receipt = self._poll_pure_rgb_monitor(raw_dispatch, dispatch_lock, arm=arm)
+                if receipt is not None and bool(getattr(receipt, "accepted", False)):
+                    action_taken = str(getattr(receipt, "action_taken", "") or "")
+                    if action_taken == "hot_swap":
+                        res_goal = getattr(receipt, "residual_goal", None)
+                        if res_goal is not None and len(res_goal) >= 3:
+                            p_goal = np.asarray([float(res_goal[0]), float(res_goal[1]), float(res_goal[2])], dtype=np.float64)
+                            self.stats["midmotion_hot_swaps"] += 1
+                            accumulated_notes.append(
+                                f"[sys0_preempt] mid-flight hot_swap chase -> ({p_goal[0]:.3f}, {p_goal[1]:.3f}, {p_goal[2]:.3f})"
+                            )
+                    elif action_taken == "abort_replan":
+                        self.stats["midmotion_aborts"] += 1
+                        accumulated_notes.append(
+                            f"[sys0_preempt] aborted remaining {n_segs - 1 - seg_idx} segment(s) for replan: "
+                            f"{getattr(receipt, 'reason', 'disturbance')}"
+                        )
+                        if hasattr(last_move, "reached"):
+                            try:
+                                last_move.reached = False
+                            except Exception:
+                                pass
+                        break
+
+        if last_move is not None:
+            if hasattr(last_move, "steps"):
+                try:
+                    last_move.steps = total_steps
+                except Exception:
+                    pass
+            if accumulated_notes and hasattr(last_move, "notes") and isinstance(last_move.notes, list):
+                last_move.notes.extend(accumulated_notes)
+        return last_move
+
+    def _dispatch_gripper(
+        self,
+        raw_dispatch: Callable[[str, tuple, dict], Any],
+        dispatch_lock: Any,
+        args: tuple,
+        kwargs: dict,
+    ) -> Any:
+        """Run Pre-Close / Pre-Open commit-time gate before locking into gripper, plus D17 backoff."""
+        if self.cfg.benchmark == "robodojo":
+            arm = str(args[0]) if len(args) >= 1 else str(kwargs.get("arm", "left"))
+            opening = args[1] if len(args) >= 2 else kwargs.get("opening", "close")
+        else:
+            arm = "single"
+            opening = args[0] if len(args) >= 1 else kwargs.get("opening", "close")
+
+        is_close = (isinstance(opening, str) and opening.lower() == "close") or (
+            isinstance(opening, (int, float)) and float(opening) <= 0.05
+        )
+
+        # Pre-Close / Pre-Open visual check BEFORE entering commit_lock
+        if self.cfg.enable_pre_commit_gate and self._on_rgb_frame_cb is not None:
+            receipt = self._poll_pure_rgb_monitor(raw_dispatch, dispatch_lock, arm=arm)
+            if receipt is not None and bool(getattr(receipt, "accepted", False)):
+                action_taken = str(getattr(receipt, "action_taken", "") or "")
+                if action_taken == "abort_replan":
+                    self.stats["pre_commit_intercepts"] += 1
+                    # Return live state note cleanly instead of executing an irreversible miss/drop
+                    with dispatch_lock:
+                        out = raw_dispatch("gripper", args, kwargs) if not is_close else raw_dispatch("wait", (1,), {})
+                    if hasattr(out, "notes") and isinstance(out.notes, list):
+                        out.notes.append(
+                            f"[sys0_pre_commit_gate] disturbance before gripper({opening!r}): {getattr(receipt, 'reason', '')}"
+                        )
+                    return out
+
+        with dispatch_lock:
+            res = raw_dispatch("gripper", args, kwargs)
+
+        # D17 consecutive grasp-failure backoff tracking
+        if is_close and self.cfg.enable_d17_grasp_backoff:
+            holding = getattr(res, "holding", None)
+            if holding is True:
+                self.engine.preempt_engine.record_grasp_outcome(arm, succeeded=True)
+            elif holding is False:
+                wait_steps, retract_z = self.engine.preempt_engine.record_grasp_outcome(arm, succeeded=False)
+                if wait_steps >= 24:
+                    self.stats["d17_backoffs"] += 1
+                    if hasattr(res, "notes") and isinstance(res.notes, list):
+                        res.notes.append(
+                            f"[sys0_d17_backoff] consecutive grasp failure detected; "
+                            f"recommend +{retract_z*100:.0f}cm lift & ~{wait_steps} step settle before retry"
+                        )
+        return res
+
+    def _dispatch_both(
+        self,
+        raw_dispatch: Callable[[str, tuple, dict], Any],
+        dispatch_lock: Any,
+        args: tuple,
+        kwargs: dict,
+    ) -> Any:
+        """RoboDojo `both()` with K=4 collision-free homotopy recovery on inter-arm clash."""
+        try:
+            with dispatch_lock:
+                return raw_dispatch("both", args, kwargs)
+        except Exception as exc:
+            msg = str(exc).lower()
+            is_arm_clash = ("come within" in msg or "each other" in msg)
+            if not (self.cfg.enable_bimanual_k4_recovery and is_arm_clash):
+                raise
+            left_spec = kwargs.get("left")
+            right_spec = kwargs.get("right")
+            if not (isinstance(left_spec, Mapping) and isinstance(right_spec, Mapping)):
+                raise
+            if "left" not in self.engine.kin_by_arm or "right" not in self.engine.kin_by_arm:
+                raise
+            l_xyz = left_spec.get("xyz")
+            r_xyz = right_spec.get("xyz")
+            if l_xyz is None or r_xyz is None:
+                raise
+            # Compute K=4 collision-free homotopy waypoints and execute as 2-leg safe move
+            l_rpy = self.engine.dual_arm.get_channel("left").actual_tcp[3:6]
+            r_rpy = self.engine.dual_arm.get_channel("right").actual_tcp[3:6]
+            k4 = self.engine.both(
+                (float(l_xyz[0]), float(l_xyz[1]), float(l_xyz[2]), *l_rpy),
+                (float(r_xyz[0]), float(r_xyz[1]), float(r_xyz[2]), *r_rpy),
+            )
+            if not (k4.ok and k4.left_plan and k4.right_plan and k4.left_plan.joint_waypoints and k4.right_plan.joint_waypoints):
+                raise
+            mid_ql = k4.left_plan.joint_waypoints[len(k4.left_plan.joint_waypoints) // 2]
+            mid_qr = k4.right_plan.joint_waypoints[len(k4.right_plan.joint_waypoints) // 2]
+            mid_pl, _ = self.engine.kin_by_arm["left"].fk_tcp(mid_ql)
+            mid_pr, _ = self.engine.kin_by_arm["right"].fk_tcp(mid_qr)
+            via_l = dict(left_spec)
+            via_r = dict(right_spec)
+            via_l["xyz"] = (float(mid_pl[0]), float(mid_pl[1]), float(mid_pl[2]))
+            via_r["xyz"] = (float(mid_pr[0]), float(mid_pr[1]), float(mid_pr[2]))
+            via_l.pop("by", None)
+            via_r.pop("by", None)
+            self.stats["k4_recoveries"] += 1
+            with dispatch_lock:
+                raw_dispatch("both", (), {"left": via_l, "right": via_r, "together": bool(kwargs.get("together", True))})
+                return raw_dispatch("both", args, kwargs)
+
+    def wrap_dispatch(
+        self,
+        raw_dispatch: Callable[[str, tuple, dict], Any],
+        dispatch_lock: Any,
+    ) -> Callable[[str, tuple, dict], Any]:
+        """Return a wrapped `dispatch(name, args, kwargs)` activating live System-0 control."""
+
+        def _wrapped(name: str, args: tuple, kwargs: dict) -> Any:
+            op = str(name or "").strip().lower()
+            if op == "goto":
+                return self._dispatch_preemptible_goto(raw_dispatch, dispatch_lock, args, kwargs)
+            if op == "gripper":
+                return self._dispatch_gripper(raw_dispatch, dispatch_lock, args, kwargs)
+            if op == "both" and self.cfg.benchmark == "robodojo":
+                return self._dispatch_both(raw_dispatch, dispatch_lock, args, kwargs)
+            with dispatch_lock:
+                return raw_dispatch(name, args, kwargs)
+
+        return _wrapped
