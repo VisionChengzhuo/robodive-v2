@@ -678,6 +678,11 @@ class RoboDiveV2Runtime:
                 enable_segmented_preempt=False,
                 enable_pre_commit_gate=(config.mode == "robodive_v2" and config.enable_sys0_midmotion_preempt),
                 enable_pre_commit_chase=(config.mode == "robodive_v2" and config.enable_sys0_midmotion_preempt),
+                enable_pre_open_chase=(
+                    config.mode == "robodive_v2"
+                    and config.enable_checkpoint_mask_tracker
+                    and config.enable_carry_receptacle_tracking
+                ),
                 enable_d17_grasp_backoff=(
                     config.mode == "robodive_v2"
                     and config.enable_sys0_midmotion_preempt

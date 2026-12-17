@@ -1088,8 +1088,15 @@ def test_wave8_phase2_opt_in_ablation_switches() -> None:
         assert rt_p2.live_sys1_hook.checkpoint_tracker is not None
         assert rt_p2.live_sys1_hook.checkpoint_tracker.base_url == "http://127.0.0.1:18771"
         assert rt_p2.live_sys1_hook.checkpoint_tracker.timeout_s >= 1.5
+        assert rt_p2.live_sys0_hook.cfg.enable_pre_open_chase is True
     finally:
         rt_p2.close()
+
+    rt_def = RoboDiveV2Runtime(a_def)
+    try:
+        assert rt_def.live_sys0_hook.cfg.enable_pre_open_chase is False
+    finally:
+        rt_def.close()
 
     a_p2_sync = config_from_args(
         ap.parse_args(
@@ -1107,6 +1114,7 @@ def test_wave8_phase2_opt_in_ablation_switches() -> None:
         assert rt_sync.live_sys1_hook.enable_checkpoint_mask_tracker is False
         assert rt_sync.live_sys1_hook.enable_carry_receptacle_tracking is False
         assert rt_sync.live_sys1_hook.checkpoint_tracker is None
+        assert rt_sync.live_sys0_hook.cfg.enable_pre_open_chase is False
         sw = a_p2_sync.metadata_dict()["switches"]
         assert sw["checkpoint_mask_tracker"] is False and sw["carry_receptacle_tracking"] is False
     finally:
