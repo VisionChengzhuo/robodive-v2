@@ -477,8 +477,10 @@ class MidMotionPreemptEngine:
             if env_lim.support_plane_valid:
                 cand_pose = clamp_safety_envelope(cand_pose, env_lim)
 
+        # Only invoke kinematic reachability check for the hot-swap chase band (`< replan_disp_m`);
+        # large displacements (`>= replan_disp_m`) always take the sub-0.1ms abort_replan fast path!
         reachable = True
-        if cand_pose is not None and self._reachability_fn is not None:
+        if cand_pose is not None and disp_m < self.cfg.replan_disp_m and self._reachability_fn is not None:
             reachable = bool(self._reachability_fn(sig.arm, cand_pose))
 
         # Tier A: Small-to-medium displacement -> instant sub-ms SmoothHotSwapOTG chase!
