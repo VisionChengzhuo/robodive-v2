@@ -1155,6 +1155,8 @@ def test_wave8_phase2_opt_in_ablation_switches() -> None:
             self.trimmed = 0
         def live_counts(self):
             return (12, self._live_bytes)
+        def wire(self):
+            return [{"role": "user", "content": "x" * max(100, self._live_bytes // 1000)}]
         def trim(self):
             if self._live_bytes > self.bytes_max:
                 self.trimmed += 4
@@ -1832,6 +1834,291 @@ def test_wave9_codex2_hardening_all_p0_p1() -> None:
         ic.dispatch("gripper", ("open",), {})
     with pytest.raises(CallFailed, match="carry_slip_detected"):
         ic.dispatch("home", (), {})
+
+
+def test_wave10_codex4_hardening_all_p0_p1() -> None:
+    """Verify all Codex Ultra #4 (`audit_20261218_0725.md`) duplex-core P0/P1 fixes:
+    1) P0-A: Incomplete SSE stream (unexpected EOF, `response.incomplete`, deadline expiry)
+       MUST mark `reply.completed is False` and `StreamedCellExecutor.finish_stream(..., allow_incomplete_tail=False)`
+       MUST NEVER execute an unterminated trailing statement like `robot.gripper('open')`!
+    2) P0-5: `ResponsesApiGateway` equal-count history replacement clears stale `_preserved_outputs`
+       via assistant message fingerprint + `call_id` matching; `_recover_from_413_payload_too_large`
+       fails closed (`0`) when `conv.wire()` is missing or raises during serialization.
+    3) P0-D: Per-arm intentional release tracking in `both(left=dict(grip='open'), right=dict(by=...))`
+       NEVER masks right-arm holding loss; `_classify_single_grip_val(True)` classifies bool `True` as open.
+    4) P1-4: `StreamedCellExecutor.first_step_before` captures exact pre-motion `sim_step` (0 inter-cell gap);
+       `RealtimeHoldStillTicker.telemetry_dict()` records `expected_ticks`, `steps_ticked`, `tick_errors`, `pause_count`.
+    """
+    import json
+    from types import SimpleNamespace
+    from robodive_v2.duplex.contracts import DuplexConfig
+    from robodive_v2.duplex.engine import (
+        DuplexDispatchInterceptor,
+        DuplexEpisodeRunner,
+        RealtimeHoldStillTicker,
+        StatementExecOutcome,
+        StreamedCellExecutor,
+    )
+    from robodive_v2.duplex.latency_tracker import LatencyBreakdownTracker
+    from robodive_v2.duplex.responses_gateway import ResponsesApiGateway
+    from robodive_v2.duplex.safety_boundary import SafetyBoundaryController
+    from robodive_v2.duplex.streaming_gateway import StreamingGatewayAdapter
+
+    # 1) P0-A: Unexpected EOF, response.incomplete, and deadline expiry NEVER flush trailing incomplete code
+    def _chat_delta(arg_piece: str) -> str:
+        return json.dumps(
+            {
+                "choices": [
+                    {
+                        "index": 0,
+                        "delta": {
+                            "tool_calls": [
+                                {
+                                    "index": 0,
+                                    "id": "call_1",
+                                    "type": "function",
+                                    "function": {"name": "python", "arguments": arg_piece},
+                                }
+                            ]
+                        },
+                    }
+                ]
+            }
+        )
+
+    # 1a) Unexpected EOF (stream closes mid-JSON without `[DONE]` or `finish_reason`)
+    executed_eof: List[str] = []
+    cfg = DuplexConfig(mode="robodive_v2")
+    safety = SafetyBoundaryController(cfg)
+    tracker = LatencyBreakdownTracker(mode="robodive_v2")
+    tracker.start_episode()
+    ex_eof = StreamedCellExecutor(
+        cell_id=1,
+        run_statement=lambda code: (
+            executed_eof.append(code),
+            StatementExecOutcome(output="", error=None, stopped=False, restarted=False, elapsed_s=0.01),
+        )[1],
+        config=cfg,
+        safety=safety,
+        tracker=tracker,
+    )
+    ex_eof.start()
+    gw_eof = StreamingGatewayAdapter(
+        config=cfg,
+        stream_factory=lambda _body: [
+            _chat_delta('{"code": "x = 1\\nrobot.gripper(\'open\')'),
+        ],
+    )
+    rep_eof = gw_eof.ask_streaming(
+        [{"role": "user", "content": "hi"}],
+        [],
+        deadline=time.monotonic() + 30.0,
+        on_tool_arg_delta=lambda idx, name, delta, _ts: ex_eof.on_arg_delta(delta) if name == "python" and idx == 0 else None,
+    )
+    assert rep_eof.completed is False and rep_eof.incomplete_reason == "unexpected_eof"
+    assert ex_eof.json_extractor.finished is False
+    out_eof, _ = ex_eof.finish_stream(time.monotonic(), allow_incomplete_tail=False)
+    assert out_eof.error is not None and "IncompleteStreamError" in out_eof.error
+    assert not any("gripper" in s for s in executed_eof), f"Unexpected EOF executed trailing gripper: {executed_eof}"
+
+    # 1b) Responses API `response.incomplete` MUST set completed=False
+    gw_inc = StreamingGatewayAdapter(
+        config=cfg,
+        stream_factory=lambda _body: [
+            json.dumps({"type": "response.output_item.added", "item": {"type": "function_call", "id": "fc_1", "call_id": "c1", "name": "python"}}),
+            json.dumps({"type": "response.function_call_arguments.delta", "item_id": "fc_1", "delta": '{"code": "robot.gripper(\'open\')'}),
+            json.dumps({"type": "response.incomplete", "response": {"status": "incomplete", "output": []}}),
+        ],
+    )
+    rep_inc = gw_inc.ask_streaming([{"role": "user", "content": "hi"}], [], deadline=time.monotonic() + 30.0)
+    assert rep_inc.completed is False and rep_inc.incomplete_reason == "response.incomplete"
+
+    # 1c) Deadline expiry mid-stream MUST set completed=False and incomplete_reason="deadline_expired"
+    t_fake = [100.0]
+
+    def _advancing_clock() -> float:
+        t_fake[0] += 1.0
+        return t_fake[0]
+
+    gw_dl = StreamingGatewayAdapter(
+        config=cfg,
+        clock=_advancing_clock,
+        stream_factory=lambda _body: [
+            _chat_delta('{"code": "a = 1\\n'),
+            _chat_delta("robot.gripper('open')\"}"),
+            "[DONE]",
+        ],
+    )
+    rep_dl = gw_dl.ask_streaming([{"role": "user", "content": "hi"}], [], deadline=102.5)
+    assert rep_dl.completed is False and rep_dl.incomplete_reason == "deadline_expired"
+
+    # 1d) Clean complete stream marks completed=True and flushes cleanly
+    executed_ok: List[str] = []
+    ex_ok = StreamedCellExecutor(
+        cell_id=2,
+        run_statement=lambda code: (
+            executed_ok.append(code),
+            StatementExecOutcome(output="ok", error=None, stopped=False, restarted=False, elapsed_s=0.01),
+        )[1],
+        config=cfg,
+        safety=safety,
+        tracker=tracker,
+    )
+    ex_ok.start()
+    gw_ok = StreamingGatewayAdapter(
+        config=cfg,
+        stream_factory=lambda _body: [
+            _chat_delta('{"code": "a = 1\\nb = 2"}'),
+            json.dumps({"choices": [{"index": 0, "delta": {}, "finish_reason": "tool_calls"}]}),
+            "[DONE]",
+        ],
+    )
+    rep_ok = gw_ok.ask_streaming(
+        [{"role": "user", "content": "hi"}],
+        [],
+        deadline=time.monotonic() + 30.0,
+        on_tool_arg_delta=lambda idx, name, delta, _ts: ex_ok.on_arg_delta(delta) if name == "python" and idx == 0 else None,
+    )
+    assert rep_ok.completed is True and rep_ok.incomplete_reason is None
+    assert ex_ok.json_extractor.finished is True
+    ex_ok.finish_stream(time.monotonic(), allow_incomplete_tail=True)
+    assert any("b = 2" in s for s in executed_ok)
+
+    # 2) P0-5: Equal-count history replacement clears stale `_preserved_outputs`; 413 fails closed on wire error
+    rgw = ResponsesApiGateway(
+        base_url="http://127.0.0.1:9/v1",
+        api_key="test",
+        model="gpt-6.2-astra",
+        preserve_reasoning_output=True,
+    )
+    try:
+        rgw.record_assistant_output(
+            0,
+            [
+                {"type": "reasoning", "id": "rs_old", "encrypted_content": "OLD_SECRET"},
+                {"type": "function_call", "call_id": "call_old", "name": "python", "arguments": '{"code": "x=1"}'},
+            ],
+        )
+        # First call with original assistant message (matching call_id) retains preserved output
+        body_orig = rgw.body(
+            [
+                {"role": "user", "content": "u0"},
+                {
+                    "role": "assistant",
+                    "content": None,
+                    "tool_calls": [{"id": "call_old", "type": "function", "function": {"name": "python", "arguments": '{"code": "x=1"}'}}],
+                },
+            ],
+            [],
+        )
+        assert any(it.get("id") == "rs_old" for it in body_orig["input"])
+        assert len(rgw._preserved_outputs) == 1
+        # Equal-count replacement with DIFFERENT assistant message MUST purge stale preserved reasoning!
+        body_rep = rgw.body(
+            [
+                {"role": "user", "content": "summary"},
+                {
+                    "role": "assistant",
+                    "content": None,
+                    "tool_calls": [{"id": "call_new", "type": "function", "function": {"name": "python", "arguments": '{"code": "y=2"}'}}],
+                },
+            ],
+            [],
+        )
+        assert not any(it.get("id") == "rs_old" for it in body_rep["input"])
+        assert len(rgw._preserved_outputs) == 0
+    finally:
+        rgw.close()
+
+    class _BadWireConv:
+        bytes_max = 4_000_000
+        def live_counts(self):
+            return (10, 3_000_000)
+        def wire(self):
+            return [{"role": "user", "content": object()}]  # non-JSON-serializable
+        def trim(self):
+            return [1]
+
+    assert DuplexEpisodeRunner._recover_from_413_payload_too_large(SimpleNamespace(conv=_BadWireConv())) == 0
+    assert DuplexEpisodeRunner._recover_from_413_payload_too_large(SimpleNamespace(conv=SimpleNamespace(bytes_max=4_000_000, trim=lambda: [1]))) == 0
+
+    # 3) P0-D: Per-arm intentional release in `both()` + bool `True` open classification
+    assert DuplexDispatchInterceptor._classify_single_grip_val(True) == (True, False)
+    assert DuplexDispatchInterceptor._classify_single_grip_val(False) == (False, True)
+    assert DuplexDispatchInterceptor._classify_single_grip_val("0.85") == (True, False)
+    assert DuplexDispatchInterceptor._classify_single_grip_val("0.0") == (False, True)
+
+    fk_state = {
+        "arms": {
+            "left": {"at": (0.2, 0.2, 0.8), "holding": True, "width": 0.04},
+            "right": {"at": (0.2, -0.2, 0.8), "holding": True, "width": 0.04},
+        }
+    }
+
+    def _raw_both_slip(name: str, args: tuple, kwargs: dict):
+        if name == "both":
+            # Left intentionally opens; right was NOT commanded to open yet dropped!
+            fk_state["arms"]["left"]["holding"] = False
+            fk_state["arms"]["right"]["holding"] = False
+            return SimpleNamespace(reached=True, blocked=False, dropped=False, notes=[])
+        return "ok"
+
+    ic_bi = DuplexDispatchInterceptor(
+        _raw_both_slip,
+        config=cfg,
+        safety=SafetyBoundaryController(cfg),
+        tracker=tracker,
+        get_current_fk=lambda: {
+            "arms": {k: dict(v) for k, v in fk_state["arms"].items()}
+        },
+    )
+    ic_bi.dispatch("both", (), {"left": {"grip": "open"}, "right": {"by": (0.0, 0.0, 0.1)}})
+    assert ic_bi.last_slip_abort_reason is not None and "right" in ic_bi.last_slip_abort_reason
+    assert ic_bi._slip_blind_block_active is True
+
+    # 4) P1-4: StreamedCellExecutor records pre-motion `first_step_before` + RealtimeHoldStillTicker telemetry
+    sim_step_box = [10]
+
+    def _advancing_kernel(code: str) -> StatementExecOutcome:
+        sim_step_box[0] += 7
+        return StatementExecOutcome(output="moved", error=None, stopped=False, restarted=False, elapsed_s=0.01)
+
+    ex_step = StreamedCellExecutor(
+        cell_id=3,
+        run_statement=_advancing_kernel,
+        config=cfg,
+        safety=safety,
+        tracker=tracker,
+        get_sim_step=lambda: sim_step_box[0],
+    )
+    ex_step.start()
+    ex_step.on_arg_delta('{"code": "robot.goto((0.1, 0.2, 0.3))\\n"}')
+    ex_step.finish_stream(time.monotonic(), allow_incomplete_tail=True)
+    assert ex_step.initial_sim_step == 10
+    assert ex_step.first_step_before == 10
+    assert sim_step_box[0] == 17
+
+    err_calls = [0]
+
+    def _flaky_tick():
+        err_calls[0] += 1
+        if err_calls[0] == 1:
+            raise RuntimeError("transient_rpc_blip")
+
+    tk_tel = RealtimeHoldStillTicker(
+        _flaky_tick,
+        hz=100.0,
+        stop_cond=lambda: err_calls[0] >= 4,
+    )
+    tk_tel.start()
+    time.sleep(0.08)
+    tk_tel.stop()
+    td = tk_tel.telemetry_dict()
+    assert td["tick_errors"] == 1
+    assert td["steps_ticked"] >= 2
+    assert td["expected_ticks"] >= 1
+    assert td["last_error"] is not None and "transient_rpc_blip" in td["last_error"]
+
 
 
 

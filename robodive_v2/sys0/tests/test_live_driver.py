@@ -95,6 +95,7 @@ class TestSys0LiveMotionHook(unittest.TestCase):
             config=LiveMotionHookConfig(benchmark="liberopro2", enable_segmented_preempt=True),
             on_rgb_frame_cb=on_rgb_hotswap,
         )
+        hook.set_active_anchor("single", "target_0")
         wrapped = hook.wrap_dispatch(raw_dispatch, threading.RLock())
         mv = wrapped("goto", ((0.54, 0.00, 0.30),), {})
         self.assertFalse(depth_called[0])
@@ -130,6 +131,7 @@ class TestSys0LiveMotionHook(unittest.TestCase):
             config=LiveMotionHookConfig(benchmark="liberopro2", enable_segmented_preempt=True),
             on_rgb_frame_cb=on_rgb_abort,
         )
+        hook2.set_active_anchor("single", "target_0")
         wrapped2 = hook2.wrap_dispatch(raw_dispatch, threading.RLock())
         mv2 = wrapped2("goto", ((0.62, 0.00, 0.30),), {})
         # Aborted right after segment 1 instead of executing all 4 segments!
@@ -175,6 +177,7 @@ class TestSys0LiveMotionHook(unittest.TestCase):
                 ),
             ),
         )
+        hook.set_active_anchor("single", "target_0")
         wrapped = hook.wrap_dispatch(raw_dispatch, threading.RLock())
         res = wrapped("gripper", ("close",), {})
         self.assertEqual(grip_calls[0], 0)
@@ -209,11 +212,13 @@ class TestSys0LiveMotionHook(unittest.TestCase):
         pr0, _ = rd_eng.kin_by_arm["right"].fk_tcp(q_home["right"])
         both_calls: List[dict] = []
 
+        from hexashell.kernel.host import CallFailed as _Cf
+
         def rd_dispatch(name: str, args: tuple, kwargs: dict) -> Any:
             if name == "both":
                 both_calls.append(dict(kwargs))
                 if len(both_calls) == 1:
-                    raise RuntimeError("the arms would come within 6 cm of each other on the way")
+                    raise _Cf("NotExecuted", "the arms would come within 6 cm of each other on the way")
                 return {"ok": True}
             return None
 
@@ -356,6 +361,7 @@ class TestSys0LiveMotionHook(unittest.TestCase):
         # 3. Pre-Close One-Shot Chase consumes pending D01 8.8cm hot_swap and grasps AT moved target (2-leg)!
         pos[:] = [0.596, 0.159, 0.020]
         goto_calls.clear()
+        hook.set_active_anchor("single", "target_0")
         ep_u, _, g_r, anc_i, goal_r, _ = hook.get_binding_tuple("single")
         pending.append(
             PreemptReceipt(
@@ -370,7 +376,7 @@ class TestSys0LiveMotionHook(unittest.TestCase):
                 grasp_rev=g_r,
                 anchor_id=anc_i,
                 goal_rev=goal_r,
-                obs_step=50,
+                obs_step=25,
             )
         )
         g = w("gripper", ("close",), {})
@@ -488,6 +494,8 @@ class TestSys0LiveMotionHook(unittest.TestCase):
 
         both_calls: List[dict] = []
 
+        from hexashell.kernel.host import CallFailed as _Cf4
+
         def rd_dispatch_k4(name: str, args: tuple, kwargs: dict) -> Any:
             if name == "state":
                 return _DualSt(
@@ -497,7 +505,7 @@ class TestSys0LiveMotionHook(unittest.TestCase):
             if name == "both":
                 both_calls.append(dict(kwargs))
                 if len(both_calls) == 1:
-                    raise RuntimeError("the arms would come within 5 cm of each other on the way")
+                    raise _Cf4("NotExecuted", "the arms would come within 5 cm of each other on the way")
                 return {"ok": True}
             return None
 
@@ -534,7 +542,7 @@ class TestSys0LiveMotionHook(unittest.TestCase):
                     right=_ArmSt(at=(float(pr_live[0]), float(pr_live[1]), float(pr_live[2])), joints=tuple(q_live_r)),
                 )
             if name == "both":
-                raise RuntimeError("the arms would come within 4 cm of each other on the way")
+                raise _Cf4("NotExecuted", "the arms would come within 4 cm of each other on the way")
             if name == "goto":
                 seq_gotos.append((args[0], args[1] if len(args) > 1 else None, dict(kwargs)))
                 return _MockMove(at=args[1] if len(args) > 1 else (0.0, 0.0, 0.9), steps=7)
@@ -1005,6 +1013,7 @@ class TestSys0LiveMotionHook(unittest.TestCase):
             on_rgb_frame_cb=on_rgb,
             is_dynamic_motion_detected_fn=lambda: dyn_flag[0],
         )
+        hook.set_active_anchor("single", "target_0")
         w = hook.wrap_dispatch(raw_dispatch, threading.RLock())
 
         # 1. Static episode (dyn_flag=False): 0 segmented gotos (0 step tax!)
@@ -1076,7 +1085,9 @@ class TestSys0LiveMotionHook(unittest.TestCase):
                 return _MockMove(at=args[1], steps=4, reached=True)
             if name == "both":
                 if not staggered_done[0]:
-                    raise RuntimeError("arms would come within 4 cm of each other")
+                    from hexashell.kernel.host import CallFailed as _Cf7
+
+                    raise _Cf7("NotExecuted", "arms would come within 4 cm of each other")
                 return _MockMove(at=(0.40, 0.0, 1.00), steps=10, reached=True)
             return None
 
@@ -1292,12 +1303,12 @@ class TestSys0LiveMotionHook(unittest.TestCase):
             if name == "both":
                 both_count[0] += 1
                 if both_count[0] == 1:
-                    raise RuntimeError("arms would come within 4 cm of each other")
+                    raise CallFailed("NotExecuted", "arms would come within 4 cm of each other")
                 if both_count[0] == 2:
                     # K=4 Leg 1 (midpoint via) SUCCEEDS!
                     return _MockMove(at=(0.35, 0.0, 1.10), steps=5, reached=True)
                 # K=4 Leg 2 FAILS!
-                raise RuntimeError("arms would come within 5 cm of each other on final leg")
+                raise CallFailed("NotExecuted", "arms would come within 5 cm of each other on final leg")
             if name == "goto":
                 seq_gotos.append((args[0], args[1], dict(kwargs)))
                 return _MockMove(at=args[1], steps=6, reached=True)
@@ -1308,15 +1319,13 @@ class TestSys0LiveMotionHook(unittest.TestCase):
         fake_plan = type("_Plan", (), {"joint_waypoints": [q_init["left"], q_init["left"], q_init["left"]]})()
         eng_rd.both = lambda *a, **kw: type("_OkK4", (), {"ok": True, "left_plan": fake_plan, "right_plan": fake_plan})()
         w_rd2 = hook_rd.wrap_dispatch(partial_k4_dispatch, threading.RLock())
-        w_rd2("both", (), {"left": {"by": (0.20, 0.0, 0.0)}, "right": {"by": (0.10, 0.0, 0.0)}})
-        # BiKC stagger MUST BE SKIPPED (k4_stagger_recoveries == 0), falling straight to 2 absolute sequential gotos!
+        # Codex #4 P0-D: after K=4 Leg 1 already moved physically, MUST stop & re-raise (NEVER fall through
+        # to BiKC stagger OR uncounted sequential fallback)!
+        with self.assertRaises(CallFailed):
+            w_rd2("both", (), {"left": {"by": (0.20, 0.0, 0.0)}, "right": {"by": (0.10, 0.0, 0.0)}})
         self.assertEqual(hook_rd.stats["k4_stagger_recoveries"], 0)
-        self.assertEqual(hook_rd.stats["k4_sequential_fallbacks"], 1)
-        self.assertEqual(len(seq_gotos), 2)
-        self.assertNotIn("by", seq_gotos[0][2])
-        self.assertNotIn("by", seq_gotos[1][2])
-        self.assertAlmostEqual(seq_gotos[0][1][0], 0.45, places=3)
-        self.assertAlmostEqual(seq_gotos[1][1][0], 0.35, places=3)
+        self.assertEqual(hook_rd.stats["k4_sequential_fallbacks"], 0)
+        self.assertEqual(len(seq_gotos), 0)
 
     def test_wave8_opt_in_pre_open_chase_and_once_only_abort_override(self) -> None:
         eng = build_liberopro2_panda_sys0_engine()
@@ -1371,6 +1380,7 @@ class TestSys0LiveMotionHook(unittest.TestCase):
             config=LiveMotionHookConfig(benchmark="liberopro2", enable_pre_open_chase=True),
             consume_pending_receipt_fn=consume_rc,
         )
+        hook_on.set_active_anchor("single", "receptacle_0")
         w_on = hook_on.wrap_dispatch(raw_dispatch, threading.RLock())
         pending_rc.clear()
         ep_on, _, gr_on, anc_on, gl_on, _ = hook_on.get_binding_tuple("single")
@@ -1400,7 +1410,8 @@ class TestSys0LiveMotionHook(unittest.TestCase):
         self.assertEqual(hook_on.stats["pre_commit_intercepts"], 1)
         self.assertTrue(any("observed_new_xy=(0.560, 0.040)" in n for n in g_hot_ref.notes))
         self.assertTrue(any("opening again here will open" in n for n in g_hot_ref.notes))
-        # Explicit retry within 3.5cm opens immediately (clears once-only lock)
+        # Explicit retry after fresh look() within 3.5cm opens immediately (clears once-only lock)
+        w_on("look", (), {})
         w_on("gripper", ("open",), {})
         self.assertEqual(open_calls[0], 1)
 
@@ -1428,7 +1439,8 @@ class TestSys0LiveMotionHook(unittest.TestCase):
         self.assertTrue(g_ref.holding)
         self.assertEqual(g_ref.steps, 0)
         self.assertTrue(any("opening again here will open" in n for n in g_ref.notes))
-        # Explicit retry within 3.5cm MUST open immediately (never deadlock!)
+        # Explicit retry after fresh look() within 3.5cm MUST open immediately (never deadlock!)
+        w_on("look", (), {})
         pending_rc.append(
             PreemptReceipt(
                 accepted=True,
@@ -1769,7 +1781,8 @@ class TestSys0LiveMotionHook(unittest.TestCase):
         g_ref2 = w("gripper", ("opened",), {})
         self.assertEqual(open_calls[0], 0)
         self.assertTrue(g_ref2.holding)
-        # Retry with SAME anchor_id="plate_2" -> obeys immediately!
+        # Retry with SAME anchor_id="plate_2" after fresh look() -> obeys immediately!
+        w("look", (), {})
         w("gripper", ("opened",), {})
         self.assertEqual(open_calls[0], 1)
 
@@ -2016,6 +2029,197 @@ class TestSys0LiveMotionHook(unittest.TestCase):
         )
         self.assertEqual(Sys0LiveMotionHook._classify_grip_cmd("0.8"), (True, False))
         self.assertEqual(Sys0LiveMotionHook._classify_grip_cmd("0.0"), (False, True))
+
+    def test_wave10_codex4_p0c_p0d_and_dynamic_root_causes(self) -> None:
+        """Wave-10 Codex #4 P0-C/P0-D + Dynamic #1/#3 overhead inventory, wide-grasp verify & micro-stall."""
+        from hexashell.kernel.host import CallFailed
+
+        eng = build_liberopro2_panda_sys0_engine()
+        sim_step = [100]
+        open_calls = [0]
+        seen_goto_grips: List[Any] = []
+        pending_rc: List[PreemptReceipt] = []
+
+        @dataclass
+        class _WideGrip:
+            holding: bool = True
+            width_m: float = 0.078
+            notes: List[str] = field(default_factory=list)
+
+        grip_width = [0.078]
+
+        def raw_dispatch(name: str, args: tuple, kwargs: dict) -> Any:
+            if name == "state":
+                return _MockState(at=(0.50, 0.00, 0.14), holding=True, step=sim_step[0])
+            if name == "look":
+                return {"ok": True}
+            if name == "goto":
+                seen_goto_grips.append(kwargs.get("grip"))
+                sim_step[0] += 8
+                return _MockMove(at=args[0], steps=8, reached=True)
+            if name == "gripper":
+                op_v = args[0] if args else kwargs.get("opening")
+                if op_v in ("open", "opened") or op_v is True:
+                    open_calls[0] += 1
+                    return _MockGrip(holding=False)
+                return _WideGrip(holding=True, width_m=grip_width[0])
+            return None
+
+        hook = Sys0LiveMotionHook(
+            eng,
+            config=LiveMotionHookConfig(benchmark="liberopro2", enable_pre_open_chase=True),
+            consume_pending_receipt_fn=lambda _a: pending_rc.pop(0) if pending_rc else None,
+        )
+        hook.on_generation_change(1)
+        ep_u, _, gr_u, _, gl_u, _ = hook.get_binding_tuple("single")
+
+        # 1. P0-C ALL 6 direct probes:
+        # (a) Both anchors empty -> REJECTED!
+        self.assertFalse(
+            hook._is_receipt_valid_for_binding(
+                PreemptReceipt(True, False, "abort_replan", 0.05, "single", episode_uid=ep_u, grasp_rev=gr_u, anchor_id="", goal_rev=gl_u, obs_step=100, generation=1),
+                arm="single",
+                cur_sim_step=100,
+            )
+        )
+        hook.set_active_anchor("single", "receptacle_1")
+        # (b) Future generation 999 vs current 1 -> REJECTED!
+        self.assertFalse(
+            hook._is_receipt_valid_for_binding(
+                PreemptReceipt(True, False, "abort_replan", 0.05, "single", episode_uid=ep_u, grasp_rev=gr_u, anchor_id="receptacle_1", goal_rev=gl_u, obs_step=100, generation=999),
+                arm="single",
+                cur_sim_step=100,
+            )
+        )
+        # (c) Future obs_step 101 vs current 100 -> REJECTED!
+        self.assertFalse(
+            hook._is_receipt_valid_for_binding(
+                PreemptReceipt(True, False, "abort_replan", 0.05, "single", episode_uid=ep_u, grasp_rev=gr_u, anchor_id="receptacle_1", goal_rev=gl_u, obs_step=101, generation=1),
+                arm="single",
+                cur_sim_step=100,
+            )
+        )
+        # (d) Stale obs_step 1 vs current 100 without motion boundary -> REJECTED!
+        self.assertFalse(
+            hook._is_receipt_valid_for_binding(
+                PreemptReceipt(True, False, "abort_replan", 0.05, "single", episode_uid=ep_u, grasp_rev=gr_u, anchor_id="receptacle_1", goal_rev=gl_u, obs_step=1, generation=1),
+                arm="single",
+                cur_sim_step=100,
+            )
+        )
+        # (e) Boolean True -> open, False -> close!
+        self.assertEqual(Sys0LiveMotionHook._classify_grip_cmd(True), (True, False))
+        self.assertEqual(Sys0LiveMotionHook._classify_grip_cmd(False), (False, True))
+
+        # (f) Immediate same-step same-frame retry after refused open -> STILL REFUSED; after look() -> OBEYED!
+        w = hook.wrap_dispatch(raw_dispatch, threading.RLock())
+        mk_rc = lambda step_v: PreemptReceipt(
+            True, False, "abort_replan", 0.05, "single",
+            residual_goal=(0.60, 0.05, 0.14, math.pi, 0.0, 0.0),
+            episode_uid=ep_u, grasp_rev=gr_u, anchor_id="receptacle_1", goal_rev=gl_u, obs_step=step_v, generation=1,
+            reason="receptacle_shift",
+        )
+        pending_rc.append(mk_rc(100))
+        g1 = w("gripper", (True,), {})
+        self.assertEqual(open_calls[0], 0)
+        self.assertTrue(g1.holding)
+        # Immediate retry without look() or step advance -> STILL blocked!
+        pending_rc.append(mk_rc(100))
+        g2 = w("gripper", (True,), {})
+        self.assertEqual(open_calls[0], 0)
+        self.assertTrue(g2.holding)
+        # Fresh look() advances frame -> explicit retry obeys immediately!
+        w("look", (), {})
+        pending_rc.append(mk_rc(100))
+        w("gripper", (True,), {})
+        self.assertEqual(open_calls[0], 1)
+
+        # (g) Loaded embedded `goto(..., grip='open')` routed through Pre-Open gate -> strips grip!
+        pending_rc.clear()
+        _, _, gr_emb, _, gl_emb, _ = hook.get_binding_tuple("single")
+        pending_rc.append(
+            PreemptReceipt(
+                True, False, "abort_replan", 0.05, "single",
+                residual_goal=(0.62, 0.04, 0.14, math.pi, 0.0, 0.0),
+                episode_uid=ep_u, grasp_rev=gr_emb, anchor_id="receptacle_1", goal_rev=gl_emb, obs_step=100, generation=1,
+                reason="embedded_open_shift",
+            )
+        )
+        mv_emb = w("goto", ((0.52, 0.00, 0.10),), {"grip": "open"})
+        self.assertIsNone(seen_goto_grips[-1])  # Stripped grip so payload was NOT dropped!
+        self.assertEqual(hook.stats["embedded_open_intercepts"], 1)
+        self.assertTrue(any("embedded release blocked" in n for n in mv_emb.notes))
+
+        # 2. Dynamic #3: suspicious nearly-full-open holding grasp (7.8cm >= 7.2cm) emits [sys0_grasp_verify]!
+        g_wide = w("gripper", ("close",), {})
+        self.assertEqual(hook.stats["suspicious_wide_grasps"], 1)
+        self.assertTrue(any("sys0_grasp_verify" in n for n in g_wide.notes))
+        grip_width[0] = 0.045
+        g_solid = w("gripper", ("close",), {})
+        self.assertEqual(hook.stats["suspicious_wide_grasps"], 1)
+        self.assertFalse(any("sys0_grasp_verify" in n for n in g_solid.notes))
+
+        # 3. Dynamic #1: zero-tabletop-FPR overhead obstruction diagnosis inside repeated [sys0_blocked_inventory]!
+        hook.reset_episode()
+        hook.engine.dual_arm.get_channel("single").is_holding = False
+        # Tabletop block (at_z=0.11m, tz=0.02m) x2 -> standard inventory note, ZERO overhead diagnosis!
+        for _ in range(2):
+            mv_tab = _MockMove(at=(0.55, 0.00, 0.11), steps=10, reached=False, blocked=True)
+            hook._annotate_corridor_guard("single", mv_tab, target_xyz=(0.55, 0.00, 0.02), pitch_deg=90.0)
+        self.assertEqual(hook.stats["overhead_inventory_notes"], 0)
+        self.assertTrue(any("prefer local retract" in n for n in mv_tab.notes))
+        self.assertIsNone(hook.consume_cell_abort_reason())
+
+        # Elevated overhead block (at_z=0.22m, tz=0.17m, dz=5cm, pitch=90) -> 1st hit silent, 2nd diagnoses, 3rd aborts!
+        hook.reset_episode()
+        hook.engine.dual_arm.get_channel("single").is_holding = False
+        mv_o1 = _MockMove(at=(0.68, -0.10, 0.22), steps=12, reached=False, blocked=True)
+        hook._annotate_corridor_guard("single", mv_o1, target_xyz=(0.68, -0.12, 0.17), pitch_deg=90.0)
+        self.assertEqual(hook.stats["overhead_inventory_notes"], 0)
+        mv_o2 = _MockMove(at=(0.68, -0.10, 0.22), steps=12, reached=False, blocked=True)
+        hook._annotate_corridor_guard("single", mv_o2, target_xyz=(0.68, -0.12, 0.17), pitch_deg=90.0)
+        self.assertEqual(hook.stats["overhead_inventory_notes"], 1)
+        self.assertTrue(any("overhead obstruction" in n and "pitch<=45" in n for n in mv_o2.notes))
+        self.assertIsNone(hook.consume_cell_abort_reason())
+        mv_o3 = _MockMove(at=(0.68, -0.10, 0.22), steps=12, reached=False, blocked=True)
+        hook._annotate_corridor_guard("single", mv_o3, target_xyz=(0.68, -0.12, 0.17), pitch_deg=90.0)
+        self.assertEqual(hook.consume_cell_abort_reason(), "repeated_overhead_block:single")
+
+        # 4. RoboDojo micro-step contact stall (4 consecutive 9-step moves <1.2cm) -> warn at 3, abort at 4!
+        q_home = {"left": np.array([0.0, 0.65, 0.85, -0.65, 0.0, 0.0]), "right": np.array([0.0, 0.65, 0.85, -0.65, 0.0, 0.0])}
+        rd_eng = build_robodojo_sys0_engine(q_home)
+        rd_hook = Sys0LiveMotionHook(rd_eng, config=LiveMotionHookConfig(benchmark="robodojo"))
+        for k in range(4):
+            mv_m = _MockMove(at=(0.20, 0.10 + 0.002 * k, 0.90), steps=9, reached=True, blocked=False)
+            rd_hook._annotate_corridor_guard(
+                "left", mv_m, target_xyz=(0.20, 0.15, 0.90), start_xyz=(0.20, 0.10 + 0.002 * k, 0.90), is_contact_cmd=True
+            )
+            if k == 2:
+                self.assertEqual(rd_hook.stats["micro_stall_warnings"], 1)
+                self.assertTrue(any("sys0_micro_stall" in n for n in mv_m.notes))
+        self.assertEqual(rd_hook.consume_cell_abort_reason(), "contact_micro_stall:left")
+
+        # 5. P0-D: `together=True` MUST NEVER decompose into async stagger or sequential when K=4 fails!
+        rd_eng.both = lambda *a, **kw: type("_FailK4", (), {"ok": False})()
+        seq_called = [0]
+
+        def rd_tog_dispatch(name: str, args: tuple, kwargs: dict) -> Any:
+            if name == "both":
+                raise CallFailed("NotExecuted", "the arms would come within 4 cm of each other")
+            if name == "goto":
+                seq_called[0] += 1
+                return _MockMove(at=args[1], steps=7)
+            return None
+
+        w_tog = rd_hook.wrap_dispatch(rd_tog_dispatch, threading.RLock())
+        with self.assertRaises(CallFailed):
+            w_tog(
+                "both",
+                (),
+                {"left": {"xyz": (0.1, 0.1, 0.95)}, "right": {"xyz": (-0.1, 0.1, 0.95)}, "together": True},
+            )
+        self.assertEqual(seq_called[0], 0)
+        self.assertEqual(rd_hook.stats["k4_sequential_fallbacks"], 0)
 
 
 if __name__ == "__main__":

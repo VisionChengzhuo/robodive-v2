@@ -385,6 +385,7 @@ class ResponsesApiGateway(Gateway):
             self._http.headers["x-litellm-session-id"] = self.prompt_cache_key
         self.preserve_reasoning_output = bool(preserve_reasoning_output)
         self._preserved_outputs: Dict[int, List[Dict[str, Any]]] = {}
+        self._preserved_msg_fingerprints: Dict[int, str] = {}
         self._stripped_reasoning_ids: set[str] = set()
         self._last_assistant_count: int = 0
 
@@ -479,14 +480,29 @@ class ResponsesApiGateway(Gateway):
                 return super().ask(messages, tools, deadline=deadline, stop=stop, tool_choice=tool_choice)
             raise
 
+    @staticmethod
+    def _assistant_msg_fingerprint(msg: Mapping[str, Any]) -> str:
+        """Deterministic content + tool_call_id fingerprint to detect equal-count history replacement."""
+        c = msg.get("content")
+        c_str = c if isinstance(c, str) else json.dumps(c, ensure_ascii=False, sort_keys=True, default=str)
+        tc_ids = []
+        for tc in msg.get("tool_calls") or []:
+            if isinstance(tc, Mapping):
+                fn = tc.get("function") or {}
+                tc_ids.append((str(tc.get("id") or ""), str(fn.get("name") or ""), str(fn.get("arguments") or "")))
+        return json.dumps([c_str, tc_ids], ensure_ascii=False)
+
     def record_assistant_output(self, assistant_turn_index: int, raw_output_items: List[Dict[str, Any]]) -> None:
         """Record verbatim `response.output` items (including encrypted reasoning) for replay."""
         if self.preserve_reasoning_output and raw_output_items:
-            self._preserved_outputs[int(assistant_turn_index)] = [
+            idx = int(assistant_turn_index)
+            self._preserved_outputs[idx] = [
                 dict(x)
                 for x in raw_output_items
                 if isinstance(x, dict) and str(x.get("id") or "") not in self._stripped_reasoning_ids
             ]
+            # Clear any prior bound fingerprint for this slot so it binds cleanly to the newly recorded turn.
+            self._preserved_msg_fingerprints.pop(idx, None)
 
     def body(
         self,
@@ -494,15 +510,44 @@ class ResponsesApiGateway(Gateway):
         tools: List[Dict[str, Any]],
         tool_choice: str = "auto",
     ) -> Dict[str, Any]:
-        # Wave-9 compaction guard: if conversation history was compacted (assistant count shrank),
-        # clear stale ordinal `_preserved_outputs` so old reasoning items are never replayed onto
-        # wrong post-compaction assistant turns.
-        cur_a_count = sum(1 for m in messages if isinstance(m, Mapping) and m.get("role") == "assistant")
+        # Wave-9/Wave-10 Codex #4 P0-5 compaction & equal-count history replacement guard:
+        # 1) If assistant turn count shrank (compaction), clear all preserved outputs.
+        # 2) Even if assistant turn count stayed equal, verify each slot's content+tool_call fingerprint
+        #    AND function_call call_id consistency so replaced history NEVER replays stale outputs!
+        assistant_msgs = [m for m in messages if isinstance(m, Mapping) and m.get("role") == "assistant"]
+        cur_a_count = len(assistant_msgs)
         if cur_a_count < self._last_assistant_count:
             self._preserved_outputs.clear()
+            self._preserved_msg_fingerprints.clear()
         elif self._preserved_outputs:
             for k in [k for k in self._preserved_outputs if k >= cur_a_count]:
                 self._preserved_outputs.pop(k, None)
+                self._preserved_msg_fingerprints.pop(k, None)
+            for idx, amsg in enumerate(assistant_msgs):
+                if idx not in self._preserved_outputs:
+                    continue
+                fp = self._assistant_msg_fingerprint(amsg)
+                raw_items = self._preserved_outputs[idx]
+                raw_fc_ids = [
+                    str(it.get("call_id") or "")
+                    for it in raw_items
+                    if isinstance(it, Mapping) and it.get("type") == "function_call" and it.get("call_id")
+                ]
+                msg_tc_ids = [
+                    str(tc.get("id") or "")
+                    for tc in (amsg.get("tool_calls") or [])
+                    if isinstance(tc, Mapping) and tc.get("id")
+                ]
+                if raw_fc_ids and raw_fc_ids != msg_tc_ids:
+                    self._preserved_outputs.pop(idx, None)
+                    self._preserved_msg_fingerprints.pop(idx, None)
+                    continue
+                prev_fp = self._preserved_msg_fingerprints.get(idx)
+                if prev_fp is None:
+                    self._preserved_msg_fingerprints[idx] = fp
+                elif prev_fp != fp:
+                    self._preserved_outputs.pop(idx, None)
+                    self._preserved_msg_fingerprints.pop(idx, None)
         self._last_assistant_count = cur_a_count
         instructions, input_items = chat_messages_to_responses_input(
             messages,

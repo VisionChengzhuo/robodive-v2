@@ -45,6 +45,8 @@ class StreamingReply:
     cancel_latency_ms: float = 0.0
     chunks_received: int = 0
     reasoning_effort: Optional[str] = None
+    completed: bool = True
+    incomplete_reason: Optional[str] = None
 
 
 def _read_usage(usage: Optional[Dict[str, Any]]) -> Dict[str, int]:
@@ -114,10 +116,13 @@ class _StreamAssembler:
         self.first_tool_delta_s: Optional[float] = None
         self.chunks_received: int = 0
         self.error: Optional[str] = None
+        self.terminal_seen: bool = False
+        self.incomplete_reason: Optional[str] = None
 
     def add_sse_payload(self, data: str) -> bool:
         """Process one SSE `data:` JSON payload. Returns True if stream reached `[DONE]`."""
         if data == "[DONE]":
+            self.terminal_seen = True
             return True
         now = mono_now(self._clock)
         self.chunks_received += 1
@@ -157,6 +162,11 @@ class _StreamAssembler:
                 self._handle_chat_tool_delta(tc, now)
             if choice.get("finish_reason"):
                 self.finish_reason = str(choice["finish_reason"])
+                if self.finish_reason in ("length", "content_filter"):
+                    self.incomplete_reason = f"finish_reason:{self.finish_reason}"
+                    self.terminal_seen = False
+                else:
+                    self.terminal_seen = True
         return False
 
     def _handle_chat_tool_delta(self, piece: Dict[str, Any], now: float) -> None:
@@ -268,6 +278,8 @@ class _StreamAssembler:
         elif ev_type == "response.failed":
             err_obj = chunk.get("error") or (chunk.get("response") or {}).get("error") or chunk
             self.error = json.dumps(err_obj, ensure_ascii=False)[:400]
+            self.incomplete_reason = "response.failed"
+            self.terminal_seen = False
             return True
         elif ev_type in ("response.completed", "response.incomplete"):
             resp = chunk.get("response") or {}
@@ -278,8 +290,11 @@ class _StreamAssembler:
                 self.raw_output_items = [dict(x) for x in raw_out if isinstance(x, dict)]
             if ev_type == "response.incomplete":
                 self.finish_reason = "length"
+                self.incomplete_reason = "response.incomplete"
+                self.terminal_seen = False
             else:
                 self.finish_reason = "tool_calls" if self.calls else "stop"
+                self.terminal_seen = True
             return True
         return False
 
@@ -289,6 +304,8 @@ class _StreamAssembler:
         cancelled: bool = False,
         cancel_latency_ms: float = 0.0,
         reasoning_effort: Optional[str] = None,
+        completed: Optional[bool] = None,
+        incomplete_reason: Optional[str] = None,
     ) -> StreamingReply:
         now = mono_now(self._clock)
         ordered_calls = [self.calls[i] for i in sorted(self.calls)]
@@ -301,6 +318,22 @@ class _StreamAssembler:
             raw_msg["reasoning_content"] = reasoning
         if self.raw_output_items:
             raw_msg["_responses_output"] = list(self.raw_output_items)
+        eff_reason = incomplete_reason or self.incomplete_reason
+        if cancelled:
+            is_completed = False
+            eff_reason = eff_reason or "cancelled"
+        elif completed is not None:
+            is_completed = bool(completed)
+            if not is_completed and eff_reason is None:
+                eff_reason = "incomplete"
+        else:
+            is_completed = (
+                bool(self.terminal_seen)
+                and (eff_reason is None)
+                and (self.finish_reason not in ("length", "content_filter"))
+            )
+            if not is_completed and eff_reason is None:
+                eff_reason = "unexpected_eof"
         return StreamingReply(
             text=text,
             calls=ordered_calls,
@@ -316,6 +349,8 @@ class _StreamAssembler:
             cancel_latency_ms=cancel_latency_ms,
             chunks_received=self.chunks_received,
             reasoning_effort=reasoning_effort,
+            completed=is_completed,
+            incomplete_reason=eff_reason if not is_completed else None,
         )
 
 
@@ -410,6 +445,7 @@ class StreamingGatewayAdapter:
                     args_str = fn.get("arguments") or ""
                     if isinstance(args_str, str) and args_str:
                         on_tool_arg_delta(idx, str(fn.get("name") or ""), args_str, now)
+            is_comp = reply.finish_reason not in ("length", "content_filter", "cancelled")
             return StreamingReply(
                 text=reply.text,
                 calls=list(reply.calls),
@@ -419,9 +455,11 @@ class StreamingGatewayAdapter:
                 attempts=reply.attempts,
                 seconds=reply.seconds,
                 raw_message=dict(reply.raw_message),
-                ttft_s=reply.seconds,
+                ttft_s=getattr(reply, "first_s", None) if getattr(reply, "first_s", None) is not None else reply.seconds,
                 first_tool_delta_s=reply.seconds if reply.calls else None,
                 reasoning_effort=eff_effort,
+                completed=is_comp,
+                incomplete_reason=(f"finish_reason:{reply.finish_reason}" if not is_comp else None),
             )
 
         body = self.gateway.body(messages, tools, tool_choice)
@@ -442,6 +480,7 @@ class StreamingGatewayAdapter:
                     args_str = fn.get("arguments") or ""
                     if isinstance(args_str, str) and args_str:
                         on_tool_arg_delta(idx, str(fn.get("name") or ""), args_str, now)
+            is_comp = reply.finish_reason not in ("length", "content_filter", "cancelled")
             return StreamingReply(
                 text=reply.text,
                 calls=list(reply.calls),
@@ -451,9 +490,11 @@ class StreamingGatewayAdapter:
                 attempts=reply.attempts,
                 seconds=reply.seconds,
                 raw_message=dict(reply.raw_message),
-                ttft_s=reply.seconds,
+                ttft_s=getattr(reply, "first_s", None) if getattr(reply, "first_s", None) is not None else reply.seconds,
                 first_tool_delta_s=reply.seconds if reply.calls else None,
                 reasoning_effort=getattr(self.gateway, "reasoning_effort", eff_effort),
+                completed=is_comp,
+                incomplete_reason=(f"finish_reason:{reply.finish_reason}" if not is_comp else None),
             )
 
         try:
@@ -501,6 +542,8 @@ class StreamingGatewayAdapter:
                 return _fallback_to_gateway_ask()
 
             sse_iter = _iter_sse_data_lines(response.iter_bytes())
+            reached_done = False
+            deadline_hit = False
             for data in sse_iter:
                 if (cancel_event is not None and cancel_event.is_set()) or stop():
                     t_c0 = mono_now(self._clock)
@@ -518,8 +561,10 @@ class StreamingGatewayAdapter:
                     )
                 done = assembler.add_sse_payload(data)
                 if done:
+                    reached_done = True
                     break
                 if mono_now(self._clock) >= deadline:
+                    deadline_hit = True
                     break
         except Exception as exc:
             from hexashell.runtime.llm import GatewayError
@@ -551,6 +596,20 @@ class StreamingGatewayAdapter:
 
             raise GatewayError(assembler.error, "failing")
 
+        if deadline_hit and not reached_done:
+            return assembler.build_reply(
+                cancelled=False,
+                reasoning_effort=eff_effort,
+                completed=False,
+                incomplete_reason="deadline_expired",
+            )
+        if not reached_done and not assembler.terminal_seen:
+            return assembler.build_reply(
+                cancelled=False,
+                reasoning_effort=eff_effort,
+                completed=False,
+                incomplete_reason="unexpected_eof",
+            )
         return assembler.build_reply(cancelled=False, reasoning_effort=eff_effort)
 
     def _consume_sse_iterable(
@@ -564,6 +623,8 @@ class StreamingGatewayAdapter:
         reasoning_effort: Optional[str] = None,
     ) -> StreamingReply:
         it = iter(sse_payloads)
+        reached_done = False
+        deadline_hit = False
         for data in it:
             if (cancel_event is not None and cancel_event.is_set()) or stop():
                 t_c0 = mono_now(self._clock)
@@ -577,9 +638,25 @@ class StreamingGatewayAdapter:
                 )
             done = assembler.add_sse_payload(data)
             if done:
+                reached_done = True
                 break
             if mono_now(self._clock) >= deadline:
+                deadline_hit = True
                 break
+        if deadline_hit and not reached_done:
+            return assembler.build_reply(
+                cancelled=False,
+                reasoning_effort=reasoning_effort,
+                completed=False,
+                incomplete_reason="deadline_expired",
+            )
+        if not reached_done and not assembler.terminal_seen:
+            return assembler.build_reply(
+                cancelled=False,
+                reasoning_effort=reasoning_effort,
+                completed=False,
+                incomplete_reason="unexpected_eof",
+            )
         return assembler.build_reply(cancelled=False, reasoning_effort=reasoning_effort)
 
     def _spawn_background_drain(self, ctx: Any, sse_iter: Iterator[str]) -> None:

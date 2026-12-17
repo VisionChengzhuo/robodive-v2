@@ -533,6 +533,11 @@ class RealtimeHoldStillTicker:
         self._paused_ev = threading.Event()
         self._thread: Optional[threading.Thread] = None
         self.steps_ticked: int = 0
+        self.expected_ticks: int = 0
+        self.tick_errors: int = 0
+        self.last_error: Optional[str] = None
+        self.pause_count: int = 0
+        self.pause_reasons: Dict[str, int] = {}
 
     def start(self) -> None:
         if self._thread is not None:
@@ -542,6 +547,7 @@ class RealtimeHoldStillTicker:
 
         def _loop() -> None:
             next_t = time.monotonic() + self._dt
+            consec_errors = 0
             while not self._stop_ev.is_set() and not self._stop_cond():
                 wait_s = next_t - time.monotonic()
                 if wait_s > 0:
@@ -552,6 +558,7 @@ class RealtimeHoldStillTicker:
                 if self._paused_ev.is_set() or self._is_busy():
                     next_t = time.monotonic() + self._dt
                     continue
+                self.expected_ticks += 1
                 with self._dispatch_lock:
                     if self._stop_ev.is_set() or self._paused_ev.is_set() or self._stop_cond() or self._is_busy():
                         next_t = time.monotonic() + self._dt
@@ -559,18 +566,37 @@ class RealtimeHoldStillTicker:
                     try:
                         self._step_fn()
                         self.steps_ticked += 1
-                    except Exception:
-                        break
+                        consec_errors = 0
+                    except Exception as exc:
+                        if type(exc).__name__ == "Stop" or self._stop_cond():
+                            break
+                        self.tick_errors += 1
+                        self.last_error = f"{type(exc).__name__}: {exc}"
+                        consec_errors += 1
+                        if consec_errors >= 5:
+                            break
                 next_t += self._dt
 
         self._thread = threading.Thread(target=_loop, name="robodive-20hz-stress", daemon=True)
         self._thread.start()
 
-    def pause(self) -> None:
+    def pause(self, reason: str = "exec") -> None:
         """Synchronously pause hold-still ticking and wait for any in-flight step to finish."""
+        self.pause_count += 1
+        self.pause_reasons[reason] = self.pause_reasons.get(reason, 0) + 1
         self._paused_ev.set()
         with self._dispatch_lock:
             pass
+
+    def telemetry_dict(self) -> Dict[str, Any]:
+        return {
+            "steps_ticked": int(self.steps_ticked),
+            "expected_ticks": int(self.expected_ticks),
+            "tick_errors": int(self.tick_errors),
+            "pause_count": int(self.pause_count),
+            "pause_reasons": dict(self.pause_reasons),
+            "last_error": self.last_error,
+        }
 
     def resume(self) -> None:
         self._paused_ev.clear()
@@ -682,56 +708,83 @@ class DuplexDispatchInterceptor:
         self.last_slip_abort_reason = None
 
     @staticmethod
-    def _classify_runtime_grip_ops(op: str, args: tuple, kwargs: dict) -> Tuple[bool, bool, str]:
-        """Normalize gripper open/close across ALL motion APIs (`gripper`, `both`, `goto`, AND `arc`)."""
-        has_open = False
-        has_close = False
-        arm = "single"
+    def _classify_single_grip_val(val: Any) -> Tuple[bool, bool]:
+        """Classify a single grip argument (matches HexaShell `armhost.py:589,898-909`: bool True -> open, >0.05 -> open)."""
+        if isinstance(val, bool):
+            return (True, False) if val else (False, True)
+        if isinstance(val, str):
+            s = val.strip().lower()
+            if s in ("open", "opened"):
+                return True, False
+            if s in ("close", "closed", "light"):
+                return False, True
+            try:
+                fval = float(s)
+                return (True, False) if fval > 0.05 else (False, True)
+            except ValueError:
+                return False, False
+        if isinstance(val, (int, float)):
+            return (True, False) if float(val) > 0.05 else (False, True)
+        return False, False
 
-        def _check_val(val: Any) -> None:
-            nonlocal has_open, has_close
-            if isinstance(val, str):
-                s = val.strip().lower()
-                if s in ("open", "opened"):
-                    has_open = True
-                elif s in ("close", "closed", "light"):
-                    has_close = True
-            elif isinstance(val, (int, float)) and not isinstance(val, bool):
-                # Match upstream HexaShell `armhost.py:589` (`opening > 0.05` opens/releases fingers)
-                if float(val) > 0.05:
-                    has_open = True
-                else:
-                    has_close = True
+    @classmethod
+    def _classify_runtime_grip_ops_by_arm(cls, op: str, args: tuple, kwargs: dict) -> Dict[str, Tuple[bool, bool]]:
+        """Per-arm gripper open/close classification (Wave-10 Codex #4 P0-D: independent left/right state!)."""
+        per_arm: Dict[str, Tuple[bool, bool]] = {}
+
+        def _merge(arm_k: str, val: Any) -> None:
+            o, c = cls._classify_single_grip_val(val)
+            if o or c:
+                po, pc = per_arm.get(arm_k, (False, False))
+                per_arm[arm_k] = (po or o, pc or c)
 
         if op == "gripper":
+            arm_k = "single"
             for a in args:
                 if isinstance(a, str) and a.strip().lower() in ("left", "right"):
-                    arm = a.strip().lower()
-                else:
-                    _check_val(a)
+                    arm_k = a.strip().lower()
             if isinstance(kwargs.get("arm"), str) and kwargs["arm"].strip().lower() in ("left", "right"):
-                arm = kwargs["arm"].strip().lower()
+                arm_k = kwargs["arm"].strip().lower()
+            for a in args:
+                if not (isinstance(a, str) and a.strip().lower() in ("left", "right")):
+                    _merge(arm_k, a)
             for kw_k in ("action", "cmd", "state", "width", "grip", "opening"):
                 if kw_k in kwargs:
-                    _check_val(kwargs.get(kw_k))
+                    _merge(arm_k, kwargs.get(kw_k))
         elif op in ("goto", "arc"):
+            arm_k = "single"
             if len(args) >= 1 and isinstance(args[0], str) and args[0].strip().lower() in ("left", "right"):
-                arm = args[0].strip().lower()
+                arm_k = args[0].strip().lower()
             elif isinstance(kwargs.get("arm"), str) and kwargs["arm"].strip().lower() in ("left", "right"):
-                arm = kwargs["arm"].strip().lower()
+                arm_k = kwargs["arm"].strip().lower()
             for kw_k in ("grip", "gripper", "opening"):
                 if kw_k in kwargs and kwargs.get(kw_k) is not None:
-                    _check_val(kwargs.get(kw_k))
+                    _merge(arm_k, kwargs.get(kw_k))
         elif op == "both":
-            arm = "bimanual"
             for idx_a, arm_k in enumerate(("left", "right")):
                 sp = kwargs.get(arm_k) if arm_k in kwargs else (args[idx_a] if len(args) > idx_a else None)
                 if isinstance(sp, Mapping):
                     for kw_k in ("grip", "gripper", "opening"):
                         if kw_k in sp and sp.get(kw_k) is not None:
-                            _check_val(sp.get(kw_k))
-                            if arm == "bimanual":
-                                arm = arm_k
+                            _merge(arm_k, sp.get(kw_k))
+        return per_arm
+
+    @classmethod
+    def _classify_runtime_grip_ops(cls, op: str, args: tuple, kwargs: dict) -> Tuple[bool, bool, str]:
+        """Normalize gripper open/close across ALL motion APIs (`gripper`, `both`, `goto`, AND `arc`)."""
+        per_arm = cls._classify_runtime_grip_ops_by_arm(op, args, kwargs)
+        has_open = any(o for o, _ in per_arm.values())
+        has_close = any(c for _, c in per_arm.values())
+        if len(per_arm) == 1:
+            arm = next(iter(per_arm.keys()))
+        elif op == "both":
+            arm = "bimanual"
+        else:
+            arm = "single"
+            if args and isinstance(args[0], str) and args[0].strip().lower() in ("left", "right"):
+                arm = args[0].strip().lower()
+            elif isinstance(kwargs.get("arm"), str) and kwargs["arm"].strip().lower() in ("left", "right"):
+                arm = kwargs["arm"].strip().lower()
         return has_open, has_close, arm
 
     @staticmethod
@@ -741,27 +794,34 @@ class DuplexDispatchInterceptor:
         pre_fk: Optional[Mapping[str, Any]],
         post_fk: Optional[Mapping[str, Any]],
         *,
-        intentional_release: bool,
+        intentional_release: bool = False,
+        intentional_release_arms: Optional[set[str]] = None,
     ) -> Tuple[bool, str]:
-        """Wave-9 Codex #2 P0-A: detect live carry slip via `Move.notes` AND unexpected `holding: True->False`.
+        """Wave-9/Wave-10 Codex #2/#4 P0-A/P0-D: detect live carry slip via `Move.notes` AND per-arm `holding: True->False`.
 
-        Upstream LIBERO `ArmHost._slipped()` reports slips in `Move.notes` (`"what they held slipped out"`)
-        and clears `ArmHost.holding` without setting any `.dropped` attribute on `R.Move`!
+        Maintains independent left/right arm release checks so intentional release on one arm
+        in `both()` NEVER suppresses holding-loss detection on the other arm!
         """
-        moves_to_check: List[Any] = []
+        rel_arms: set[str] = set(intentional_release_arms or ())
+        if intentional_release and not rel_arms and op != "both":
+            rel_arms.add("single")
+        moves_to_check: List[Tuple[str, Any]] = []
         if res is not None:
             if op == "both":
                 sub_l = getattr(res, "left", None)
                 sub_r = getattr(res, "right", None)
                 if sub_l is not None or sub_r is not None:
-                    moves_to_check = [m for m in (sub_l, sub_r) if m is not None]
+                    if sub_l is not None:
+                        moves_to_check.append(("left", sub_l))
+                    if sub_r is not None:
+                        moves_to_check.append(("right", sub_r))
                 else:
-                    moves_to_check = [res]
+                    moves_to_check.append(("bimanual", res))
             else:
-                moves_to_check = [res]
-        for mv in moves_to_check:
+                moves_to_check.append(("single", res))
+        for arm_lbl, mv in moves_to_check:
             if bool(getattr(mv, "dropped", False)):
-                return True, "move_dropped_flag"
+                return True, f"move_dropped_flag:{arm_lbl}"
             for n_txt in (getattr(mv, "notes", None) or ()):
                 nl = str(n_txt).lower()
                 if (
@@ -771,12 +831,14 @@ class DuplexDispatchInterceptor:
                     or "object dropped" in nl
                     or "fell out" in nl
                 ):
-                    return True, "move_notes_slipped_out"
-        if (not intentional_release) and isinstance(pre_fk, Mapping) and isinstance(post_fk, Mapping):
+                    return True, f"move_notes_slipped_out:{arm_lbl}"
+        if isinstance(pre_fk, Mapping) and isinstance(post_fk, Mapping):
             pre_arms = pre_fk.get("arms") if isinstance(pre_fk.get("arms"), Mapping) else None
             post_arms = post_fk.get("arms") if isinstance(post_fk.get("arms"), Mapping) else None
             if pre_arms and post_arms:
                 for ak, pv in pre_arms.items():
+                    if str(ak).strip().lower() in rel_arms:
+                        continue
                     av = post_arms.get(ak)
                     if (
                         isinstance(pv, Mapping)
@@ -785,7 +847,7 @@ class DuplexDispatchInterceptor:
                         and av.get("holding") is False
                     ):
                         return True, f"holding_lost:{ak}"
-            elif pre_fk.get("holding") is True and post_fk.get("holding") is False:
+            elif (not intentional_release) and ("single" not in rel_arms) and pre_fk.get("holding") is True and post_fk.get("holding") is False:
                 return True, "holding_lost:single"
         return False, ""
 
@@ -860,9 +922,11 @@ class DuplexDispatchInterceptor:
                     "carry_slip_detected: the held object slipped out during the previous move; "
                     "subsequent blind motions in this cell were aborted — look() to locate it first.",
                 )
-            # Wave-7b Bug 3 + Wave-8c Codex P0-1: runtime hard-block against irreversible release
-            # across ALL motion APIs (`gripper`, `both`, AND `goto(..., grip=...)`, including helpers!).
+            # Wave-7b Bug 3 + Wave-8c/10 Codex P0-1/P0-D: per-arm runtime grip classification
+            # (covers `gripper`, `both`, `goto`, `arc`, bool `True`, float strings, independent left/right!)
+            rt_by_arm = self._classify_runtime_grip_ops_by_arm(op, args, kwargs)
             rt_open, rt_close, rt_arm = self._classify_runtime_grip_ops(op, args, kwargs)
+            rt_open_arms = {ak for ak, (o, _c) in rt_by_arm.items() if o}
             rt_contact = bool(kwargs.get("contact", False)) or (
                 op == "both"
                 and any(
@@ -987,7 +1051,12 @@ class DuplexDispatchInterceptor:
                     post_fk = None
             if op in ("goto", "both", "home", "arc", "wait") and result is not None:
                 slipped, slip_why = self._detect_move_slip(
-                    op, result, cur_fk, post_fk, intentional_release=rt_open
+                    op,
+                    result,
+                    cur_fk,
+                    post_fk,
+                    intentional_release=rt_open,
+                    intentional_release_arms=rt_open_arms,
                 )
                 if slipped:
                     self.last_motion_clean = False
@@ -1162,6 +1231,9 @@ class StreamedCellExecutor:
         self._all_calls: List[Dict[str, Any]] = []
         self._prefetch_seq: int = 0
         self._worker_thread: Optional[threading.Thread] = None
+        # Wave-10 Codex #4 P1-4: capture exact pre-execution sim step before any streamed statement runs!
+        self.initial_sim_step: Optional[int] = self._get_sim_step()
+        self.first_step_before: Optional[int] = None
 
     @property
     def current_output(self) -> str:
@@ -1217,13 +1289,32 @@ class StreamedCellExecutor:
         self._stop_on_error.set()
         self._may_act.set()
 
-    def finish_stream(self, stream_done_mono: float) -> Tuple[StatementExecOutcome, ExecutedStatementLedger]:
-        """Flush final statements, join worker, compute exact `stream_ast_lead_s`, return merged outcome."""
+    def finish_stream(
+        self,
+        stream_done_mono: float,
+        *,
+        allow_incomplete_tail: bool = False,
+    ) -> Tuple[StatementExecOutcome, ExecutedStatementLedger]:
+        """Flush final statements, join worker, compute exact `stream_ast_lead_s`, return merged outcome.
+
+        Wave-10 Codex #4 P0-A: if JSON tool arguments did NOT terminate cleanly (`not json_extractor.finished`
+        and `not allow_incomplete_tail`), NEVER call `splitter.finalize()` to flush/execute an incomplete
+        trailing statement (prevents unexpected EOF / `response.incomplete` / deadline expiry from firing
+        an irreversible action such as `robot.gripper('open')`!).
+        """
         if not self.cfg.enable_stream_ast_dispatch:
             full_code = self.json_extractor.full_code
+            if (not allow_incomplete_tail) and (not self.json_extractor.finished):
+                self._preempted_reason = self._preempted_reason or "incomplete_stream_arguments"
+                self.ledger.interrupted_reason = self._preempted_reason
+                return StatementExecOutcome(
+                    error="IncompleteStreamError: tool arguments were truncated before completion; discarded.",
+                ), self.ledger
             if full_code.strip():
                 t0 = mono_now(self._clock)
                 sb = self._get_sim_step()
+                if self.first_step_before is None:
+                    self.first_step_before = sb
                 out = self._run_statement(full_code)
                 sa = self._get_sim_step()
                 self.ledger.record(
@@ -1241,13 +1332,25 @@ class StreamedCellExecutor:
                 return out, self.ledger
             return StatementExecOutcome(), self.ledger
 
-        try:
-            tail_stmts = self.splitter.finalize()
-        except SyntaxError as exc:
-            tail_stmts = []
+        tail_stmts: List[StreamedStatement] = []
+        if (not allow_incomplete_tail) and (not self.json_extractor.finished):
+            # Refuse to flush unterminated trailing code on EOF / response.incomplete / deadline!
+            self._preempted_reason = self._preempted_reason or "incomplete_stream_arguments"
+            self.ledger.interrupted_reason = self._preempted_reason
+            self._stop_on_error.set()
             if self._first_error is None:
-                self._first_error = f"SyntaxError: {exc}"
-                self._stop_on_error.set()
+                self._first_error = (
+                    "IncompleteStreamError: tool arguments were truncated before completion; "
+                    "trailing statement discarded without execution."
+                )
+        else:
+            try:
+                tail_stmts = self.splitter.finalize()
+            except SyntaxError as exc:
+                tail_stmts = []
+                if self._first_error is None:
+                    self._first_error = f"SyntaxError: {exc}"
+                    self._stop_on_error.set()
 
         for stmt in tail_stmts:
             self._q.put(stmt)
@@ -1324,6 +1427,8 @@ class StreamedCellExecutor:
             if self._on_before_exec is not None:
                 self._on_before_exec()
             sb = self._get_sim_step()
+            if self.first_step_before is None:
+                self.first_step_before = sb
             out = self._run_statement(stmt.code)
             t1 = mono_now(self._clock)
             sa = self._get_sim_step()
@@ -1517,6 +1622,7 @@ class DuplexEpisodeRunner:
 
         out_dir = Path(result_dir)
         self.tracker.start_episode()
+        self._last_stress_ticker_telemetry: Optional[Dict[str, Any]] = None
         dispatch_lock = threading.RLock()
         base_eff_str = str(
             getattr(settings, "reasoning_effort", None) or self.cfg.pinned_reasoning_effort or "high"
@@ -1554,6 +1660,16 @@ class DuplexEpisodeRunner:
                 ep._setup()
                 self._maybe_wrap_responses_gateway(ep)
                 orig_ask = ep.gateway.ask
+                sync_ticker_agg: Dict[str, Any] = {
+                    "hz": float(self.cfg.realtime_stress_hz),
+                    "steps_ticked": 0,
+                    "expected_ticks": 0,
+                    "tick_errors": 0,
+                    "pause_count": 0,
+                    "pause_reasons": [],
+                    "last_error": None,
+                    "windows": 0,
+                }
 
                 def _timed_ask(*a: Any, **kw: Any) -> Any:
                     ticker = None
@@ -1577,7 +1693,11 @@ class DuplexEpisodeRunner:
                             if isinstance(raw_items, list) and raw_items:
                                 ep.gateway.record_assistant_output(ep.turns, raw_items)
                         self.tracker.record_turn(1)
-                        self.tracker.record_first_turn_ttft(getattr(reply, "seconds", None))
+                        # Wave-10 Codex #4 P1-4: record true TTFT (`first_s`) instead of full reply `seconds`!
+                        sync_ttft = getattr(reply, "first_s", None)
+                        if sync_ttft is None:
+                            sync_ttft = getattr(reply, "seconds", None)
+                        self.tracker.record_first_turn_ttft(sync_ttft)
                         if self.effort_router is not None:
                             self.effort_router.record_call(
                                 base_eff_str,
@@ -1589,6 +1709,18 @@ class DuplexEpisodeRunner:
                     finally:
                         if ticker is not None:
                             ticker.stop()
+                            td = ticker.telemetry_dict()
+                            sync_ticker_agg["windows"] += 1
+                            sync_ticker_agg["steps_ticked"] += int(td.get("steps_ticked", 0))
+                            sync_ticker_agg["expected_ticks"] += int(td.get("expected_ticks", 0))
+                            sync_ticker_agg["tick_errors"] += int(td.get("tick_errors", 0))
+                            sync_ticker_agg["pause_count"] += int(td.get("pause_count", 0))
+                            if td.get("last_error"):
+                                sync_ticker_agg["last_error"] = td["last_error"]
+                            for pr in td.get("pause_reasons") or []:
+                                if len(sync_ticker_agg["pause_reasons"]) < 16:
+                                    sync_ticker_agg["pause_reasons"].append(pr)
+                            self._last_stress_ticker_telemetry = dict(sync_ticker_agg)
 
                 ep.gateway.ask = _timed_ask
                 ep._loop()
@@ -2265,17 +2397,18 @@ class DuplexEpisodeRunner:
         wire JSON byte size strictly shrunk before authorizing a retry.
         """
         conv = getattr(ep, "conv", None)
-        if conv is None or not hasattr(conv, "trim"):
+        if conv is None or not hasattr(conv, "trim") or not hasattr(conv, "wire"):
             return 0
         cur_max = getattr(conv, "bytes_max", None)
         if not isinstance(cur_max, (int, float)) or int(cur_max) <= 700_000:
             return 0
-        wire_before_bytes = 0
-        if hasattr(conv, "wire"):
-            try:
-                wire_before_bytes = len(json.dumps(conv.wire(), ensure_ascii=False).encode("utf-8"))
-            except Exception:
-                wire_before_bytes = 0
+        # Wave-10 Codex #4 P0-5: fail closed if serializing wire payload fails either before or after trim!
+        try:
+            wire_before_bytes = len(json.dumps(conv.wire(), ensure_ascii=False).encode("utf-8"))
+        except Exception:
+            return 0
+        if wire_before_bytes <= 0:
+            return 0
         live_bytes = int(cur_max)
         if hasattr(conv, "live_counts"):
             try:
@@ -2291,13 +2424,12 @@ class DuplexEpisodeRunner:
         dropped_n = len(dropped) if dropped else 0
         if dropped_n <= 0:
             return 0
-        if wire_before_bytes > 0 and hasattr(conv, "wire"):
-            try:
-                wire_after_bytes = len(json.dumps(conv.wire(), ensure_ascii=False).encode("utf-8"))
-                if wire_after_bytes >= wire_before_bytes:
-                    return 0
-            except Exception:
-                pass
+        try:
+            wire_after_bytes = len(json.dumps(conv.wire(), ensure_ascii=False).encode("utf-8"))
+        except Exception:
+            return 0
+        if wire_after_bytes <= 0 or wire_after_bytes >= wire_before_bytes:
+            return 0
         return dropped_n
 
     def _maybe_wrap_responses_gateway(self, ep: Any) -> None:
@@ -2557,6 +2689,7 @@ class DuplexEpisodeRunner:
         finally:
             if ep_ticker is not None:
                 ep_ticker.stop()
+                self._last_stress_ticker_telemetry = ep_ticker.telemetry_dict()
 
     def _run_duplex_loop_body(
         self,
@@ -2857,12 +2990,17 @@ class DuplexEpisodeRunner:
                 inflight_ctx["consecutive_k2_swaps"] = 0
                 exec_by_idx: Dict[int, StreamedCellExecutor] = {}
                 exec_lock = threading.Lock()
+                any_tool_delta_seen = [False]
                 def _pause_ticker_before_exec() -> None:
                     if ep_ticker is not None:
-                        ep_ticker.pause()
+                        ep_ticker.pause("streamed_stmt_exec")
 
                 def _on_delta(call_idx: int, tool_name: str, arg_delta: str, _ts: float) -> None:
-                    if tool_name != "python":
+                    any_tool_delta_seen[0] = True
+                    # Wave-10 Codex #4 P0-A: serialize multi-tool-call turns on the single shared kernel!
+                    # Stream ONLY call_idx == 0; any additional python tool call (call_idx > 0) runs
+                    # sequentially after call_idx == 0 completes in the main reply loop.
+                    if tool_name != "python" or int(call_idx) != 0:
                         return
                     with exec_lock:
                         ex = exec_by_idx.get(call_idx)
@@ -3003,10 +3141,10 @@ class DuplexEpisodeRunner:
                         )
                 except GatewayError as exc:
                     # Cleanly shut down any partially spawned statement executors on gateway error
-                    had_streamed_exec = bool(exec_by_idx) or bool(interceptor.saw_motion_in_cell)
+                    had_streamed_exec = bool(exec_by_idx) or bool(interceptor.saw_motion_in_cell) or bool(any_tool_delta_seen[0])
                     for ex in exec_by_idx.values():
                         ex.notify_preempted(f"gateway_error:{exc.kind}")
-                        ex.finish_stream(mono_now(self._clock))
+                        ex.finish_stream(mono_now(self._clock), allow_incomplete_tail=False)
                     if exc.kind == "context" and ep._can_compact():
                         if ep._compact("context_refused"):
                             continue
@@ -3153,12 +3291,29 @@ class DuplexEpisodeRunner:
                 for idx, call in enumerate(calls):
                     if idx in exec_by_idx:
                         ex = exec_by_idx[idx]
-                        before_step = ep.session.step
+                        # Wave-10 Codex #4 P0-A: refuse incomplete stream flush on EOF / response.incomplete / deadline!
+                        call_args_str = str((call.get("function") or {}).get("arguments") or "")
+                        call_args_json_ok = False
                         try:
-                            outcome, ledger = ex.finish_stream(stream_done_mono)
+                            parsed_a = json.loads(call_args_str)
+                            call_args_json_ok = isinstance(parsed_a, dict)
+                        except Exception:
+                            call_args_json_ok = False
+                        stream_is_complete = bool(getattr(reply, "completed", True)) and ex.json_extractor.finished and call_args_json_ok
+                        if not stream_is_complete:
+                            inc_why = getattr(reply, "incomplete_reason", None) or "incomplete_tool_arguments"
+                            ex.notify_preempted(f"incomplete_stream:{inc_why}")
+                        try:
+                            outcome, ledger = ex.finish_stream(stream_done_mono, allow_incomplete_tail=False)
                         finally:
                             if ep_ticker is not None:
                                 ep_ticker.resume()
+                        # Wave-10 Codex #4 P1-4: use exact pre-execution step of the cell (eliminates inter-cell step gaps!)
+                        before_step = (
+                            ex.first_step_before
+                            if ex.first_step_before is not None
+                            else ex.initial_sim_step
+                        )
                         for c in outcome.calls:
                             ep.robot_calls[c["name"]] = ep.robot_calls.get(c["name"], 0) + 1
                         text = outcome.output
@@ -3570,6 +3725,8 @@ class DuplexEpisodeRunner:
                     res["eval_tier_tag"] = self.cfg.eval_tier_tag
                 if self.cfg.dev_proxy_only:
                     res["dev_proxy_only"] = True
+                if getattr(self, "_last_stress_ticker_telemetry", None) is not None:
+                    res["stress_ticker_telemetry"] = dict(self._last_stress_ticker_telemetry)
                 res["latency_breakdown"] = bdict
                 for k in (
                     "completion_time_s",
