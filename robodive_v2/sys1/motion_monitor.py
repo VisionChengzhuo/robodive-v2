@@ -98,12 +98,14 @@ class FrameValidityGate:
         self._prev_gray: dict[str, np.ndarray] = {}
         self._prev_edges: dict[str, np.ndarray] = {}
         self._prev_hash: dict[str, str] = {}
+        self._same_hash_streak: dict[str, int] = {}
         self._prev_tcp: Optional[np.ndarray] = None
 
     def reset(self) -> None:
         self._prev_gray.clear()
         self._prev_edges.clear()
         self._prev_hash.clear()
+        self._same_hash_streak.clear()
         self._prev_tcp = None
 
     def check(
@@ -114,6 +116,7 @@ class FrameValidityGate:
         robot_mask: Optional[np.ndarray] = None,
         tcp_xyz: Optional[Sequence[float]] = None,
         is_heartbeat: bool = False,
+        action_dispatched: bool = False,
     ) -> FrameValidityReport:
         if rgb is None or np.asarray(rgb).ndim != 3:
             return FrameValidityReport(valid=False, blackout_or_low_var=True, reason="d08_missing_rgb")
@@ -135,15 +138,32 @@ class FrameValidityGate:
         prev_edges = self._prev_edges.get(cam)
         prev_hash = self._prev_hash.get(cam)
 
-        # Gate 3 (D10/D11): Frozen frame (identical image hash while TCP actually moved)
+        # Gate 3 (D10/D11): Frozen frame — either identical hash while TCP moved (D10, immediate),
+        # OR >=2 consecutive real dispatched motion actions with identical raw RGB hash even when
+        # TCP is identically frozen (D11 freeze_modalities="all", zero false positives on static checks).
         if not is_heartbeat and prev_hash is not None and digest == prev_hash:
-            if tcp_arr is not None and self._prev_tcp is not None:
-                if float(np.linalg.norm(tcp_arr - self._prev_tcp)) >= self.frozen_tcp_move_m:
+            tcp_moved = (
+                tcp_arr is not None
+                and self._prev_tcp is not None
+                and float(np.linalg.norm(tcp_arr - self._prev_tcp)) >= self.frozen_tcp_move_m
+            )
+            if tcp_moved:
+                return FrameValidityReport(
+                    valid=False,
+                    frozen_frame=True,
+                    reason="d10_d11_frozen_frame_while_moving",
+                )
+            if action_dispatched:
+                streak = self._same_hash_streak.get(cam, 0) + 1
+                self._same_hash_streak[cam] = streak
+                if streak >= 2:
                     return FrameValidityReport(
                         valid=False,
                         frozen_frame=True,
-                        reason="d10_d11_frozen_frame_while_moving",
+                        reason=f"d11_frozen_all_modalities(streak={streak})",
                     )
+        elif not is_heartbeat:
+            self._same_hash_streak[cam] = 0
 
         report = FrameValidityReport(valid=True, reason="ok")
         if prev_gray is not None and prev_edges is not None:
@@ -261,6 +281,9 @@ class PureRGBMotionMonitor:
         vel_lead_s: float = 0.15,
         vel_max_lead_m: float = 0.06,
         occlusion_coast_max_s: float = 1.5,
+        max_frame_age_s: float = 0.65,
+        confirm_frames: int = 1,
+        high_noise_lap_std: float = 28.0,
     ) -> None:
         self.move_thresh_m = float(move_thresh_m)
         self.search_radius_px = int(search_radius_px)
@@ -283,12 +306,30 @@ class PureRGBMotionMonitor:
         self.vel_lead_s = float(vel_lead_s)
         self.vel_max_lead_m = float(vel_max_lead_m)
         self.occlusion_coast_max_s = float(occlusion_coast_max_s)
+        self.max_frame_age_s = float(max_frame_age_s)
+        self.confirm_frames = max(1, int(confirm_frames))
+        self.high_noise_lap_std = float(high_noise_lap_std)
         self.validity_gate = FrameValidityGate()
         self._target: Optional[TrackedTargetSpec] = None
         self._baseline_rgb: Optional[np.ndarray] = None
         self._event_seq: int = 0
         self._vel_hist: Deque[Tuple[float, float, float]] = deque(maxlen=10)
         self._last_vel: Optional[Tuple[float, float]] = None
+        self._preempt_state: str = "normal"  # "normal" | "suspect" | "confirmed"
+        self._suspect_count: int = 0
+        self._scene_nonstationary: bool = False
+
+    @property
+    def preempt_state(self) -> str:
+        return self._preempt_state
+
+    @property
+    def is_preempt_suspect(self) -> bool:
+        return self._preempt_state == "suspect"
+
+    @property
+    def scene_nonstationary(self) -> bool:
+        return self._scene_nonstationary
 
     def reset(self) -> None:
         self.validity_gate.reset()
@@ -297,6 +338,9 @@ class PureRGBMotionMonitor:
         self._event_seq = 0
         self._vel_hist.clear()
         self._last_vel = None
+        self._preempt_state = "normal"
+        self._suspect_count = 0
+        self._scene_nonstationary = False
 
     def _fit_velocity(self, now_ts: float) -> Optional[Tuple[float, float]]:
         """Least-squares 2D world-plane velocity fit `(vx, vy)` over recent `vel_fit_window_s`."""
@@ -358,6 +402,8 @@ class PureRGBMotionMonitor:
         self._baseline_rgb = arr.copy()
         self._vel_hist.clear()
         self._last_vel = None
+        self._preempt_state = "normal"
+        self._suspect_count = 0
         self._target = TrackedTargetSpec(
             anchor_id=str(anchor_id),
             cam=str(cam),
@@ -375,6 +421,8 @@ class PureRGBMotionMonitor:
         *,
         commit_locked: bool = False,
         corridor_uv_roi: Optional[Tuple[int, int, int, int]] = None,
+        action_dispatched: bool = False,
+        now_mono_ts: Optional[float] = None,
     ) -> Tuple[FrameValidityReport, Optional[PreemptSignal]]:
         """Evaluate an incoming pure-RGB frame; returns `(validity_report, optional PreemptSignal)`."""
         if not envelope.rgb_by_cam:
@@ -385,9 +433,19 @@ class PureRGBMotionMonitor:
         robot_mask = envelope.robot_masks_by_cam.get(cam)
         tcp_xyz = envelope.fk_state.get("tcp_xyz")
 
+        # 0.65s frame-age fence: reject stale frames before updating gate/tracker state
+        if now_mono_ts is not None and self.max_frame_age_s > 0.0:
+            if (float(now_mono_ts) - float(envelope.mono_ts)) > self.max_frame_age_s:
+                return FrameValidityReport(valid=True, reason="stale_frame_ignored"), None
+
         # Mandatory 4-Item Frame-Validity Gate ALWAYS runs (even when no track is armed yet)!
         val_rep = self.validity_gate.check(
-            cam, rgb, robot_mask=robot_mask, tcp_xyz=tcp_xyz, is_heartbeat=envelope.is_heartbeat
+            cam,
+            rgb,
+            robot_mask=robot_mask,
+            tcp_xyz=tcp_xyz,
+            is_heartbeat=envelope.is_heartbeat,
+            action_dispatched=action_dispatched,
         )
         if not val_rep.valid:
             return val_rep, None
@@ -475,7 +533,15 @@ class PureRGBMotionMonitor:
             if orig_l1 < self.min_spot_change_l1:
                 return val_rep, None
 
-        lab = cv2.cvtColor(rgb, cv2.COLOR_RGB2LAB).astype(np.float32)
+        # High-noise tolerance: apply light 3x3 Gaussian denoise when Laplacian high-freq variance
+        # indicates heavy sensor noise, preserving crisp edges on clean frames.
+        rgb_match = rgb
+        if self.high_noise_lap_std > 0.0:
+            g_small = cv2.cvtColor(rgb[::2, ::2], cv2.COLOR_RGB2GRAY)
+            if float(np.std(cv2.Laplacian(g_small, cv2.CV_32F))) >= self.high_noise_lap_std:
+                rgb_match = cv2.GaussianBlur(rgb, (3, 3), 0.8)
+
+        lab = cv2.cvtColor(rgb_match, cv2.COLOR_RGB2LAB).astype(np.float32)
         roi = lab[y0:y1, x0:x1]
         # Template match on active-variance L/a/b channels via normalized cross-correlation (<1ms CPU).
         # Redistribute weights off flat monochrome channels (e.g., white mug / black bowl where a/b std ~ 0).
@@ -496,6 +562,8 @@ class PureRGBMotionMonitor:
         ]
         origin_zncc = float(np.max(origin_patch_scores)) if origin_patch_scores.size > 0 else 0.0
         if origin_zncc >= self.origin_still_zncc_max:
+            self._preempt_state = "normal"
+            self._suspect_count = 0
             return val_rep, None
 
         # Guard E (Change-Masked Search): BEFORE finding the peak, mask out EVERY candidate
@@ -591,6 +659,12 @@ class PureRGBMotionMonitor:
                 delta = pred_pt - old_pt
                 disp = float(np.linalg.norm(delta))
                 if disp >= self.move_thresh_m and disp_px >= self.min_disp_px:
+                    self._suspect_count += 1
+                    if self._suspect_count < self.confirm_frames:
+                        self._preempt_state = "suspect"
+                        return val_rep, None
+                    self._preempt_state = "confirmed"
+                    self._scene_nonstationary = True
                     self._event_seq += 1
                     sig = PreemptSignal(
                         event_id=f"preempt_{envelope.generation}_{envelope.frame_id}_{self._event_seq}",

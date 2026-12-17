@@ -410,12 +410,13 @@ def test_live_sim_sys1_hook_end_to_end():
     rep_d08, sig_d08 = hook.on_after_dispatch("goto", ((0.0, 0.0, 0.05),), {}, None, host=host, sim_step=2)
     assert rep_d08 is not None and rep_d08.blackout_or_low_var is True and sig_d08 is None
 
-    # D10 frozen frame while TCP moved -> blocked & invalidates ThingCache!
+    # D10/D11 temporary frozen frame while TCP moved -> blocked by validity gate while preserving
+    # valid pre-freeze 3D ThingCache (only permanent D07 viewpoint shift wipes dynamic 3D cache).
     host.img = _scene(160, 120)
     host.tcp_x = 0.05
     rep_d10, sig_d10 = hook.on_after_dispatch("wait", (1,), {}, None, host=host, sim_step=3)
     assert rep_d10 is not None and rep_d10.frozen_frame is True and sig_d10 is None
-    assert facade.thing_cache.get("red block") is None
+    assert facade.thing_cache.get("red block") is not None
 
     # Real target shift +20px -> emits pure-RGB PreemptSignal!
     host.img = _scene(180, 120)
@@ -714,7 +715,10 @@ def test_wave3_lookalike_distractor_zero_false_preempt_and_sam3_confirm_and_d07_
     assert any("sys1_sensor_gate" in n and "viewpoint shifted" in n for n in mv_res.notes)
 
     # 4. Wave-3b carry-phase guard: while holding=True, goto toward measured receptacle MUST NOT arm tracking!
+    #    (Start fresh episode after D07 since permanent D07 disables monocular ray_plane on shifted agentview.)
+    hook.reset_episode()
     host.img = im0
+    hook.on_after_dispatch("measure", ("bowl",), {}, SimpleNamespace(id=1, label="bowl", found=True, center_xyz=pt0, top=0.05), host=host, sim_step=1)
     hook.on_after_dispatch("gripper", ("close",), {}, SimpleNamespace(holding=True), host=host, sim_step=6)
     assert hook.has_active_track() is False
     hook.on_before_dispatch("goto", ((pt0[0], pt0[1], 0.08),), {}, host=host)
@@ -1147,6 +1151,110 @@ def test_wave6_motion_monitor_texture_global_fallback_distinct_peak_velocity_coa
         commit_locked=True,
     )
     assert sig_locked is None
+
+
+def test_wave7_d11_all_freeze_d07_permanent_fallback_hysteresis_and_age_fence():
+    from types import SimpleNamespace
+
+    # 1. D11 freeze_modalities="all": identical RGB hash after action_dispatched=True MUST flag frozen_frame
+    #    even when TCP is identically frozen!
+    gate = FrameValidityGate()
+    im_ref = _textured_rgb(240, 320, seed=7)
+    r0 = gate.check("agentview", im_ref, tcp_xyz=(0.2, 0.0, 0.3), is_heartbeat=False)
+    assert r0.valid is True
+    # Heartbeat frame with identical hash is still ignored
+    r_hb = gate.check("agentview", im_ref.copy(), tcp_xyz=(0.2, 0.0, 0.3), is_heartbeat=True)
+    assert r_hb.valid is True
+    # Real post-action frames with identical RGB + frozen TCP: 1st tiny nudge tolerated (0% FPR),
+    # 2nd consecutive dispatched frozen frame -> caught cleanly as D11!
+    r_d11_1 = gate.check("agentview", im_ref.copy(), tcp_xyz=(0.2, 0.0, 0.3), is_heartbeat=False, action_dispatched=True)
+    assert r_d11_1.valid is True
+    r_d11_2 = gate.check("agentview", im_ref.copy(), tcp_xyz=(0.2, 0.0, 0.3), is_heartbeat=False, action_dispatched=True)
+    assert r_d11_2.valid is False and r_d11_2.frozen_frame is True and "d11" in r_d11_2.reason
+
+    # 2. StallGuard skips zero-progress accumulation during sensor_outage (D08 blackout / D10-D11 freeze)
+    guard = ObjectAgnosticStallGuard(max_streak=2)
+    f0 = FrameEnvelope(frame_id=1, mono_ts=1.0, rgb_by_cam={"agentview": im_ref}, fk_state={"tcp_xyz": [0.2, 0.0, 0.3], "gripper": 0.5})
+    guard.observe(f0)
+    f1 = FrameEnvelope(frame_id=2, mono_ts=2.0, rgb_by_cam={"agentview": im_ref.copy()}, fk_state={"tcp_xyz": [0.2, 0.0, 0.3], "gripper": 0.5})
+    v_out1 = guard.observe(f1, sensor_outage=True)
+    v_out2 = guard.observe(f1, sensor_outage=True)
+    assert v_out1.stalled is False and v_out2.stalled is False and v_out2.no_effect is False and v_out2.streak == 0
+
+    # 3. Three-state preempt hysteresis (confirm_frames=2) + 0.65s frame-age fence + scene_nonstationary
+    pose_gl = np.eye(4)
+    pose_gl[:3, 3] = [0.0, 0.0, 1.0]
+    cam = Camera("agentview", focal=320.0, pose=pose_gl, width=320, height=240)
+    im_b = np.full((240, 320, 3), 125, dtype=np.uint8)
+    for gx in range(25, 310, 45):
+        cv2.line(im_b, (gx, 10), (gx, 230), (80, 82, 85), 2)
+    for gy in range(25, 230, 45):
+        cv2.line(im_b, (10, gy), (310, gy), (80, 82, 85), 2)
+    im_t0 = im_b.copy()
+    cv2.rectangle(im_t0, (70, 110), (90, 130), (220, 70, 30), -1)
+    cv2.circle(im_t0, (84, 124), 4, (240, 230, 40), -1)
+    im_t1 = im_b.copy()
+    cv2.rectangle(im_t1, (140, 110), (160, 130), (220, 70, 30), -1)
+    cv2.circle(im_t1, (154, 124), 4, (240, 230, 40), -1)
+    p0 = tuple(float(v) for v in cam.on_plane([(80.0, 120.0)], 0.0)[0])
+
+    mon_h = PureRGBMotionMonitor(search_radius_px=100, confirm_frames=2, max_frame_age_s=0.65)
+    assert mon_h.start_tracking(anchor_id="t", cam="agentview", rgb=im_t0, target_xyz=p0, ref_uv=(80.0, 120.0)) is True
+    # Stale frame (>0.65s old) is ignored by frame-age fence!
+    _, sig_stale = mon_h.process_frame(
+        FrameEnvelope(frame_id=2, mono_ts=100.0, rgb_by_cam={"agentview": im_t1}, camera_calib={"agentview": cam}),
+        now_mono_ts=100.80,
+    )
+    assert sig_stale is None and mon_h.preempt_state == "normal"
+    # Fresh frame 1 -> suspect (soft-freeze), no hard preempt yet!
+    _, sig_s1 = mon_h.process_frame(
+        FrameEnvelope(frame_id=3, mono_ts=101.0, rgb_by_cam={"agentview": im_t1}, camera_calib={"agentview": cam}),
+        now_mono_ts=101.05,
+    )
+    assert sig_s1 is None and mon_h.is_preempt_suspect is True and mon_h.scene_nonstationary is False
+    # Fresh frame 2 -> confirmed hard preempt + scene_nonstationary flips True!
+    _, sig_s2 = mon_h.process_frame(
+        FrameEnvelope(frame_id=4, mono_ts=101.1, rgb_by_cam={"agentview": im_t1}, camera_calib={"agentview": cam}),
+        now_mono_ts=101.15,
+    )
+    assert sig_s2 is not None and mon_h.preempt_state == "confirmed" and mon_h.scene_nonstationary is True
+
+    # 4. Permanent D07 camera miscalibration: disables agentview ray_plane & redirects contact_zoom to wrist!
+    wrist_img = _textured_rgb(240, 320, seed=99)
+
+    class _D07Host:
+        def __init__(self, av_img):
+            self.av_img = av_img
+            self.depth = False
+
+        def views(self):
+            return {
+                "agentview": SimpleNamespace(image=self.av_img, camera=cam, robot=np.zeros((240, 320), dtype=bool)),
+                "wrist": SimpleNamespace(image=wrist_img, camera=cam, robot=np.zeros((240, 320), dtype=bool)),
+            }
+
+        def _tcp(self):
+            t = np.eye(4)
+            t[:3, 3] = (0.0, 0.0, 0.0)
+            return t
+
+    hook = LiveSimSys1Hook(PureRGBMotionMonitor(), None, benchmark="liberopro2")
+    host = _D07Host(im_ref)
+    hook.poll_host_frame(host, sim_step=1)
+    assert hook.is_cam_miscalibrated("agentview") is False
+    # Trigger strong global structural viewpoint shift on agentview
+    shifted = np.rot90(im_ref, 2).copy()
+    cv2.rectangle(shifted, (40, 40), (280, 200), (30, 180, 220), -1)
+    host.av_img = shifted
+    rep_d07, _ = hook.poll_host_frame(host, sim_step=2)
+    assert rep_d07 is not None and rep_d07.viewpoint_shift is True
+    assert hook.is_cam_miscalibrated("agentview") is True
+    # Contact zoom now automatically avoids miscalibrated agentview and falls back to wrist!
+    z_cam, z_rgb = hook.render_contact_zoom_for_host(host, zoom_factor=2.5, out_size=320)
+    assert z_cam == "wrist" and z_rgb is not None and z_rgb.shape == (320, 320, 3)
+    hook.reset_episode()
+    assert hook.is_cam_miscalibrated("agentview") is False
+    assert hook.is_scene_nonstationary() is False
 
 
 

@@ -187,6 +187,8 @@ class LiveSimSys1Hook:
         self._aim_generation: int = 0
         self._last_contact_zoom_tcp: Optional[Tuple[float, float, float]] = None
         self._turn_visual_anomaly_reason: str = ""
+        self._miscalibrated_cams: set[str] = set()
+        self._last_sensor_outage: bool = False
         self.failure_deduplicator = FailureDeduplicator()
         self._telemetry: Dict[str, int] = {
             "thing_cache_recorded": 0,
@@ -229,6 +231,8 @@ class LiveSimSys1Hook:
             self._aim_generation = 0
             self._last_contact_zoom_tcp = None
             self._turn_visual_anomaly_reason = ""
+            self._miscalibrated_cams.clear()
+            self._last_sensor_outage = False
             for k in self._telemetry:
                 self._telemetry[k] = 0
         self.failure_deduplicator.reset()
@@ -294,6 +298,22 @@ class LiveSimSys1Hook:
             self._turn_visual_anomaly_reason = ""
             return reason
 
+    def is_cam_miscalibrated(self, cam: Optional[str] = None) -> bool:
+        """Whether a camera experienced permanent mid-episode viewpoint shift (D07) in this episode."""
+        with self._lock:
+            if cam is None:
+                return bool(self._miscalibrated_cams)
+            return str(cam) in self._miscalibrated_cams
+
+    def is_scene_nonstationary(self) -> bool:
+        """Event-triggered dynamic-scene flag for zero-static-tax Sys0 midpoint hot-swap (single episode)."""
+        with self._lock:
+            return bool(
+                self.motion_monitor.scene_nonstationary
+                or self._telemetry["preempt_emitted"] > 0
+                or self._telemetry["scene_change_k2_blocks"] > 0
+            )
+
     def render_contact_zoom_for_host(
         self,
         host: Any,
@@ -308,7 +328,8 @@ class LiveSimSys1Hook:
         Intended ONLY for recovery turns after empty-grasp / stall / blocked / `NotExecuted`
         (0ms latency tax on healthy turns). Capped at `max_contact_zooms_per_episode` (default 3)
         with `contact_zoom_min_move_m` pose-dedup cooldown to avoid bloating visual tokens on
-        struggling turns. Returns `(cam_name, rgb_uint8_or_jpeg_bytes)`.
+        struggling turns. Automatically avoids D07-miscalibrated cameras and falls back to wrist.
+        Returns `(cam_name, rgb_uint8_or_jpeg_bytes)`.
         """
         try:
             with self._lock:
@@ -318,7 +339,10 @@ class LiveSimSys1Hook:
                 ):
                     return None, None
                 prev_zoom_tcp = self._last_contact_zoom_tcp
-            cam, rgb, camera, _robot_mask, host_tcp = _extract_host_pure_rgb(host, self._preferred_cams)
+                miscal = set(self._miscalibrated_cams)
+            wrist_fb = ("wrist", "left_wrist", "right_wrist") if self.benchmark == "liberopro2" else ("left_wrist", "right_wrist", "wrist")
+            zoom_cams = tuple(c for c in self._preferred_cams if c not in miscal) + tuple(c for c in wrist_fb if c not in miscal)
+            cam, rgb, camera, _robot_mask, host_tcp = _extract_host_pure_rgb(host, zoom_cams)
             if cam is None or rgb is None or camera is None or not hasattr(camera, "pixel"):
                 return None, None
             pt = tcp_xyz if (tcp_xyz is not None and len(tcp_xyz) >= 3) else host_tcp
@@ -363,7 +387,8 @@ class LiveSimSys1Hook:
         """<0.5ms off-robot pure-RGB check for single-step `NO EFFECT` factual feedback (0 bytes on progress)."""
         with self._lock:
             before_env = self._cell_before_frame
-        if before_env is None or not before_env.rgb_by_cam:
+            outage = self._last_sensor_outage
+        if outage or before_env is None or not before_env.rgb_by_cam:
             return False, ""
         try:
             cam, rgb, _camera, robot_mask, tcp_xyz = _extract_host_pure_rgb(host, self._preferred_cams)
@@ -435,6 +460,11 @@ class LiveSimSys1Hook:
             cam, rgb, camera, robot_mask, tcp_xyz = _extract_host_pure_rgb(host, self._preferred_cams)
             if cam is None or rgb is None or camera is None:
                 return
+            with self._lock:
+                if cam in self._miscalibrated_cams:
+                    # Do NOT arm monocular ray_plane tracking on a D07-shifted camera!
+                    self.motion_monitor._target = None
+                    return
             # Preserve pre-action non-heartbeat frame (+ robot_mask) for Wave-3/4 K=2 stability & JEV checks
             with self._lock:
                 if self._cell_before_frame is None:
@@ -595,6 +625,7 @@ class LiveSimSys1Hook:
                 turn_id=turn_id,
                 generation=generation,
                 commit_locked=commit_locked,
+                action_dispatched=(op in ("goto", "both")),
             )
             # Attach pure-RGB sensor-gate advisory note on Move/Wait results when D07/D08/D10 fires
             # (100% object-agnostic, pure RGB, helps System-2 switch to wrist cam without wasting turns).
@@ -641,6 +672,7 @@ class LiveSimSys1Hook:
         generation: int = 0,
         commit_locked: bool = False,
         is_heartbeat: bool = False,
+        action_dispatched: bool = False,
     ) -> Tuple[Optional[FrameValidityReport], Optional[PreemptSignal]]:
         """Run 4-item `FrameValidityGate` + `PureRGBMotionMonitor` on current pure-RGB host frame."""
         if not self.enable_motion_monitor:
@@ -654,10 +686,12 @@ class LiveSimSys1Hook:
             # (e.g. tail of goto followed immediately by Pre-Close gripper check).
             self._frame_seq = max(self._frame_seq + 1, int(sim_step))
             fid = self._frame_seq
+            cam_is_miscal = cam in self._miscalibrated_cams
 
+        now_ts = time.monotonic()
         env = FrameEnvelope(
             frame_id=fid,
-            mono_ts=time.monotonic(),
+            mono_ts=now_ts,
             sim_step=int(sim_step),
             turn_id=int(turn_id),
             generation=int(generation),
@@ -667,9 +701,15 @@ class LiveSimSys1Hook:
             robot_masks_by_cam={cam: robot_mask} if robot_mask is not None else {},
             is_heartbeat=bool(is_heartbeat),
         )
-        val_rep, sig = self.motion_monitor.process_frame(env, commit_locked=commit_locked)
+        val_rep, sig = self.motion_monitor.process_frame(
+            env,
+            commit_locked=commit_locked,
+            action_dispatched=action_dispatched,
+            now_mono_ts=now_ts,
+        )
         with self._lock:
             self._telemetry["validity_checks"] += 1
+            self._last_sensor_outage = bool(val_rep.blackout_or_low_var or val_rep.frozen_frame)
             if val_rep.blackout_or_low_var:
                 self._telemetry["d08_blackout"] += 1
                 self._turn_visual_anomaly_reason = "d08_blackout"
@@ -681,10 +721,24 @@ class LiveSimSys1Hook:
             if val_rep.viewpoint_shift:
                 self._telemetry["d07_viewpoint"] += 1
                 self._turn_visual_anomaly_reason = "d07_viewpoint"
+                self._miscalibrated_cams.add(cam)
+                cam_is_miscal = True
 
         if not val_rep.valid and (val_rep.frozen_frame or val_rep.viewpoint_shift):
+            if val_rep.viewpoint_shift:
+                # Permanent D07 extrinsics shift: disarm monocular ray_plane on shifted cam & clear dynamic cache
+                self.motion_monitor._target = None
             if self.perception_facade is not None:
-                self.perception_facade.on_motion_or_disturbance(fid + 1, frozen_frame=True)
+                # Preserve valid pre-freeze 3D cache on D10/D11 temporary sensor freeze;
+                # only wipe dynamic 3D cache on permanent D07 viewpoint extrinsics shift.
+                self.perception_facade.on_motion_or_disturbance(
+                    fid + 1,
+                    frozen_frame=bool(val_rep.viewpoint_shift),
+                )
+            return val_rep, None
+
+        if cam_is_miscal:
+            # Never emit monocular ray_plane target_moved preempts from a D07-shifted camera
             return val_rep, None
 
         if sig is not None and sig.kind == "target_moved" and self.enable_sam3_preempt_confirm:
