@@ -467,6 +467,7 @@ class DuplexDispatchInterceptor:
         self.last_frame_valid: bool = True
         self.last_motion_arm: Optional[str] = None
         self.motion_goto_count: int = 0
+        self.motion_in_flight: bool = False
 
     def reset_cell_flags(self) -> None:
         self.saw_motion_in_cell = False
@@ -479,6 +480,7 @@ class DuplexDispatchInterceptor:
         self.last_frame_valid = True
         self.last_motion_arm = None
         self.motion_goto_count = 0
+        self.motion_in_flight = False
 
     def dispatch(self, name: str, args: tuple, kwargs: dict) -> Any:
         op = str(name or "").strip().lower()
@@ -548,18 +550,26 @@ class DuplexDispatchInterceptor:
                 # the actual gripper actuation.
                 if self._on_before_dispatch is not None:
                     self._on_before_dispatch(op, args, kwargs, False)
-                with self.tracker.span("sim_motion"):
-                    with self._dispatch_lock:
-                        result = self._raw_dispatch(name, args, kwargs)
+                self.motion_in_flight = True
+                try:
+                    with self.tracker.span("sim_motion"):
+                        with self._dispatch_lock:
+                            result = self._raw_dispatch(name, args, kwargs)
+                finally:
+                    self.motion_in_flight = False
             else:
                 with self.safety.guard_tier(tier):
                     if self._on_before_dispatch is not None:
                         self._on_before_dispatch(op, args, kwargs, commit_locked)
-                    if tier == "async_cruise" and self._on_async_cruise_enter is not None:
-                        self._on_async_cruise_enter(name, args, kwargs)
-                    with self.tracker.span("sim_motion"):
-                        with self._dispatch_lock:
-                            result = self._raw_dispatch(name, args, kwargs)
+                    self.motion_in_flight = True
+                    try:
+                        if tier == "async_cruise" and self._on_async_cruise_enter is not None:
+                            self._on_async_cruise_enter(name, args, kwargs)
+                        with self.tracker.span("sim_motion"):
+                            with self._dispatch_lock:
+                                result = self._raw_dispatch(name, args, kwargs)
+                    finally:
+                        self.motion_in_flight = False
             self._frame_counter += 1
             if op in ("goto", "gripper", "home"):
                 res_arm = getattr(result, "arm", None)
@@ -1484,13 +1494,11 @@ class DuplexEpisodeRunner:
                         return
                 else:
                     return
-            if not bool(inflight_ctx.get("stream_done", True)):
-                # Defer K=2 until the rest of this cell's code finishes streaming (typically <0.3s)
-                # so trailing `; robot.look(...)` / `measure(...)` suppresses wasted cloud launches!
-                inflight_ctx["deferred_k2"] = (name, args, kwargs, pred_fk)
-                return
-            # Skip tiny `<14cm` non-grasp hops AND eliminate K=2 Split-Turn Tax (#233)
-            # when already holding=True on a short carry-to-place move (<40cm)!
+            # Wave-6 (ER-5 #266 fix): launch K=2 IMMEDIATELY when goto starts even if SSE stream
+            # is still finishing (rather than deferring until after a 1.5s goto completes with 0.00s
+            # overlap!). When `stream_done` arrives, if trailing code turns out to contain
+            # `gripper('open')` or post-motion `measure`/`find`, we immediately call `invalidate_all()`.
+            # Skip tiny `<14cm` non-grasp hops, non-idempotent contact impulses, and holding `<35cm`.
             has_grip_close = "gripper(" in code_txt and ("'close'" in code_txt or '"close"' in code_txt)
             cur_fk = _get_current_fk()
             holding_now = bool(cur_fk.get("holding", False))
@@ -2018,19 +2026,24 @@ class DuplexEpisodeRunner:
                     inflight_ctx["code"] = ex.json_extractor.full_code
                     if ex.json_extractor.finished:
                         inflight_ctx["stream_done"] = True
+                        full_c = inflight_ctx["code"]
+                        blocked_fn = inflight_ctx.get("k2_blocked_by_code") or code_has_post_motion_barrier
+                        # If K=2 launched early mid-stream and trailing code added a blocked barrier
+                        # (`gripper('open')` or post-motion `measure`/`find`), cancel immediately!
+                        if self.double_buffer.has_standby_or_inflight and blocked_fn(full_c):
+                            self.double_buffer.invalidate_all("trailing_barrier_in_stream")
                         deferred = inflight_ctx.get("deferred_k2")
                         if deferred is not None:
                             inflight_ctx["deferred_k2"] = None
-                            blocked_fn = inflight_ctx.get("k2_blocked_by_code") or code_has_post_motion_barrier
-                            if self.tracker.is_in_motion and not blocked_fn(inflight_ctx["code"]):
+                            if interceptor.motion_in_flight and not blocked_fn(full_c):
                                 launch_fn = inflight_ctx.get("launch_k2_if_clear")
                                 if callable(launch_fn):
                                     launch_fn(*deferred)
-                        else:
-                            # Wave-4: early cell-start K=2 on E-grasp / long D cells as soon as code finishes streaming!
+                        elif interceptor.motion_in_flight or (not interceptor.saw_motion_in_cell):
+                            # Early cell-start K=2 only if motion is actively running or hasn't started yet!
                             cell_start_fn = inflight_ctx.get("maybe_launch_cell_start_k2")
                             if callable(cell_start_fn):
-                                cell_start_fn(inflight_ctx["code"])
+                                cell_start_fn(full_c)
 
                 if self.cfg.clock_mode == "realtime_hold_still_20hz":
                     ticker = RealtimeHoldStillTicker(
@@ -2071,21 +2084,24 @@ class DuplexEpisodeRunner:
 
                 stream_done_mono = mono_now(self._clock)
                 inflight_ctx["stream_done"] = True
+                full_c_done = str(inflight_ctx.get("code") or "")
+                blocked_fn = inflight_ctx.get("k2_blocked_by_code") or code_has_post_motion_barrier
+                if self.double_buffer.has_standby_or_inflight and blocked_fn(full_c_done):
+                    self.double_buffer.invalidate_all("trailing_barrier_in_stream")
                 deferred = inflight_ctx.get("deferred_k2")
                 if deferred is not None:
                     inflight_ctx["deferred_k2"] = None
-                    blocked_fn = inflight_ctx.get("k2_blocked_by_code") or code_has_post_motion_barrier
-                    if self.tracker.is_in_motion and not blocked_fn(str(inflight_ctx.get("code") or "")):
+                    if interceptor.motion_in_flight and not blocked_fn(full_c_done):
                         launch_fn = inflight_ctx.get("launch_k2_if_clear")
                         if callable(launch_fn):
                             launch_fn(*deferred)
                 else:
                     # Never launch cell-start K=2 AFTER motion already finished during streaming
                     # (eliminates 0.00s-overlap dead-wait launches!).
-                    if self.tracker.is_in_motion or (not interceptor.saw_motion_in_cell):
+                    if interceptor.motion_in_flight or (not interceptor.saw_motion_in_cell):
                         cell_start_fn = inflight_ctx.get("maybe_launch_cell_start_k2")
                         if callable(cell_start_fn):
-                            cell_start_fn(str(inflight_ctx.get("code") or ""))
+                            cell_start_fn(full_c_done)
                 ep.turns += 1
                 self.tracker.record_turn(1)
                 if (
