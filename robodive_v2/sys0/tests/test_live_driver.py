@@ -233,6 +233,41 @@ class TestSys0LiveMotionHook(unittest.TestCase):
         self.assertEqual(len(rd_gotos), 1)
         self.assertEqual(rd_hook2.stats["segmented_gotos"], 0)
 
+        # RoboDojo gripper("close") MUST NOT run LIBERO D01 pre_commit_gate (static dual-arm env!)
+        rd_grip_calls = [0]
+
+        def rd_grip_dispatch(name: str, args: tuple, kwargs: dict) -> Any:
+            if name == "gripper":
+                rd_grip_calls[0] += 1
+                return _MockGrip(holding=True)
+            if name == "state":
+                return _MockState(at=(-0.24, -0.09, 0.85))
+            if name == "image":
+                return np.zeros((16, 16, 3), dtype=np.uint8)
+            return None
+
+        rd_hook_no_gate = Sys0LiveMotionHook(
+            rd_eng,
+            config=LiveMotionHookConfig(benchmark="robodojo"),
+            on_rgb_frame_cb=lambda _p: (
+                None,
+                PreemptReceipt(
+                    accepted=True,
+                    deferred_commit_lock=False,
+                    action_taken="abort_replan",
+                    preempt_latency_ms=0.1,
+                    arm="left",
+                    reason="false_other_arm_motion",
+                ),
+            ),
+        )
+        w_rd_g = rd_hook_no_gate.wrap_dispatch(rd_grip_dispatch, threading.RLock())
+        g_rd = w_rd_g("gripper", ("left", "close"), {})
+        self.assertEqual(rd_grip_calls[0], 1)
+        self.assertIs(g_rd.holding, True)
+        self.assertEqual(rd_hook_no_gate.stats["pre_commit_intercepts"], 0)
+        self.assertEqual(rd_hook_no_gate.stats["midmotion_rgb_polls"], 0)
+
     def test_wave2_zero_step_tax_on_short_and_vertical_moves_plus_pre_close_d01_chase(self) -> None:
         eng = build_liberopro2_panda_sys0_engine()
         pos = [0.60, 0.16, 0.14]
