@@ -885,6 +885,51 @@ def test_wave4_check_scene_changed_outside_robot_d02_vs_base_and_d09():
     assert changed_d02 is True and "scene_changed_outside_robot" in reason_d02
     assert hook.telemetry_snapshot()["scene_change_k2_blocks"] == 1
 
+    # 4. RoboDojo static-env bypass: deformable/large object shift does NOT false-block K=2, while D08 still blocks!
+    hook_rd = LiveSimSys1Hook(PureRGBMotionMonitor(), None, benchmark="robodojo")
+    host.img, host.rmask = im0, rm0
+    hook_rd.capture_cell_before_frame(host, sim_step=40)
+    host.img, host.rmask = im_d02, rm_d02
+    ch_rd, why_rd = hook_rd.check_scene_changed_outside_robot(host)
+    assert ch_rd is False and why_rd == "robodojo_static_env"
+
+    # 5. Wave-5 Doppio-aligned zero-blocking async pre-action target_detail aim advisor + generation fence
+    def _diverge_aim_transport(url, headers, payload, timeout_s):
+        return 200, {}, json.dumps(
+            {
+                "answers": {
+                    "is_occluded": {"type": "noul", "noul": 0.04},
+                    "batch_corroborated": {"type": "noul", "noul": 0.04},
+                    "target_ok_thing_1_obj": {"type": "noul", "noul": 0.04},
+                }
+            }
+        )
+
+    v_aim = AsyncSys1Verifier(
+        Sys1Config(backend="jev", enable_pre_action_corroboration=True),
+        transport_fn=_diverge_aim_transport,
+    )
+    hook_aim = LiveSimSys1Hook(PureRGBMotionMonitor(), None, sys1_verifier=v_aim, benchmark="liberopro2")
+    host.img, host.rmask = im0, rm0
+    hook_aim.on_after_dispatch("measure", ("obj",), {}, SimpleNamespace(id=1, label="obj", found=True, center_xyz=obj_pt, top=0.05), host=host, sim_step=1)
+    hook_aim.on_before_dispatch("goto", ((obj_pt[0], obj_pt[1], 0.08),), {}, host=host)
+    assert hook_aim.telemetry_snapshot()["jev_aim_checks"] == 1
+    # Wait briefly for fast mock transport, then verify non-blocking advisory note on Move.notes (ZERO hard veto!)
+    time.sleep(0.05)
+    mv = SimpleNamespace(notes=[])
+    hook_aim.on_after_dispatch("goto", ((obj_pt[0], obj_pt[1], 0.08),), {}, mv, host=host, sim_step=2)
+    assert hook_aim.telemetry_snapshot()["jev_aim_diverged"] == 1
+    assert any("sys1_aim_advisory" in n for n in mv.notes)
+
+    # Generation advance cancels & invalidates in-flight aim checks (Doppio V5 fix)
+    hook_aim.on_before_dispatch("goto", ((obj_pt[0], obj_pt[1], 0.08),), {}, host=host)
+    hook_aim.on_generation_change(99, turn_id=5)
+    div_stale, _ = hook_aim.poll_async_aim_advisory(timeout_s=0.05)
+    assert div_stale is False
+    assert v_aim.frames.active_generation == 99
+    v_aim.close()
+
+
 
 
 
