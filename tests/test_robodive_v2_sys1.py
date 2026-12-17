@@ -1210,16 +1210,42 @@ def test_wave7_d11_all_freeze_d07_permanent_fallback_hysteresis_and_age_fence():
     assert sig_stale is None and mon_h.preempt_state == "normal"
     # Fresh frame 1 -> suspect (soft-freeze), no hard preempt yet!
     _, sig_s1 = mon_h.process_frame(
-        FrameEnvelope(frame_id=3, mono_ts=101.0, rgb_by_cam={"agentview": im_t1}, camera_calib={"agentview": cam}),
+        FrameEnvelope(frame_id=3, sim_step=10, mono_ts=101.0, rgb_by_cam={"agentview": im_t1}, camera_calib={"agentview": cam}),
         now_mono_ts=101.05,
     )
     assert sig_s1 is None and mon_h.is_preempt_suspect is True and mon_h.scene_nonstationary is False
-    # Fresh frame 2 -> confirmed hard preempt + scene_nonstationary flips True!
+    # Exact duplicate static frame MUST NOT count as a second independent confirmation!
+    _, sig_dup_confirm = mon_h.process_frame(
+        FrameEnvelope(frame_id=4, sim_step=10, mono_ts=101.08, rgb_by_cam={"agentview": im_t1.copy()}, camera_calib={"agentview": cam}),
+        now_mono_ts=101.10,
+    )
+    assert sig_dup_confirm is None and mon_h.preempt_state == "suspect"
+    # Distinct subsequent moved frame (new sim_step & distinct pixels) -> confirmed hard preempt!
+    im_t2 = im_b.copy()
+    cv2.rectangle(im_t2, (144, 110), (164, 130), (220, 70, 30), -1)
+    cv2.circle(im_t2, (158, 124), 4, (240, 230, 40), -1)
     _, sig_s2 = mon_h.process_frame(
-        FrameEnvelope(frame_id=4, mono_ts=101.1, rgb_by_cam={"agentview": im_t1}, camera_calib={"agentview": cam}),
-        now_mono_ts=101.15,
+        FrameEnvelope(frame_id=5, sim_step=12, mono_ts=101.2, rgb_by_cam={"agentview": im_t2}, camera_calib={"agentview": cam}),
+        now_mono_ts=101.25,
     )
     assert sig_s2 is not None and mon_h.preempt_state == "confirmed" and mon_h.scene_nonstationary is True
+
+    # Consecutive start_tracking on SAME anchor_id preserves velocity history; simulation-time
+    # velocity fitting ignores a 10s cloud wall-clock jump when sim_step advances normally!
+    mon_sim = PureRGBMotionMonitor(search_radius_px=120, vel_min_points=4, vel_lead_s=0.15, sim_dt_s=0.05)
+    assert mon_sim.start_tracking(anchor_id="same_obj", cam="agentview", rgb=im_t0, target_xyz=p0, ref_uv=(80.0, 120.0)) is True
+    for i, u_x in enumerate((104, 118, 132, 146), start=1):
+        im_s = im_b.copy()
+        cv2.rectangle(im_s, (u_x - 10, 110), (u_x + 10, 130), (220, 70, 30), -1)
+        cv2.circle(im_s, (u_x + 4, 124), 4, (240, 230, 40), -1)
+        # Inject huge +10s wall-clock jump between calls, while sim_step advances cleanly by 2 steps (0.10s)
+        _, sig_v = mon_sim.process_frame(
+            FrameEnvelope(frame_id=20 + i, sim_step=10 + 2 * i, mono_ts=100.0 + 10.0 * i, rgb_by_cam={"agentview": im_s}, camera_calib={"agentview": cam})
+        )
+    assert sig_v is not None and mon_sim._last_vel is not None and mon_sim._last_vel[0] > 0.20
+    prev_vh_len = len(mon_sim._vel_hist)
+    assert mon_sim.start_tracking(anchor_id="same_obj", cam="agentview", rgb=im_t0, target_xyz=p0, ref_uv=(80.0, 120.0)) is True
+    assert len(mon_sim._vel_hist) == prev_vh_len and mon_sim._last_vel is not None
 
     # 4. Permanent D07 camera miscalibration: disables agentview ray_plane & redirects contact_zoom to wrist!
     wrist_img = _textured_rgb(240, 320, seed=99)
@@ -1279,16 +1305,33 @@ def test_wave7_d11_all_freeze_d07_permanent_fallback_hysteresis_and_age_fence():
     cv2.rectangle(moved, (30, 30), (90, 90), (20, 20, 20), -1)
     assert compute_residual_lag_flow(clean, moved) > 0.05
 
-    # Upstream Smith-predictor lag_steps > 0 flips is_scene_nonstationary() True cleanly
-    class _LagHost(_D07Host):
-        def proprio(self):
+    # Upstream ArmHost snap.pictures_behind + snap.pictured_arms & dict proprio (hexashell host.py:85-123)
+    class _ArmHostLag(_D07Host):
+        def __init__(self, av_img):
+            super().__init__(av_img)
             st = np.eye(4)
             st[:3, 3] = (0.11, -0.05, 0.25)
-            return {"lag_steps": 2, "seen_tcp": st}
+            self.proprio = {"lag_steps": 3, "seen_tcp": st}
+            self.snap = SimpleNamespace(
+                pictures_behind=3,
+                pictured_arms={"arm": SimpleNamespace(flange=st, gripper=0.8)},
+                arms={"arm": SimpleNamespace(flange=np.eye(4), gripper=0.8)},
+            )
 
     hook_lag = LiveSimSys1Hook(PureRGBMotionMonitor(), None, benchmark="liberopro2")
-    hook_lag.poll_host_frame(_LagHost(im_ref), sim_step=1)
-    assert hook_lag.last_lag_steps == 2 and hook_lag.is_scene_nonstationary() is True
+    hook_lag.poll_host_frame(_ArmHostLag(im_ref), sim_step=1)
+    assert hook_lag.last_lag_steps == 3 and hook_lag.is_scene_nonstationary() is True
+    # Also verify _measured_targets stores BOTH center_xyz and center alias (Codex Bug 2)
+    # and repeated measure() drift >= 2.5cm flips is_scene_nonstationary() True (ER-11 #380-3)!
+    hook_drift = LiveSimSys1Hook(PureRGBMotionMonitor(), None, benchmark="liberopro2")
+    hook_drift.on_after_dispatch("measure", ("obj",), {}, SimpleNamespace(id=7, label="obj", found=True, center_xyz=(0.50, 0.10, 0.05), top=0.08, views=("agentview", "wrist")), host=host, sim_step=5)
+    rec7 = next(iter(hook_drift._measured_targets.values()))
+    assert rec7["center"] == (0.50, 0.10, 0.05) and rec7["center_xyz"] == (0.50, 0.10, 0.05) and rec7["sim_step"] == 5
+    assert hook_drift.is_scene_nonstationary() is False
+    hook_drift.on_after_dispatch("measure", ("obj",), {}, SimpleNamespace(id=7, label="obj", found=True, center_xyz=(0.55, 0.10, 0.05), top=0.08, views=("agentview", "wrist")), host=host, sim_step=15)
+    assert hook_drift.is_scene_nonstationary() is True
+    hook_drift.reset_episode()
+    assert hook_drift.is_scene_nonstationary() is False
 
     # 6. RoboDojo bimanual NO EFFECT fix (#364 Bug #3): pure gripper change, in-place wrist turn (>2deg),
     #    or right-arm motion while left arm is static MUST NOT false-trigger [obs] NO EFFECT!

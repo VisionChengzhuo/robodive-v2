@@ -111,14 +111,32 @@ def _extract_host_pure_rgb(
             except Exception:
                 pass
 
-    # 3. Extract current FK TCP position if available — prefer upstream Smith-predictor
-    # `seen_tcp` when observation lag (`lag_steps > 0`, hexashell liberopro2/sim.py:655) is active
-    # so FrameValidityGate aligns TCP with the exact lagged RGB timestamp!
+    # 3. Extract frame-aligned FK TCP position — prefer upstream `snap.pictured_arms` /
+    # `host._seen_tcp()` / `proprio["seen_tcp"]` when observation lag (`pictures_behind > 0`
+    # or `lag_steps > 0`, hexashell liberopro2/host.py:85-123) is active!
     try:
-        sim_obj = getattr(host, "sim", None)
-        prop_fn = getattr(sim_obj, "proprio", None) if sim_obj is not None else getattr(host, "proprio", None)
-        if callable(prop_fn):
-            prop = prop_fn()
+        snap = getattr(host, "snap", None)
+        p_behind = int(getattr(snap, "pictures_behind", 0) or 0) if snap is not None else 0
+        p_arms = getattr(snap, "pictured_arms", None) if snap is not None else None
+        if p_behind > 0 and isinstance(p_arms, Mapping) and p_arms:
+            arm_r = next(iter(p_arms.values()))
+            fl = np.asarray(arm_r.flange, dtype=np.float64)
+            if fl.shape == (4, 4):
+                tcp_xyz = (float(fl[0, 3]), float(fl[1, 3]), float(fl[2, 3]))
+        if tcp_xyz is None and hasattr(host, "_seen_tcp") and callable(host._seen_tcp):
+            st = np.asarray(host._seen_tcp(), dtype=np.float64)
+            if st.shape == (4, 4):
+                tcp_xyz = (float(st[0, 3]), float(st[1, 3]), float(st[2, 3]))
+        if tcp_xyz is None:
+            prop_obj = getattr(host, "proprio", None)
+            if isinstance(prop_obj, Mapping):
+                prop = prop_obj
+            elif callable(prop_obj):
+                prop = prop_obj()
+            else:
+                sim_obj = getattr(host, "sim", None)
+                sim_prop = getattr(sim_obj, "proprio", None) if sim_obj is not None else None
+                prop = sim_prop() if callable(sim_prop) else (sim_prop if isinstance(sim_prop, Mapping) else None)
             if isinstance(prop, Mapping) and int(prop.get("lag_steps") or 0) > 0 and prop.get("seen_tcp") is not None:
                 st = np.asarray(prop["seen_tcp"], dtype=np.float64)
                 if st.shape == (4, 4):
@@ -127,8 +145,8 @@ def _extract_host_pure_rgb(
             t = np.asarray(host._tcp(), dtype=np.float64)
             if t.shape == (4, 4):
                 tcp_xyz = (float(t[0, 3]), float(t[1, 3]), float(t[2, 3]))
-        elif tcp_xyz is None and hasattr(host, "snap") and getattr(host.snap, "arms", None):
-            arm_r = next(iter(host.snap.arms.values()))
+        elif tcp_xyz is None and snap is not None and getattr(snap, "arms", None):
+            arm_r = next(iter(snap.arms.values()))
             fl = np.asarray(arm_r.flange, dtype=np.float64)
             if fl.shape == (4, 4):
                 tcp_xyz = (float(fl[0, 3]), float(fl[1, 3]), float(fl[2, 3]))
@@ -139,16 +157,30 @@ def _extract_host_pure_rgb(
 
 
 def _extract_host_lag_steps(host: Any) -> int:
-    """Read upstream Smith-predictor `lag_steps` if exposed (0 when no observation lag)."""
+    """Read upstream Smith-predictor `pictures_behind` / `lag_steps` (hexashell host.py:85-123)."""
     if host is None:
         return 0
     try:
+        snap = getattr(host, "snap", None)
+        if snap is not None:
+            pb = int(getattr(snap, "pictures_behind", 0) or 0)
+            if pb > 0:
+                return pb
+        prop_obj = getattr(host, "proprio", None)
+        if isinstance(prop_obj, Mapping):
+            return max(0, int(prop_obj.get("lag_steps") or 0))
+        if callable(prop_obj):
+            p = prop_obj()
+            if isinstance(p, Mapping):
+                return max(0, int(p.get("lag_steps") or 0))
         sim_obj = getattr(host, "sim", None)
-        prop_fn = getattr(sim_obj, "proprio", None) if sim_obj is not None else getattr(host, "proprio", None)
-        if callable(prop_fn):
-            prop = prop_fn()
-            if isinstance(prop, Mapping):
-                return max(0, int(prop.get("lag_steps") or 0))
+        sim_prop = getattr(sim_obj, "proprio", None) if sim_obj is not None else None
+        if isinstance(sim_prop, Mapping):
+            return max(0, int(sim_prop.get("lag_steps") or 0))
+        if callable(sim_prop):
+            p = sim_prop()
+            if isinstance(p, Mapping):
+                return max(0, int(p.get("lag_steps") or 0))
     except Exception:
         pass
     return 0
@@ -257,6 +289,8 @@ class LiveSimSys1Hook:
         self.on_preempt = on_preempt
         self.sam3_confirm_fn = sam3_confirm_fn
         self.benchmark = str(benchmark or "liberopro2").strip().lower()
+        if hasattr(self.motion_monitor, "sim_dt_s"):
+            self.motion_monitor.sim_dt_s = 0.05 if self.benchmark == "liberopro2" else 0.04
         self.enable_motion_monitor = bool(enable_motion_monitor)
         self.enable_sam3_preempt_confirm = bool(enable_sam3_preempt_confirm)
         self.max_contact_zooms_per_episode = max(0, int(max_contact_zooms_per_episode))
@@ -277,6 +311,7 @@ class LiveSimSys1Hook:
         self._miscalibrated_cams: set[str] = set()
         self._last_sensor_outage: bool = False
         self._last_lag_steps: int = 0
+        self._measure_drift_detected: bool = False
         self.failure_deduplicator = FailureDeduplicator()
         self._telemetry: Dict[str, int] = {
             "thing_cache_recorded": 0,
@@ -322,6 +357,7 @@ class LiveSimSys1Hook:
             self._miscalibrated_cams.clear()
             self._last_sensor_outage = False
             self._last_lag_steps = 0
+            self._measure_drift_detected = False
             for k in self._telemetry:
                 self._telemetry[k] = 0
         self.failure_deduplicator.reset()
@@ -399,6 +435,8 @@ class LiveSimSys1Hook:
         with self._lock:
             return bool(
                 self.motion_monitor.scene_nonstationary
+                or self.motion_monitor.is_preempt_suspect
+                or self._measure_drift_detected
                 or self._last_lag_steps > 0
                 or self._telemetry["preempt_emitted"] > 0
                 or self._telemetry["scene_change_k2_blocks"] > 0
@@ -723,12 +761,28 @@ class LiveSimSys1Hook:
                 c_xyz = getattr(result, "center_xyz", None)
                 if c_xyz is not None and len(c_xyz) >= 3:
                     tid = f"thing_{getattr(result, 'id', 0)}_{getattr(result, 'label', 'obj')}"
+                    pt3 = (float(c_xyz[0]), float(c_xyz[1]), float(c_xyz[2]))
+                    n_views = len(getattr(result, "views", ()) or ())
                     with self._lock:
+                        prev_rec = self._measured_targets.get(tid)
+                        if prev_rec is not None:
+                            prev_c = prev_rec["center_xyz"]
+                            dxy = math.hypot(pt3[0] - prev_c[0], pt3[1] - prev_c[1])
+                            prev_nv = int(prev_rec.get("n_views", 2))
+                            # Flag genuine nonstationary drift (>=2.5cm XY on calibrated views, or >=5cm
+                            # on monocular->multiview upgrade) to break the segmented-goto chicken-egg loop!
+                            min_dxy = 0.05 if (prev_nv < 2 and n_views >= 2) else 0.025
+                            if min_dxy <= dxy <= 0.45:
+                                self._measure_drift_detected = True
                         self._measured_targets[tid] = {
                             "anchor_id": tid,
                             "label": str(getattr(result, "label", "")),
-                            "center_xyz": (float(c_xyz[0]), float(c_xyz[1]), float(c_xyz[2])),
+                            "center_xyz": pt3,
+                            "center": pt3,
                             "top_z": float(result.top) if getattr(result, "top", None) is not None else float(c_xyz[2]),
+                            "n_views": n_views,
+                            "sim_step": int(sim_step),
+                            "mono_ts": time.monotonic(),
                         }
                 return None, None
 
