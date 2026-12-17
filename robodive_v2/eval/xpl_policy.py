@@ -59,6 +59,9 @@ def build_robodojo_integrated_config(cfg: Mapping[str, Any] | None = None) -> In
     effort_raw = _env_or_cfg(raw, "reasoning_effort", None)
     effort = str(effort_raw).strip().lower() if effort_raw else None
 
+    two_hands_raw = _env_or_cfg(raw, "two_hands", None)
+    two_hands_val: bool | None = None if two_hands_raw is None else _as_bool(two_hands_raw, True)
+
     return IntegratedConfig(
         benchmark="robodojo",
         mode=mode,  # type: ignore[arg-type]
@@ -86,6 +89,7 @@ def build_robodojo_integrated_config(cfg: Mapping[str, Any] | None = None) -> In
         enable_bimanual_k4_alignment=_as_bool(_env_or_cfg(raw, "enable_bimanual_k4_alignment", True), True),
         enable_dual_arm_fault_isolation=_as_bool(_env_or_cfg(raw, "enable_dual_arm_fault_isolation", True), True),
         enable_soft_breakaway_lift=_as_bool(_env_or_cfg(raw, "enable_soft_breakaway_lift", True), True),
+        robodojo_two_hands=two_hands_val,
     )
 
 

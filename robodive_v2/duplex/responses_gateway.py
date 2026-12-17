@@ -117,7 +117,10 @@ def chat_messages_to_responses_input(
                         img = part.get("image_url")
                         url = img.get("url") if isinstance(img, dict) else str(img or "")
                         if url:
-                            parts.append({"type": "input_image", "image_url": url})
+                            img_part: Dict[str, Any] = {"type": "input_image", "image_url": url}
+                            if isinstance(img, dict) and img.get("detail"):
+                                img_part["detail"] = str(img["detail"])
+                            parts.append(img_part)
                     elif ptype == "input_image" and part.get("image_url"):
                         parts.append({"type": "input_image", "image_url": part["image_url"]})
                 items.append({"type": "message", "role": "user", "content": parts or [{"type": "input_text", "text": ""}]})

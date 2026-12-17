@@ -553,7 +553,8 @@ def test_integrated_sys0_dry_run_and_end_to_end_episode_modes(tmp_path: Path) ->
         assert data["robodive_v2_config"]["mode"] == mode
         assert "live_sys1_telemetry" in data and "live_sys0_telemetry" in data
         if mode == "robodive_v2":
-            assert data["live_sys0_telemetry"]["segmented_gotos"] == 1
+            # Wave-2 tightened segmentation (`>=22cm` AND tracking armed): short 12cm untracked goto has 0 extra segments!
+            assert data["live_sys0_telemetry"]["segmented_gotos"] == 0
         else:
             assert data["live_sys0_telemetry"]["segmented_gotos"] == 0
         assert "overlap_saved_s" in data and "stream_ast_lead_s" in data
@@ -1280,6 +1281,228 @@ def test_live_sys0_hook_real_urdf_segmented_preempt_and_pre_close_gate() -> None
 
     rt.runner.active_session = None
     rt.close()
+
+
+def test_wave2_semicolon_ast_point_prompt_prefetch_k2_barrier_guard_and_d01_preclose_chase() -> None:
+    """Wave-2 (#97-#105): `;` streaming split, point-prompt prefetch, K=2 barrier gate, and D01 Pre-Close JIT chase."""
+    import threading
+    from dataclasses import dataclass, field
+    from robodive_v2.duplex.stream_ast import (
+        IncrementalASTStreamSplitter,
+        code_has_post_motion_barrier,
+        decode_point_query,
+        encode_point_query,
+    )
+
+    # 1) Top-level semicolon `;` incremental streaming split + point-prompt intent detection
+    sp = IncrementalASTStreamSplitter()
+    stmts1, ints1 = sp.feed("b=robot.measure(('agentview',(384,300))); ")
+    assert len(stmts1) == 1 and "384" in stmts1[0].code
+    assert len(ints1) == 1 and ints1[0].op_kind == "measure"
+    assert decode_point_query(ints1[0].query) == ("agentview", (384, 300))
+
+    stmts2, ints2 = sp.feed("p=robot.measure(('agentview',(395,368))); print('a;b'); ")
+    assert len(stmts2) == 2
+    assert "395" in stmts2[0].code and "print('a;b')" in stmts2[1].code
+    assert len(ints2) == 1 and decode_point_query(ints2[0].query) == ("agentview", (395, 368))
+
+    # Compound one-liner MUST NOT split on `;` before newline/finalize!
+    stmts3, _ = sp.feed("if True: x = 1; y = 2")
+    assert stmts3 == []
+    tail = sp.finalize()
+    assert len(tail) == 1 and "if True: x = 1; y = 2" in tail[0].code
+
+    # 2) K=2 look-ahead AST post-motion barrier guard
+    assert code_has_post_motion_barrier("print(robot.goto((0.6,0.16,0.14))); robot.look('all',tile=True)") is True
+    assert code_has_post_motion_barrier("print(robot.goto((0.6,0.16,0.14))); print(robot.measure(b))") is True
+    assert code_has_post_motion_barrier("b=robot.measure(('agentview',(384,300))); print(robot.goto((0.6,0.16,0.14)))") is False
+    assert code_has_post_motion_barrier("robot.goto((0.6,0.16,0.14)); print('done')") is False
+
+    # 3) Live-bound point-prompt `measure(('agentview', (384, 300)))` speculative prefetch hit!
+    rt_pf = RoboDiveV2Runtime(IntegratedConfig(benchmark="liberopro2", mode="robodive_v2"))
+    rt_pf.runner.tracker.start_episode()
+    lock_pf = threading.RLock()
+    measure_args_seen: List[Any] = []
+
+    def _raw_pf(name: str, args: tuple, kwargs: dict) -> Any:
+        if name == "measure":
+            time.sleep(0.02)
+            measure_args_seen.append(args[0])
+            return {"id": 1, "center": (0.60, 0.20, 0.03)}
+        return {}
+
+    rt_pf.perc_bridge.bind_dispatch(_raw_pf, lock_pf)
+    from robodive_v2.duplex.contracts import PrefetchRequest
+
+    pt_q = encode_point_query("agentview", 384, 300)
+    rt_pf.perc_bridge.prefetch_perception(
+        PrefetchRequest(request_id="pt1", query=pt_q, op_kind="measure", cam="agentview", frame_id=1, mono_ts=time.monotonic())
+    )
+    time.sleep(0.06)
+    inter_pf = DuplexDispatchInterceptor(
+        _raw_pf,
+        config=rt_pf.duplex_cfg,
+        safety=rt_pf.runner.safety,
+        tracker=rt_pf.runner.tracker,
+        sys1_perception=rt_pf.perc_bridge,
+        dispatch_lock=lock_pf,
+    )
+    res_pt = inter_pf.dispatch("measure", (("agentview", (384, 300)),), {})
+    assert res_pt["id"] == 1
+    assert measure_args_seen == [("agentview", (384, 300))]  # Only called ONCE (prefetch hit!)
+    bd_pf = rt_pf.runner.tracker.finalize()
+    assert bd_pf.prefetch_hits == 1 and bd_pf.prefetch_saved_s >= 0.015
+    rt_pf.close()
+
+    # 4) Exact D01 T3 scenario: non-segmented vertical descent goto -> bowl shifts +8.25cm at end of descent ->
+    #    immediately followed by gripper('close') -> Pre-Close JIT hot_swap chases in SAME turn (`pre_commit_chase_swaps==1`)!
+    rt = RoboDiveV2Runtime(
+        IntegratedConfig(
+            benchmark="liberopro2",
+            mode="robodive_v2",
+            enable_sys1_motion_monitor=True,
+            enable_sys0_midmotion_preempt=True,
+        )
+    )
+    rt.runner.tracker.start_episode()
+
+    img0 = _make_textured_rgb_with_patch(96, 96, patch_center_uv=(48, 48))
+    img_d01_8cm = _make_textured_rgb_with_patch(96, 96, patch_center_uv=(59, 48))  # 11px * 7.5mm = 8.25cm!
+
+    class _FakeCam:
+        def pixel(self, xyz):
+            return (48.0, 48.0)
+
+        def on_plane(self, uvs, z):
+            u, v = uvs[0]
+            return [np.array([0.596 + (u - 48.0) * 0.0075, 0.159 + (v - 48.0) * 0.0075, z], dtype=np.float64)]
+
+    class _FakeShot:
+        def __init__(self, img):
+            self.image = img
+            self.camera = _FakeCam()
+            self.robot = None
+            self.parts = None
+
+    class _FakeHost:
+        def __init__(self):
+            self.cur_img = img0
+            self.tcp = [0.596, 0.159, 0.138]
+
+        def views(self):
+            return {"agentview": _FakeShot(self.cur_img)}
+
+        def _tcp(self):
+            T = np.eye(4)
+            T[:3, 3] = self.tcp
+            return T
+
+    class _FakeSession:
+        def __init__(self, host):
+            self.host = host
+            self.step = 50
+
+    @dataclass
+    class _MockMove:
+        at: Tuple[float, float, float]
+        steps: int = 10
+        reached: bool = True
+        blocked: bool = False
+        dropped: bool = False
+        notes: List[str] = field(default_factory=list)
+
+    @dataclass
+    class _MockState:
+        at: Tuple[float, float, float]
+        holding: bool = False
+        step: int = 50
+
+    @dataclass
+    class _MockGrip:
+        holding: bool = True
+        steps: int = 10
+        notes: List[str] = field(default_factory=list)
+
+    class _FakeThing:
+        found = True
+        id = 1
+        label = "bowl"
+        center_xyz = (0.596, 0.159, 0.032)
+        size = (0.10, 0.10, 0.023)
+        top = 0.043
+        on_z = 0.020
+        err_mm = 2.0
+
+    host = _FakeHost()
+    rt.runner.active_session = _FakeSession(host)
+    sent_gotos: List[Tuple[float, float, float]] = []
+    grip_pos_at_close: List[Tuple[float, float, float]] = []
+    lock = threading.RLock()
+
+    def _orig_dispatch(name: str, args: tuple, kwargs: dict) -> Any:
+        if name == "measure":
+            return _FakeThing()
+        if name == "state":
+            return _MockState(at=tuple(host.tcp), step=50)
+        if name == "image":
+            return host.cur_img
+        if name == "goto":
+            tgt = tuple(float(v) for v in args[0])
+            sent_gotos.append(tgt)
+            host.tcp = list(tgt)
+            if len(sent_gotos) == 1:
+                host.cur_img = img_d01_8cm  # D01 bowl shifts +8.25cm right as descent finishes!
+            return _MockMove(at=tgt)
+        if name == "gripper":
+            grip_pos_at_close.append(tuple(host.tcp))
+            return _MockGrip(holding=True)
+        return None
+
+    def _guarded_raw(name: str, args: tuple, kwargs: dict) -> Any:
+        if str(name or "").strip().lower() == "gripper":
+            with rt.runner.safety.guard_tier("commit_lock"):
+                return _orig_dispatch(name, args, kwargs)
+        return _orig_dispatch(name, args, kwargs)
+
+    wrapped = rt.live_sys0_hook.wrap_dispatch(_guarded_raw, lock)
+    interceptor = DuplexDispatchInterceptor(
+        wrapped,
+        config=rt.duplex_cfg,
+        safety=rt.runner.safety,
+        tracker=rt.runner.tracker,
+        sys1_perception=rt.perc_bridge,
+        on_before_dispatch=lambda op, a, kw, lk: rt.live_sys1_hook.on_before_dispatch(op, a, kw, host=host, commit_locked=lk),
+        on_after_dispatch=lambda op, a, kw, r, lk: rt.live_sys1_hook.on_after_dispatch(
+            op, a, kw, r, host=host, sim_step=50, turn_id=3, generation=rt.runner.safety.generation, commit_locked=lk
+        ),
+        sys0_manages_gripper_commit_lock=True,
+        dispatch_lock=lock,
+    )
+
+    interceptor.dispatch("measure", ("bowl",), {})
+    # Pure vertical descent (11.8cm, horiz=0): MUST NOT be segmented!
+    interceptor.dispatch("goto", ((0.596, 0.159, 0.020),), {})
+    assert rt.live_sys0_hook.stats["segmented_gotos"] == 0
+    assert len(sent_gotos) == 1
+    # Immediately next statement: gripper('close') consumes pending D01 receipt -> lifts +5cm, slides +8.25cm, descends, closes!
+    g_out = interceptor.dispatch("gripper", ("close",), {})
+    assert rt.live_sys0_hook.stats["pre_commit_chase_swaps"] == 1
+    assert len(grip_pos_at_close) == 1
+    assert abs(grip_pos_at_close[0][0] - (0.596 + 0.0825)) < 0.015  # Closed directly on shifted bowl!
+    assert abs(grip_pos_at_close[0][2] - 0.020) < 1e-6
+    assert any("pre_commit_chase" in n for n in g_out.notes)
+
+    # 5) RoboDojo two_hands routing: ON by default in robodive_v2, strictly OFF in sync_baseline!
+    from robodive_v2.eval import xpl_policy
+
+    cfg_rd_v2 = xpl_policy.build_robodojo_integrated_config({"robodive_mode": "robodive_v2"})
+    assert cfg_rd_v2.effective_robodojo_two_hands() is True
+    cfg_rd_sync = xpl_policy.build_robodojo_integrated_config({"robodive_mode": "sync_baseline", "robodive_two_hands": "1"})
+    assert cfg_rd_sync.effective_robodojo_two_hands() is False
+
+    rt.runner.active_session = None
+    rt.close()
+
 
 
 

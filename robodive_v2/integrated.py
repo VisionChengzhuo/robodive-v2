@@ -54,6 +54,7 @@ from .duplex.contracts import (
 )
 from .duplex.engine import DuplexEpisodeRunner
 from .duplex.replay_streamer import ReplayMockStreamer, StreamTraceRecorder
+from .duplex.stream_ast import decode_point_query
 from .perception.adapter import RoboDivePerceptionFacade
 from .perception.config import PerceptionConfig
 from .perception.depth_guard import assert_zero_sim_depth_obs
@@ -133,6 +134,15 @@ class IntegratedConfig:
     enable_bimanual_k4_alignment: bool = True
     enable_dual_arm_fault_isolation: bool = True
     enable_soft_breakaway_lift: bool = True
+    # RoboDojo bimanual `both()` decoupling (default ON in robodive_v2, strictly OFF in sync_baseline)
+    robodojo_two_hands: Optional[bool] = None
+
+    def effective_robodojo_two_hands(self) -> bool:
+        if self.mode != "robodive_v2" or self.benchmark != "robodojo":
+            return False
+        if self.robodojo_two_hands is not None:
+            return bool(self.robodojo_two_hands)
+        return bool(self.enable_bimanual_k4_alignment)
 
     def effective_reasoning_effort(self) -> str:
         default_eff = "high" if self.benchmark == "liberopro2" else "xhigh"
@@ -235,6 +245,7 @@ class IntegratedConfig:
                 "pre_descend_refine": self.enable_pre_descend_refine,
                 "sys0_midmotion_preempt": self.enable_sys0_midmotion_preempt,
                 "bimanual_k4_alignment": self.enable_bimanual_k4_alignment,
+                "robodojo_two_hands": self.effective_robodojo_two_hands(),
             },
         }
 
@@ -267,7 +278,11 @@ class PerceptionToDuplexBridge:
                     if req.op_kind == "find":
                         val = raw_dispatch("find", (req.cam, req.query), {})
                     elif req.op_kind == "measure":
-                        val = raw_dispatch("measure", (req.query,), {})
+                        pt = decode_point_query(req.query)
+                        if pt is not None:
+                            val = raw_dispatch("measure", (pt,), {})
+                        else:
+                            val = raw_dispatch("measure", (req.query,), {})
                     else:
                         val = None
                 return (val, max(0.0, time.monotonic() - t0))
@@ -594,6 +609,7 @@ class RoboDiveV2Runtime:
         self.sys0_bridge = Sys0ToDuplexBridge(self.sys0_engine)
 
         self._last_live_receipt: Optional[DuplexPreemptReceipt] = None
+        self._pending_pre_commit_receipt: Optional[Tuple[DuplexPreemptReceipt, float]] = None
         self.live_sys1_hook = LiveSimSys1Hook(
             self.motion_monitor,
             self.perception,
@@ -608,10 +624,14 @@ class RoboDiveV2Runtime:
                 benchmark=config.benchmark,
                 enable_segmented_preempt=(config.mode == "robodive_v2" and config.enable_sys0_midmotion_preempt),
                 enable_pre_commit_gate=(config.mode == "robodive_v2" and config.enable_sys0_midmotion_preempt),
+                enable_pre_commit_chase=(config.mode == "robodive_v2" and config.enable_sys0_midmotion_preempt),
                 enable_d17_grasp_backoff=(config.mode == "robodive_v2" and config.enable_sys0_midmotion_preempt),
                 enable_bimanual_k4_recovery=(config.mode == "robodive_v2" and config.enable_bimanual_k4_alignment),
             ),
             on_rgb_frame_cb=self._on_sys0_rgb_frame,
+            is_commit_locked_fn=lambda: self.runner.safety.is_commit_locked,
+            consume_pending_receipt_fn=self._consume_pending_live_receipt,
+            is_tracking_armed_fn=self.live_sys1_hook.has_active_track,
         )
 
         self.runner = DuplexEpisodeRunner(
@@ -623,6 +643,43 @@ class RoboDiveV2Runtime:
             live_sys0_hook=(self.live_sys0_hook if config.mode == "robodive_v2" else None),
             clock=clock,
         )
+
+    def _consume_pending_live_receipt(self) -> Optional[DuplexPreemptReceipt]:
+        """Pop any fresh post-goto `PreemptReceipt` for immediate Pre-Close/Pre-Open JIT chase or gate."""
+        item = self._pending_pre_commit_receipt
+        self._pending_pre_commit_receipt = None
+        if item is None:
+            return None
+        rec, ts = item
+        if (time.monotonic() - ts) > 5.0:
+            return None
+        return rec
+
+    def _sync_sys0_post_goto_tcp(self, arm: str) -> None:
+        """Sync `Sys0ControlEngine` target/actual TCP to live FK after a non-segmented `goto` finishes."""
+        if arm not in self.sys0_engine.dual_arm.channels:
+            return
+        host = getattr(self.runner.active_session, "host", None)
+        if host is None:
+            return
+        tcp_xyz: Optional[Tuple[float, float, float]] = None
+        try:
+            if hasattr(host, "_tcp") and callable(host._tcp):
+                t = host._tcp()
+                tcp_xyz = (float(t[0, 3]), float(t[1, 3]), float(t[2, 3]))
+            elif hasattr(host, "snap") and getattr(host.snap, "arms", None):
+                arm_r = host.snap.arms.get(arm) or next(iter(host.snap.arms.values()))
+                fl = arm_r.flange
+                tcp_xyz = (float(fl[0, 3]), float(fl[1, 3]), float(fl[2, 3]))
+        except Exception:
+            return
+        if tcp_xyz is None:
+            return
+        ch = self.sys0_engine.dual_arm.channels[arm]
+        prev_rpy = ch.actual_tcp[3:6] if len(ch.actual_tcp) >= 6 else (0.0, 0.0, 0.0)
+        pose6 = (tcp_xyz[0], tcp_xyz[1], tcp_xyz[2], float(prev_rpy[0]), float(prev_rpy[1]), float(prev_rpy[2]))
+        ch.actual_tcp = pose6
+        ch.shared_state.hot_swap(pose6, phase_name="live_post_goto", respect_commit_lock=False)
 
     def _on_live_preempt(self, preempt_sig: Any) -> Optional[DuplexPreemptReceipt]:
         """Bridge live pure-RGB `PreemptSignal` from `LiveSimSys1Hook` into Duplex/Sys0."""
@@ -651,6 +708,12 @@ class RoboDiveV2Runtime:
             eff_disp = planar_disp
             eff_new_target = None
 
+        # When invoked right after a completed `goto` (outside `sim_motion`), sync Sys0 target TCP
+        # to the arm's live FK so `residual_goal = cur_tcp + delta_xyz_m` is exact for Pre-Close JIT chase!
+        in_motion = bool(self.runner.tracker.is_in_motion)
+        if not in_motion:
+            self._sync_sys0_post_goto_tcp(str(preempt_sig.arm or "single"))
+
         event = DisturbanceEvent(
             event_id=int(getattr(preempt_sig, "frame_id", 0)),
             generation=int(getattr(preempt_sig, "generation", 0)),
@@ -671,6 +734,8 @@ class RoboDiveV2Runtime:
         self._last_live_receipt = receipt
         if receipt.accepted:
             self.perception.on_motion_or_disturbance(event.frame_id + 1, anchor_id=event.anchor_id)
+            if not in_motion:
+                self._pending_pre_commit_receipt = (receipt, time.monotonic())
         return receipt
 
     def _on_sys0_rgb_frame(self, payload: Mapping[str, Any]) -> Tuple[Any, Optional[DuplexPreemptReceipt]]:
@@ -746,6 +811,7 @@ class RoboDiveV2Runtime:
         self.sys1_verifier.reset_episode()
         self.live_sys1_hook.reset_episode()
         self._last_live_receipt = None
+        self._pending_pre_commit_receipt = None
         for k in self.live_sys0_hook.stats:
             self.live_sys0_hook.stats[k] = 0
         self.live_sys0_hook._frame_seq = 0
@@ -866,6 +932,8 @@ def play_robodojo(
 
     icfg = integrated_cfg or IntegratedConfig(benchmark="robodojo")
     settings = Settings.from_config(cfg)
+    if icfg.mode == "robodive_v2" and hasattr(settings, "two_hands"):
+        settings.two_hands = icfg.effective_robodojo_two_hands()
     runtime = RoboDiveV2Runtime(icfg)
     return runtime.run_episode(RoboDojoSession(bridge, info), settings, Path(result_dir))
 

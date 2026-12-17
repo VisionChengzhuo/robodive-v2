@@ -39,6 +39,10 @@ _CAMERA_NAME_TOKENS = frozenset({"agentview", "wrist", "head", "left_wrist", "ri
 _PARTIAL_MEASURE_RE = re.compile(
     r"""\brobot\.measure\s*\(\s*(?P<q>['"])(?P<text>(?:\\.|[^\\'"\n])+?)(?P=q)\s*(?:,|\))"""
 )
+#   robot.measure(('agentview', (384, 300))) / robot.measure(("head", (210, 145)))
+_PARTIAL_MEASURE_POINT_RE = re.compile(
+    r"""\brobot\.measure\s*\(\s*\(\s*(?P<q>['"])(?P<cam>[a-zA-Z0-9_]+)(?P=q)\s*,\s*\(\s*(?P<u>\d+(?:\.\d+)?)\s*,\s*(?P<v>\d+(?:\.\d+)?)\s*\)\s*\)\s*(?:,|\))"""
+)
 #   robot.find("head", "red cup") or robot.find(cam="head", text="red cup") or robot.find(text="red cup")
 _PARTIAL_FIND_POS_RE = re.compile(
     r"""\brobot\.find\s*\(\s*(?P<q1>['"])(?P<cam>[a-zA-Z0-9_]+)(?P=q1)\s*,\s*(?P<q2>['"])(?P<text>(?:\\.|[^\\'"\n])+?)(?P=q2)\s*(?:,|\))"""
@@ -49,6 +53,44 @@ _PARTIAL_FIND_KW_RE = re.compile(
 _PARTIAL_MOTION_RE = re.compile(
     r"""\brobot\.(?:goto|gripper|home|wait|arc|both)\s*\("""
 )
+_PARTIAL_BARRIER_RE = re.compile(
+    r"""\brobot\.(?:look|look_from|measure|find|image)\s*\("""
+)
+
+_POINT_QUERY_PREFIX = "__pt__:"
+
+
+def encode_point_query(cam: str, u: float, v: float) -> str:
+    """Encode a point-prompt `robot.measure((cam, (u, v)))` into a canonical cache key."""
+    return f"{_POINT_QUERY_PREFIX}{cam.strip()}:{int(round(float(u)))}:{int(round(float(v)))}"
+
+
+def decode_point_query(query: str) -> Optional[Tuple[str, Tuple[int, int]]]:
+    """Decode a canonical point-prompt query key back into `(cam, (u, v))`."""
+    if not isinstance(query, str) or not query.startswith(_POINT_QUERY_PREFIX):
+        return None
+    rest = query[len(_POINT_QUERY_PREFIX) :]
+    parts = rest.split(":")
+    if len(parts) != 3:
+        return None
+    cam, us, vs = parts[0].strip(), parts[1].strip(), parts[2].strip()
+    if not cam:
+        return None
+    try:
+        return (cam, (int(us), int(vs)))
+    except ValueError:
+        return None
+
+
+def code_has_post_motion_barrier(code: str) -> bool:
+    """Return True if `code` contains an observation barrier (`look`/`measure`/`find`/`image`) AFTER a non-dry-run motion call."""
+    if not code:
+        return False
+    motion_pos = SpeculativePerceptionScanner._find_first_motion_pos(code)
+    if motion_pos is None:
+        return False
+    tail = code[motion_pos + 1 :]
+    return _PARTIAL_BARRIER_RE.search(tail) is not None
 
 
 @dataclass(frozen=True)
@@ -330,8 +372,15 @@ def analyze_statement_ast(
             _upgrade_tier("sync_settle_barrier")
             if name == "measure" and node.args:
                 q = _const_str(node.args[0])
-                if q:
+                if q and q.lower() not in _CAMERA_NAME_TOKENS:
                     intents.append(SpeculativePerceptionIntent("measure", q, None, now))
+                elif isinstance(node.args[0], (ast.Tuple, ast.List)) and len(node.args[0].elts) == 2:
+                    cam_p = _const_str(node.args[0].elts[0])
+                    uv_p = _const_float_tuple(node.args[0].elts[1])
+                    if cam_p and uv_p is not None and len(uv_p) == 2:
+                        intents.append(
+                            SpeculativePerceptionIntent("measure", encode_point_query(cam_p, uv_p[0], uv_p[1]), cam_p, now)
+                        )
             elif name == "find":
                 cam: Optional[str] = None
                 q: Optional[str] = None
@@ -422,6 +471,14 @@ class SpeculativePerceptionScanner:
             if q and key not in self._seen_keys:
                 self._seen_keys.add(key)
                 discovered.append(SpeculativePerceptionIntent("measure", q, None, now))
+
+        for match in _PARTIAL_MEASURE_POINT_RE.finditer(search_text):
+            cam = match.group("cam").strip()
+            pt_q = encode_point_query(cam, float(match.group("u")), float(match.group("v")))
+            key = ("measure", pt_q, cam)
+            if key not in self._seen_keys:
+                self._seen_keys.add(key)
+                discovered.append(SpeculativePerceptionIntent("measure", pt_q, cam, now))
 
         for match in _PARTIAL_FIND_POS_RE.finditer(search_text):
             cam = match.group("cam").strip()
@@ -517,7 +574,81 @@ class IncrementalASTStreamSplitter:
             full_line = line + "\n"
             ready.extend(self._process_complete_line(full_line))
 
+        # Wave-2: Immediately split top-level semicolon-separated simple statements (`a; b; c`)
+        # before `\n` or `[DONE]` arrives — real GPT-6.2-Astra frequently emits single-line
+        # semicolon-delimited cells (`measure(...); measure(...); print(...); look(...)`).
+        if self._partial_line and not self._stmt_lines and self._paren_depth == 0 and self._in_string is None:
+            ready.extend(self._flush_top_level_semicolons())
+
         return ready, intents
+
+    def _flush_top_level_semicolons(self) -> List[StreamedStatement]:
+        """Extract complete top-level simple statements delimited by `;` from `self._partial_line`."""
+        ready: List[StreamedStatement] = []
+        while ";" in self._partial_line:
+            src = self._partial_line
+            # Never split indented lines or compound headers (`if cond: a=1; b=2` belongs to one suite!)
+            if src[0].isspace():
+                break
+            semi_idx = self._find_top_level_semicolon(src)
+            if semi_idx is None:
+                break
+            seg = src[:semi_idx].strip()
+            if not seg:
+                self._partial_line = src[semi_idx + 1 :].lstrip(" \t")
+                continue
+            if _COMPOUND_START_RE.match(seg) or _COMPOUND_CONT_RE.match(seg):
+                # Compound one-liner like `if cond: a=1; b=2` must stay whole until `\n` or finalize()
+                break
+            if not self._can_parse_exec(seg):
+                break
+            ready.extend(self._compile_and_emit(seg, is_final=False))
+            self._partial_line = src[semi_idx + 1 :].lstrip(" \t")
+        return ready
+
+    @staticmethod
+    def _find_top_level_semicolon(line: str) -> Optional[int]:
+        """Return index of first `;` at bracket depth 0 outside strings and comments, or None."""
+        i = 0
+        n = len(line)
+        depth = 0
+        in_str: Optional[str] = None
+        while i < n:
+            ch = line[i]
+            if in_str is not None:
+                if ch == "\\":
+                    i += 2
+                    continue
+                if len(in_str) == 3:
+                    if line[i : i + 3] == in_str:
+                        in_str = None
+                        i += 3
+                        continue
+                else:
+                    if ch == in_str:
+                        in_str = None
+                        i += 1
+                        continue
+                i += 1
+                continue
+            if ch == "#":
+                return None
+            if ch in ("'", '"'):
+                if line[i : i + 3] in ("'''", '"""'):
+                    in_str = line[i : i + 3]
+                    i += 3
+                else:
+                    in_str = ch
+                    i += 1
+                continue
+            if ch in "([{":
+                depth += 1
+            elif ch in ")]}":
+                depth = max(0, depth - 1)
+            elif ch == ";" and depth == 0:
+                return i
+            i += 1
+        return None
 
     def finalize(self) -> List[StreamedStatement]:
         """Flush any remaining partial line/compound block at end-of-stream."""

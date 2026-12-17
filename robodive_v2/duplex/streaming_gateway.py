@@ -220,11 +220,60 @@ class _StreamAssembler:
                     self.first_tool_delta_s = max(0.0, now - self._t0)
                 if self._on_tool_arg_delta is not None:
                     self._on_tool_arg_delta(idx, call["function"]["name"], arg_delta, now)
-        elif ev_type == "response.completed":
+        elif ev_type == "response.function_call_arguments.done":
+            item_id = str(chunk.get("item_id") or chunk.get("call_id") or "0")
+            idx = self._responses_item_to_idx.setdefault(item_id, len(self.calls))
+            call = self.calls.setdefault(
+                idx,
+                {
+                    "id": chunk.get("call_id") or item_id,
+                    "type": "function",
+                    "function": {"name": str(chunk.get("name") or "python"), "arguments": ""},
+                },
+            )
+            full_args = chunk.get("arguments")
+            if isinstance(full_args, str) and full_args and not call["function"]["arguments"]:
+                call["function"]["arguments"] = full_args
+                if self.first_tool_delta_s is None:
+                    self.first_tool_delta_s = max(0.0, now - self._t0)
+                if self._on_tool_arg_delta is not None:
+                    self._on_tool_arg_delta(idx, call["function"]["name"], full_args, now)
+        elif ev_type == "response.output_item.done":
+            item = chunk.get("item") or {}
+            if item.get("type") == "function_call":
+                item_id = str(item.get("id") or item.get("call_id") or len(self.calls))
+                idx = self._responses_item_to_idx.setdefault(item_id, len(self.calls))
+                call = self.calls.setdefault(
+                    idx,
+                    {
+                        "id": item.get("call_id") or item_id,
+                        "type": "function",
+                        "function": {"name": "", "arguments": ""},
+                    },
+                )
+                if item.get("call_id"):
+                    call["id"] = str(item["call_id"])
+                if item.get("name"):
+                    call["function"]["name"] = str(item["name"])
+                full_args = item.get("arguments")
+                if isinstance(full_args, str) and full_args and not call["function"]["arguments"]:
+                    call["function"]["arguments"] = full_args
+                    if self.first_tool_delta_s is None:
+                        self.first_tool_delta_s = max(0.0, now - self._t0)
+                    if self._on_tool_arg_delta is not None:
+                        self._on_tool_arg_delta(idx, call["function"]["name"], full_args, now)
+        elif ev_type == "response.failed":
+            err_obj = chunk.get("error") or (chunk.get("response") or {}).get("error") or chunk
+            self.error = json.dumps(err_obj, ensure_ascii=False)[:400]
+            return True
+        elif ev_type in ("response.completed", "response.incomplete"):
             resp = chunk.get("response") or {}
             if resp.get("usage"):
                 self.usage = _read_usage(resp["usage"])
-            self.finish_reason = "tool_calls" if self.calls else "stop"
+            if ev_type == "response.incomplete":
+                self.finish_reason = "length"
+            else:
+                self.finish_reason = "tool_calls" if self.calls else "stop"
             return True
         return False
 

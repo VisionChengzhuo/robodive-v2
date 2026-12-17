@@ -55,6 +55,8 @@ from .stream_ast import (
     IncrementalJsonCodeExtractor,
     SpeculativePerceptionIntent,
     StreamedStatement,
+    code_has_post_motion_barrier,
+    encode_point_query,
 )
 from .streaming_gateway import StreamingGatewayAdapter, StreamingReply
 
@@ -402,8 +404,21 @@ class DuplexDispatchInterceptor:
             return None
         query: Optional[str] = None
         cam: Optional[str] = None
-        if op == "measure" and args and isinstance(args[0], str):
-            query = args[0].strip()
+        if op == "measure" and args:
+            a0 = args[0]
+            if isinstance(a0, str):
+                query = a0.strip()
+            elif (
+                isinstance(a0, (tuple, list))
+                and len(a0) == 2
+                and isinstance(a0[0], str)
+                and isinstance(a0[1], (tuple, list))
+                and len(a0[1]) == 2
+                and isinstance(a0[1][0], (int, float))
+                and isinstance(a0[1][1], (int, float))
+            ):
+                cam = a0[0].strip()
+                query = encode_point_query(cam, float(a0[1][0]), float(a0[1][1]))
         elif op == "find":
             if len(args) >= 1 and isinstance(args[0], str):
                 cam = args[0].strip()
@@ -847,7 +862,12 @@ class DuplexEpisodeRunner:
         orig_dispatch = session.dispatch
         adapter = StreamingGatewayAdapter(None, config=self.cfg, clock=self._clock)
         disturbance_seen_in_turn = [False]
-        inflight_ctx: Dict[str, str] = {"call_id": "call_inflight_k2", "code": ""}
+        inflight_ctx: Dict[str, Any] = {
+            "call_id": "call_inflight_k2",
+            "code": "",
+            "stream_done": True,
+            "deferred_k2": None,
+        }
 
         def _get_current_fk() -> Mapping[str, Any]:
             try:
@@ -863,18 +883,18 @@ class DuplexEpisodeRunner:
                 pass
             return {}
 
-        def _on_async_cruise(name: str, args: tuple, kwargs: dict) -> None:
+        def _launch_k2_if_clear(name: str, args: tuple, kwargs: dict, pred_fk: Mapping[str, Any]) -> None:
             if not self.cfg.enable_k2_double_buffer or ep.conv is None:
                 return
-            pred_fk = self._estimate_target_fk(name, args, kwargs)
-            if not pred_fk:
+            code_txt = str(inflight_ctx.get("code") or "")
+            if code_has_post_motion_barrier(code_txt):
                 return
             est_rem_s = max(self.cfg.k2_min_remaining_s, float(kwargs.get("_est_duration_s", 2.0)))
             # Build 100% OpenAI-legal deep-copied snapshot (never mutates live ep.conv!)
             snap_msgs = build_k2_standby_messages_snapshot(
                 ep.conv.wire(),
-                inflight_call_id=inflight_ctx.get("call_id") or f"call_k2_t{ep.turns + 1}",
-                inflight_code=inflight_ctx.get("code") or f"# in-flight {name}",
+                inflight_call_id=str(inflight_ctx.get("call_id") or f"call_k2_t{ep.turns + 1}"),
+                inflight_code=code_txt or f"# in-flight {name}",
                 motion_name=name,
                 pred_fk=pred_fk,
             )
@@ -915,6 +935,24 @@ class DuplexEpisodeRunner:
                 progress_frac=max(self.cfg.k2_min_progress_frac, 0.25),
                 has_pending_barrier=interceptor.saw_post_motion_barrier_in_cell,
             )
+
+        def _on_async_cruise(name: str, args: tuple, kwargs: dict) -> None:
+            if not self.cfg.enable_k2_double_buffer or ep.conv is None:
+                return
+            pred_fk = self._estimate_target_fk(name, args, kwargs)
+            if not pred_fk:
+                return
+            code_txt = str(inflight_ctx.get("code") or "")
+            if code_has_post_motion_barrier(code_txt):
+                return
+            if not bool(inflight_ctx.get("stream_done", True)):
+                # Defer K=2 until the rest of this cell's code finishes streaming (typically <0.3s)
+                # so trailing `; robot.look(...)` / `measure(...)` suppresses wasted cloud launches!
+                inflight_ctx["deferred_k2"] = (name, args, kwargs, pred_fk)
+                return
+            _launch_k2_if_clear(name, args, kwargs, pred_fk)
+
+        inflight_ctx["launch_k2_if_clear"] = _launch_k2_if_clear
 
         def _on_before_disp(op: str, args: tuple, kwargs: dict, commit_locked: bool) -> None:
             if self.live_sys1_hook is None:
@@ -1058,7 +1096,7 @@ class DuplexEpisodeRunner:
         get_current_fk: Callable[[], Mapping[str, Any]],
         disturbance_seen_in_turn: List[bool],
         dispatch_lock: threading.RLock,
-        inflight_ctx: Dict[str, str],
+        inflight_ctx: Dict[str, Any],
     ) -> None:
         """Full-duplex streaming loop preserving HexaShell's exact Conversation & Verdict semantics."""
         from hexashell.runtime.llm import GatewayError
@@ -1145,6 +1183,8 @@ class DuplexEpisodeRunner:
                             cid = ep.cells
                             inflight_ctx["call_id"] = f"call_{ep.turns + 1}_{call_idx}"
                             inflight_ctx["code"] = ""
+                            inflight_ctx["stream_done"] = False
+                            inflight_ctx["deferred_k2"] = None
                             ex = StreamedCellExecutor(
                                 cell_id=cid,
                                 run_statement=lambda code: self._run_kernel_stmt(ep.kernel, code),
@@ -1160,6 +1200,15 @@ class DuplexEpisodeRunner:
                             exec_by_idx[call_idx] = ex
                     ex.on_arg_delta(arg_delta)
                     inflight_ctx["code"] = ex.json_extractor.full_code
+                    if ex.json_extractor.finished:
+                        inflight_ctx["stream_done"] = True
+                        deferred = inflight_ctx.get("deferred_k2")
+                        if deferred is not None:
+                            inflight_ctx["deferred_k2"] = None
+                            if self.tracker.is_in_motion and not code_has_post_motion_barrier(inflight_ctx["code"]):
+                                launch_fn = inflight_ctx.get("launch_k2_if_clear")
+                                if callable(launch_fn):
+                                    launch_fn(*deferred)
 
                 if self.cfg.clock_mode == "realtime_hold_still_20hz":
                     ticker = RealtimeHoldStillTicker(
@@ -1199,6 +1248,14 @@ class DuplexEpisodeRunner:
                         ticker.stop()
 
                 stream_done_mono = mono_now(self._clock)
+                inflight_ctx["stream_done"] = True
+                deferred = inflight_ctx.get("deferred_k2")
+                if deferred is not None:
+                    inflight_ctx["deferred_k2"] = None
+                    if self.tracker.is_in_motion and not code_has_post_motion_barrier(str(inflight_ctx.get("code") or "")):
+                        launch_fn = inflight_ctx.get("launch_k2_if_clear")
+                        if callable(launch_fn):
+                            launch_fn(*deferred)
                 ep.turns += 1
                 self.tracker.record_turn(1)
                 for k in ep.tokens:
