@@ -898,7 +898,12 @@ class DuplexEpisodeRunner:
                 if code_has_post_motion_measure_or_find(code_txt):
                     return True
                 recorded = 0
-                if hasattr(self.live_sys1_hook, "telemetry_snapshot"):
+                if hasattr(self.live_sys1_hook, "measured_thing_count"):
+                    try:
+                        recorded = int(self.live_sys1_hook.measured_thing_count())
+                    except Exception:
+                        recorded = 0
+                elif hasattr(self.live_sys1_hook, "telemetry_snapshot"):
                     try:
                         recorded = int(self.live_sys1_hook.telemetry_snapshot().get("thing_cache_recorded", 0))
                     except Exception:
