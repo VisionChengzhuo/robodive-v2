@@ -63,6 +63,16 @@ def _decode_image_b64(image_b64: str) -> np.ndarray:
     return cv2.cvtColor(bgr, cv2.COLOR_BGR2RGB)
 
 
+def _is_frame_blackout_or_low_var(rgb: np.ndarray, *, min_std: float = 4.0, min_mean: float = 5.0, max_mean: float = 250.0) -> bool:
+    """Fast pure-RGB blackout/saturation guard rejecting corrupted frames before memory writes."""
+    if rgb is None or rgb.ndim != 3 or rgb.size == 0:
+        return True
+    sub = rgb[::4, ::4, :3]
+    mean_v = float(sub.mean())
+    std_v = float(sub.std())
+    return bool(std_v < float(min_std) or mean_v < float(min_mean) or mean_v > float(max_mean))
+
+
 def _summarize_mask(mask: np.ndarray) -> Tuple[Optional[List[float]], Optional[List[int]], int]:
     ys, xs = np.nonzero(mask)
     area = int(xs.size)
@@ -98,7 +108,9 @@ class Sam3TrackerEngine:
         max_non_cond_mem: int = 6,
         max_obj_ptrs_keep: int = 16,
         occlusion_logit_thresh: float = 0.0,
+        max_robot_overlap_for_mem: float = 0.35,
         stale_track_ttl_s: float = 600.0,
+        max_active_tracks: int = 128,
     ) -> None:
         import torch
         import torch.nn as nn
@@ -118,7 +130,9 @@ class Sam3TrackerEngine:
         self.max_non_cond_mem = max(1, int(max_non_cond_mem))
         self.max_obj_ptrs_keep = max(self.max_non_cond_mem, int(max_obj_ptrs_keep))
         self.occlusion_logit_thresh = float(occlusion_logit_thresh)
+        self.max_robot_overlap_for_mem = float(max_robot_overlap_for_mem)
         self.stale_track_ttl_s = max(30.0, float(stale_track_ttl_s))
+        self.max_active_tracks = max(4, int(max_active_tracks))
         self.cache_cap = max(0, int(cache_images))
 
         model = build_sam3_image_model(
@@ -263,6 +277,9 @@ class Sam3TrackerEngine:
         cutoff = now_ts - self.stale_track_ttl_s
         for tid in [k for k, st in self._tracks.items() if st.last_ts < cutoff]:
             self._tracks.pop(tid, None)
+        while len(self._tracks) > self.max_active_tracks:
+            oldest = min(self._tracks.items(), key=lambda kv: kv[1].last_ts)[0]
+            self._tracks.pop(oldest, None)
 
     def init_track(
         self,
@@ -277,6 +294,8 @@ class Sam3TrackerEngine:
     ) -> Dict[str, Any]:
         torch = self._torch
         tid = str(track_id)
+        if _is_frame_blackout_or_low_var(rgb):
+            return {"ok": False, "track_id": tid, "frame_idx": 0, "error": "invalid_blackout_frame"}
         with self._lock, torch.inference_mode(), self._autocast():
             vision_feats, vision_pos_embeds, feat_sizes, h, w, encode_ms = self._encode_backbone_features(
                 rgb, image_id=image_id
@@ -340,8 +359,8 @@ class Sam3TrackerEngine:
             st.next_frame_idx = 1
             now_ts = time.monotonic()
             st.last_ts = now_ts
-            self._evict_stale_tracks_locked(now_ts)
             self._tracks[tid] = st
+            self._evict_stale_tracks_locked(now_ts)
 
             mask_bool = self._decode_pred_mask(out["pred_masks"], h, w)
             obj_logit = float(out["object_score_logits"].reshape(-1)[0].item())
@@ -372,12 +391,17 @@ class Sam3TrackerEngine:
         track_id: str,
         rgb: np.ndarray,
         *,
+        robot_mask: Optional[np.ndarray] = None,
         image_id: Optional[str] = None,
         return_mask: bool = True,
     ) -> Dict[str, Any]:
         torch = self._torch
         tid = str(track_id)
+        if _is_frame_blackout_or_low_var(rgb):
+            return {"ok": False, "track_id": tid, "frame_idx": -1, "error": "invalid_blackout_frame"}
         with self._lock, torch.inference_mode(), self._autocast():
+            now_ts = time.monotonic()
+            self._evict_stale_tracks_locked(now_ts)
             st = self._tracks.get(tid)
             if st is None:
                 return {"ok": False, "track_id": tid, "error": "unknown_track_id"}
@@ -406,14 +430,24 @@ class Sam3TrackerEngine:
             obj_logit = float(out["object_score_logits"].reshape(-1)[0].item())
             obj_score = sigmoid_safe(obj_logit)
             iou_score = float(out["iou_score"].reshape(-1)[0].item()) if "iou_score" in out else obj_score
-            # Occlusion-safe memory gating: preserve clean pre-occlusion appearance in memory bank.
-            if obj_logit >= self.occlusion_logit_thresh:
+            mask_bool = self._decode_pred_mask(out["pred_masks"], h, w)
+            # Pre-memory RobotPixels occlusion gating (Codex P0-4): never pollute
+            # `non_cond_frame_outputs` with arm-occluded or empty masks!
+            rob_occluded_for_mem = False
+            raw_area = int(np.count_nonzero(mask_bool))
+            if raw_area < 25:
+                rob_occluded_for_mem = True
+            elif robot_mask is not None and np.asarray(robot_mask).shape == (h, w):
+                rm = np.asarray(robot_mask, dtype=bool)
+                rob_ov = float(np.count_nonzero(mask_bool & rm)) / float(max(1, raw_area))
+                if rob_ov > self.max_robot_overlap_for_mem:
+                    rob_occluded_for_mem = True
+            if obj_logit >= self.occlusion_logit_thresh and not rob_occluded_for_mem:
                 st.output_dict["non_cond_frame_outputs"][fidx] = self._compact_mem_entry(out, keep_spatial_mem=True)
                 self._prune_track_memory(st, fidx)
             st.next_frame_idx = fidx + 1
             st.last_ts = time.monotonic()
 
-            mask_bool = self._decode_pred_mask(out["pred_masks"], h, w)
             centroid_uv, bbox, area = _summarize_mask(mask_bool)
             resp: Dict[str, Any] = {
                 "ok": True,
@@ -462,10 +496,12 @@ class Sam3TrackerEngine:
     def health(self) -> Dict[str, Any]:
         torch = self._torch
         with self._lock:
+            self._evict_stale_tracks_locked(time.monotonic())
             return {
                 "ok": True,
                 "gpu_name": self.gpu_name,
                 "active_tracks": len(self._tracks),
+                "max_active_tracks": self.max_active_tracks,
                 "cached_images": len(self._trunk_cache),
                 "torch_alloc_mb": round(torch.cuda.memory_allocated() / (1024 * 1024), 1),
                 "torch_reserved_mb": round(torch.cuda.memory_reserved() / (1024 * 1024), 1),
@@ -541,20 +577,31 @@ def create_tracker_http_server(
                     return
                 if path == "/track/step":
                     rgb = _decode_image_b64(str(body["image_b64"]))
-                    resp = engine.step_track(
-                        track_id=str(body["track_id"]),
-                        rgb=rgb,
-                        image_id=body.get("image_id"),
-                        return_mask=bool(body.get("return_mask", True)),
-                    )
+                    rmask = rle_to_mask(body["robot_mask_rle"]) if isinstance(body.get("robot_mask_rle"), Mapping) else None
+                    step_kw: Dict[str, Any] = {
+                        "track_id": str(body["track_id"]),
+                        "rgb": rgb,
+                        "image_id": body.get("image_id"),
+                        "return_mask": bool(body.get("return_mask", True)),
+                    }
+                    if rmask is not None:
+                        step_kw["robot_mask"] = rmask
+                    resp = engine.step_track(**step_kw)
                     self._send_json(HTTPStatus.OK, resp)
                     return
                 if path == "/track/reset":
                     if body.get("prefix"):
                         resp = engine.reset_track(prefix=str(body["prefix"]))
+                    elif body.get("track_id"):
+                        resp = engine.reset_track(str(body["track_id"]))
+                    elif body.get("all") is True:
+                        resp = engine.reset_track(None)
                     else:
-                        tid = None if body.get("all") else body.get("track_id")
-                        resp = engine.reset_track(None if tid is None else str(tid))
+                        self._send_json(
+                            HTTPStatus.BAD_REQUEST,
+                            {"ok": False, "error": "reset requires explicit track_id, prefix, or all=true"},
+                        )
+                        return
                     self._send_json(HTTPStatus.OK, resp)
                     return
                 self._send_json(HTTPStatus.NOT_FOUND, {"ok": False, "error": f"unknown POST {path}"})

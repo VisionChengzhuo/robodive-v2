@@ -302,8 +302,15 @@ class Sam3TrackerHTTPClient:
                     raw = resp.read()
                     status = int(resp.status)
                     data = json.loads(raw.decode("utf-8")) if raw else {}
-                    self._consecutive_errors = 0
-                    self._circuit_open_until = 0.0
+                    if status >= 500:
+                        if not bypass_circuit:
+                            self._consecutive_errors += 1
+                            if self._consecutive_errors >= self.max_consecutive_errors:
+                                self._circuit_open_until = time.monotonic() + self.circuit_cooldown_s
+                    elif not bypass_circuit:
+                        # Only non-bypass healthy (<500) responses reset the circuit breaker.
+                        self._consecutive_errors = 0
+                        self._circuit_open_until = 0.0
                     return status, data if isinstance(data, dict) else {}
                 except (http.client.RemoteDisconnected, http.client.CannotSendRequest, BrokenPipeError, ConnectionResetError) as exc:
                     last_exc = exc
@@ -486,6 +493,10 @@ class Sam3TrackerHTTPClient:
                 "image_b64": _encode_rgb_b64(rgb, jpeg_quality=self.jpeg_quality),
                 "return_mask": robot_mask is not None,
             }
+            if robot_mask is not None:
+                # Send compact FK RobotPixels RLE so server gates memory-bank writes BEFORE
+                # committing arm-occluded masks into `non_cond_frame_outputs` (Codex P0-4).
+                payload["robot_mask_rle"] = mask_to_rle(robot_mask)
             if image_id:
                 payload["image_id"] = str(image_id)
             status, data = self._request_json("POST", "/track/step", payload)
