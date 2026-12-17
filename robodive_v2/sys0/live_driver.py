@@ -83,11 +83,14 @@ class LiveMotionHookConfig:
     enable_bimanual_stagger_recovery: bool = True
     bimanual_stagger_frac: float = 0.35
     enable_rekep_drop_invariant_abort: bool = True
+    # Wave-9d (ER-34): P0-A drop abort applies ONLY to solid-object grasps (>= 1.2 cm initial finger gap).
+    # Thin-walled/rim grasps (< 1.2 cm) frequently emit false "fingers closed fully: slipped out" notes
+    # in armhost.py while remaining securely pinched and MUST NOT force-abort the cell.
+    rekep_drop_min_grasp_width_m: float = 0.012
     enable_air_realign_hotswap: bool = True
-    # Wave-7b pure-FK low-altitude side->top wrist reorientation clearance lift (0 triggers on top-down grasps):
-    # Fires ONLY when starting from a low tilted/side pose (cur_pitch <= 55 deg) with horizontal travel >=6cm
-    # and large wrist reorientation (|dpitch|>=30 deg or |droll|>=40 deg).
-    enable_low_wrist_reorient_clearance: bool = True
+    # Wave-9d (ER-34): permanently default False (empirical L3 339 showed 16/17 = 94.1% mortality and
+    # s153 8/8 = 100% mortality from mid-turn +7.5cm hijack burning ~50 steps and hitting BLOCKED).
+    enable_low_wrist_reorient_clearance: bool = False
     low_wrist_max_z_m: float = 0.24
     low_wrist_max_cur_pitch_deg: float = 55.0
     low_wrist_min_horiz_m: float = 0.06
@@ -355,6 +358,7 @@ class Sys0LiveMotionHook:
         self._last_release_floor_xy_by_arm: Dict[str, Tuple[float, float]] = {}
         self._last_safe_tcp_by_arm: Dict[str, Tuple[float, float, float]] = {}
         self._pull_obstructed_by_arm: Dict[str, bool] = {}
+        self._grasp_width_m_by_arm: Dict[str, float] = {}
         self.corridor_tracker = RepeatedCorridorObstructionTracker(
             cluster_xy_m=self.cfg.corridor_cluster_xy_m,
             min_repeats=self.cfg.corridor_min_repeats,
@@ -409,6 +413,7 @@ class Sys0LiveMotionHook:
             self._last_release_floor_xy_by_arm.clear()
             self._last_safe_tcp_by_arm.clear()
             self._pull_obstructed_by_arm.clear()
+            self._grasp_width_m_by_arm.clear()
             self.corridor_tracker.reset()
             self.blocked_inventory.reset()
             self.engine.preempt_engine.reset()
@@ -807,15 +812,42 @@ class Sys0LiveMotionHook:
         return (False, False)
 
     @staticmethod
+    def _extract_grasp_width_m(state_or_grip: Any, arm: str) -> Optional[float]:
+        """Extract initial grasp finger gap in meters (`grasp_m` preferred, fallback `width_m`)."""
+        if state_or_grip is None:
+            return None
+        sub = getattr(state_or_grip, arm, None) if arm in ("left", "right") else None
+        target = sub if sub is not None else state_or_grip
+        for attr in ("grasp_m", "width_m"):
+            val = getattr(target, attr, None)
+            if isinstance(val, (int, float)) and not isinstance(val, bool):
+                f = float(val)
+                if math.isfinite(f) and f >= 0.0:
+                    return f
+        return None
+
+    @staticmethod
     def _detect_payload_drop(
         move_obj: Any,
         *,
         holding_before: Optional[bool] = None,
         holding_after: Optional[bool] = None,
         intentional_release: bool = False,
+        grasp_width_m: Optional[float] = None,
+        min_grasp_width_m: float = 0.012,
     ) -> bool:
-        """Detect live payload slip/drop from upstream `Move.notes`, `.dropped`, or proprio `holding: True->False`."""
+        """Detect live payload slip/drop for solid-object grasps (`grasp_width_m >= min_grasp_width_m`).
+
+        Thin-walled/rim grasps (`grasp_width_m < 1.2 cm`) frequently trigger false `"slipped out"`
+        sensor notes in upstream `armhost.py` while still pinched, so they NEVER force-abort a cell.
+        """
         if move_obj is None:
+            return False
+        if (
+            grasp_width_m is not None
+            and math.isfinite(float(grasp_width_m))
+            and float(grasp_width_m) < float(min_grasp_width_m)
+        ):
             return False
         if bool(getattr(move_obj, "dropped", False)):
             return True
@@ -841,6 +873,7 @@ class Sys0LiveMotionHook:
         holding_before: Optional[bool] = None,
         holding_after: Optional[bool] = None,
         intentional_release: bool = False,
+        grasp_width_m: Optional[float] = None,
     ) -> Any:
         if move_obj is None:
             return move_obj
@@ -850,6 +883,8 @@ class Sys0LiveMotionHook:
             holding_before=holding_before,
             holding_after=holding_after,
             intentional_release=intentional_release,
+            grasp_width_m=grasp_width_m,
+            min_grasp_width_m=float(self.cfg.rekep_drop_min_grasp_width_m),
         )
         if self.cfg.enable_rekep_drop_invariant_abort and payload_dropped:
             ch_drop = self.engine.dual_arm.channels.get(arm)
@@ -858,6 +893,7 @@ class Sys0LiveMotionHook:
             with self._lock:
                 self._pending_cell_abort_reason = f"rekep_drop_invariant:{arm}"
                 self._grasp_rev_by_arm[str(arm)] = self._grasp_rev_by_arm.get(str(arm), 0) + 1
+                self._grasp_width_m_by_arm.pop(str(arm), None)
             self.stats["rekep_invariant_aborts"] += 1
             if notes_list is not None and not any("[sys0_invariant_abort]" in str(x) for x in notes_list):
                 notes_list.append(
@@ -1183,6 +1219,7 @@ class Sys0LiveMotionHook:
         ep_step_limit: Optional[int] = None
         sim_step_before = 0
         holding_before: Optional[bool] = None
+        grasp_width_before: Optional[float] = None
         if (
             self.cfg.enable_loaded_lift_soft_breakaway
             or self.cfg.enable_compliant_pull_ramp
@@ -1198,6 +1235,18 @@ class Sys0LiveMotionHook:
                 cur_angles_deg = self._extract_arm_angles_deg(st0, arm)
                 sim_step_before = self._current_sim_step(st0)
                 holding_before = self._extract_holding(st0, arm)
+                # Prefer upstream exact initial grasp gap (`Status.grasp_m`), then cached close width, then live `width_m`
+                sub0 = getattr(st0, arm, None) if arm in ("left", "right") else None
+                tgt0 = sub0 if sub0 is not None else st0
+                raw_gm = getattr(tgt0, "grasp_m", None)
+                if isinstance(raw_gm, (int, float)) and not isinstance(raw_gm, bool) and math.isfinite(float(raw_gm)) and float(raw_gm) >= 0.0:
+                    grasp_width_before = float(raw_gm)
+                else:
+                    cached_gw = self._grasp_width_m_by_arm.get(str(arm))
+                    if cached_gw is not None:
+                        grasp_width_before = cached_gw
+                    elif holding_before is True:
+                        grasp_width_before = self._extract_grasp_width_m(st0, arm)
                 sl = getattr(st0, "step_limit", None)
                 if isinstance(sl, (int, float)) and sl > 0:
                     ep_step_limit = int(sl)
@@ -1209,6 +1258,8 @@ class Sys0LiveMotionHook:
                 cur_angles_deg = None
         if holding_before is None and arm in self.engine.dual_arm.channels:
             holding_before = bool(self.engine.dual_arm.channels[arm].is_holding)
+        if grasp_width_before is None and holding_before is True:
+            grasp_width_before = self._grasp_width_m_by_arm.get(str(arm))
         embedded_open, embedded_close = self._classify_grip_cmd(kwargs.get("grip"))
 
         p_cur_est: Optional[np.ndarray] = None
@@ -1434,6 +1485,7 @@ class Sys0LiveMotionHook:
                                         holding_before=holding_before,
                                         embedded_open=embedded_open,
                                         embedded_close=embedded_close,
+                                        grasp_width_before=grasp_width_before,
                                     )
                             except Exception as exc_flip:
                                 if self._is_episode_termination_exc(exc_flip):
@@ -1506,6 +1558,7 @@ class Sys0LiveMotionHook:
                 holding_before=holding_before,
                 embedded_open=embedded_open,
                 embedded_close=embedded_close,
+                grasp_width_before=grasp_width_before,
             )
 
         p_cur = np.asarray(cur_at, dtype=np.float64)
@@ -1567,12 +1620,14 @@ class Sys0LiveMotionHook:
                     if self._is_episode_termination_exc(exc_seg):
                         raise
 
-            # Stop immediately if HexaShell reported blocked/dropped/slipped-out
+            # Stop immediately if HexaShell reported blocked/dropped/slipped-out (solid grasps >= 1.2cm)
             seg_dropped = self._detect_payload_drop(
                 last_move,
                 holding_before=holding_before,
                 holding_after=seg_holding_after,
                 intentional_release=embedded_open,
+                grasp_width_m=grasp_width_before,
+                min_grasp_width_m=float(self.cfg.rekep_drop_min_grasp_width_m),
             )
             if bool(getattr(last_move, "blocked", False)) or seg_dropped:
                 break
@@ -1661,6 +1716,7 @@ class Sys0LiveMotionHook:
             embedded_close=embedded_close,
             known_holding_after=seg_holding_after,
             known_step_after=seg_step_after,
+            grasp_width_before=grasp_width_before,
         )
 
     def _finalize_goto_move(
@@ -1681,10 +1737,12 @@ class Sys0LiveMotionHook:
         embedded_close: bool,
         known_holding_after: Optional[bool] = None,
         known_step_after: int = 0,
+        grasp_width_before: Optional[float] = None,
     ) -> Any:
         """Sync live TCP, true absolute sim step, embedded grip rev, and P0-A drop detection after `goto`."""
         holding_after = known_holding_after
         sim_step_after = int(known_step_after or 0)
+        st_after: Any = None
         at_end = getattr(move_obj, "at", None) if move_obj is not None else None
         if at_end is not None and len(at_end) >= 3 and arm in self.engine.dual_arm.channels:
             ch_e = self.engine.dual_arm.channels[arm]
@@ -1733,11 +1791,15 @@ class Sys0LiveMotionHook:
             self._last_pre_open_key_by_arm.pop(arm, None)
             with self._lock:
                 self._grasp_rev_by_arm[str(arm)] = self._grasp_rev_by_arm.get(str(arm), 0) + 1
+                self._grasp_width_m_by_arm.pop(str(arm), None)
         elif embedded_close:
             self._last_pre_close_key_by_arm.pop(arm, None)
             if holding_after is True:
+                w_emb = self._extract_grasp_width_m(st_after, arm)
                 with self._lock:
                     self._grasp_rev_by_arm[str(arm)] = self._grasp_rev_by_arm.get(str(arm), 0) + 1
+                    if w_emb is not None:
+                        self._grasp_width_m_by_arm[str(arm)] = w_emb
 
         return self._annotate_corridor_guard(
             arm,
@@ -1749,6 +1811,7 @@ class Sys0LiveMotionHook:
             holding_before=holding_before,
             holding_after=holding_after,
             intentional_release=embedded_open,
+            grasp_width_m=grasp_width_before,
         )
 
     def _make_refused_grip(
@@ -2121,12 +2184,16 @@ class Sys0LiveMotionHook:
         if is_close:
             self._last_pre_close_key_by_arm.pop(arm, None)
             if getattr(res, "holding", None) is True:
+                w_close = self._extract_grasp_width_m(res, arm)
                 with self._lock:
                     self._grasp_rev_by_arm[str(arm)] = self._grasp_rev_by_arm.get(str(arm), 0) + 1
+                    if w_close is not None:
+                        self._grasp_width_m_by_arm[str(arm)] = w_close
         elif is_open:
             self._last_pre_open_key_by_arm.pop(arm, None)
             with self._lock:
                 self._grasp_rev_by_arm[str(arm)] = self._grasp_rev_by_arm.get(str(arm), 0) + 1
+                self._grasp_width_m_by_arm.pop(str(arm), None)
         if chase_note and hasattr(res, "notes") and isinstance(res.notes, list):
             res.notes.append(chase_note)
 
