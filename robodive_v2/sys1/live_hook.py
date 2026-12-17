@@ -319,6 +319,8 @@ class LiveSimSys1Hook:
         self._ckpt_track_meta: Optional[Dict[str, Any]] = None
         self._episode_uid: str = uuid.uuid4().hex[:10]
         self._active_ckpt_track_ids: set[str] = set()
+        self._last_grasp_xy: Optional[Tuple[float, float]] = None
+        self._grasped_anchor_id: Optional[str] = None
         self._last_contact_zoom_tcp: Optional[Tuple[float, float, float]] = None
         self._turn_visual_anomaly_reason: str = ""
         self._miscalibrated_cams: set[str] = set()
@@ -384,6 +386,8 @@ class LiveSimSys1Hook:
             old_track_ids = list(self._active_ckpt_track_ids)
             self._active_ckpt_track_ids.clear()
             self._episode_uid = uuid.uuid4().hex[:10]
+            self._last_grasp_xy = None
+            self._grasped_anchor_id = None
             self._aim_generation = 0
             self._last_contact_zoom_tcp = None
             self._turn_visual_anomaly_reason = ""
@@ -426,6 +430,11 @@ class LiveSimSys1Hook:
                 self.sys1_verifier.advance_generation(int(generation), turn_id=turn_id)
             except Exception:
                 pass
+
+    @property
+    def episode_uid(self) -> str:
+        with self._lock:
+            return str(self._episode_uid)
 
     def default_head_cam(self) -> str:
         return self._preferred_cams[0]
@@ -699,6 +708,71 @@ class LiveSimSys1Hook:
                         gpx = camera.pixel(goal_xyz)
                         if gpx is not None:
                             self._cell_exclude_uv = (float(gpx[0]), float(gpx[1]))
+            # Never arm CPU patch tracking while carrying an object in the gripper:
+            # the held object is not in RobotPixels and overlaps the placement receptacle.
+            # When the Phase-2 stateful checkpoint mask tracker is explicitly enabled for
+            # carry-phase receptacle tracking, arm ONLY on genuine horizontal carries
+            # (horiz >= 8cm from current TCP) and explicitly exclude the grasped object itself!
+            if is_holding:
+                self.motion_monitor._target = None
+                horiz_carry = (
+                    math.hypot(goal_xyz[0] - tcp_xyz[0], goal_xyz[1] - tcp_xyz[1])
+                    if tcp_xyz is not None
+                    else 0.0
+                )
+                if (
+                    self.enable_checkpoint_mask_tracker
+                    and self.enable_carry_receptacle_tracking
+                    and self.checkpoint_tracker is not None
+                    and horiz_carry >= 0.08
+                ):
+                    with self._lock:
+                        grasped_id = self._grasped_anchor_id
+                        grasp_xy = self._last_grasp_xy
+                        rec_matched = None
+                        best_rec_d = 0.12
+                        for rec in self._measured_targets.values():
+                            aid = str(rec["anchor_id"])
+                            if grasped_id is not None and aid == grasped_id:
+                                continue
+                            c3 = rec["center_xyz"]
+                            if grasp_xy is not None and math.hypot(c3[0] - grasp_xy[0], c3[1] - grasp_xy[1]) < 0.08:
+                                continue
+                            if tcp_xyz is not None and math.hypot(c3[0] - tcp_xyz[0], c3[1] - tcp_xyz[1]) < 0.08:
+                                continue
+                            dxy = math.hypot(c3[0] - goal_xyz[0], c3[1] - goal_xyz[1])
+                            if dxy < best_rec_d:
+                                best_rec_d = dxy
+                                rec_matched = rec
+                        ep_uid = self._episode_uid
+                    if rec_matched is not None:
+                        target_xyz = rec_matched["center_xyz"]
+                        px = camera.pixel(target_xyz) if hasattr(camera, "pixel") else None
+                        if px is not None:
+                            self._init_checkpoint_track(
+                                track_id=f"{ep_uid}:carry_{rec_matched['anchor_id']}",
+                                anchor_id=str(rec_matched["anchor_id"]),
+                                cam=cam,
+                                rgb=rgb,
+                                camera=camera,
+                                target_xyz=target_xyz,
+                                plane_z=float(target_xyz[2]),
+                                init_uv=(float(px[0]), float(px[1])),
+                                arm=arm,
+                                robot_mask=robot_mask,
+                                phase="carry_receptacle",
+                            )
+                        else:
+                            with self._lock:
+                                self._ckpt_track_meta = None
+                    else:
+                        with self._lock:
+                            self._ckpt_track_meta = None
+                else:
+                    with self._lock:
+                        self._ckpt_track_meta = None
+                return
+
             # Match nearest measured target within 12cm XY of goto target (object-agnostic!)
             matched = None
             best_d = 0.12
@@ -709,40 +783,6 @@ class LiveSimSys1Hook:
                     if dxy < best_d:
                         best_d = dxy
                         matched = rec
-
-            # Never arm CPU patch tracking while carrying an object in the gripper:
-            # the held object is not in RobotPixels and overlaps the placement receptacle.
-            # When the Phase-2 stateful checkpoint mask tracker is explicitly enabled for
-            # carry-phase receptacle tracking, arm ONLY the occlusion-aware mask tracker!
-            if is_holding:
-                self.motion_monitor._target = None
-                if (
-                    self.enable_checkpoint_mask_tracker
-                    and self.enable_carry_receptacle_tracking
-                    and self.checkpoint_tracker is not None
-                    and matched is not None
-                ):
-                    target_xyz = matched["center_xyz"]
-                    px = camera.pixel(target_xyz) if hasattr(camera, "pixel") else None
-                    if px is not None:
-                        with self._lock:
-                            ep_uid = self._episode_uid
-                        self._init_checkpoint_track(
-                            track_id=f"{ep_uid}:carry_{matched['anchor_id']}",
-                            anchor_id=str(matched["anchor_id"]),
-                            cam=cam,
-                            rgb=rgb,
-                            target_xyz=target_xyz,
-                            plane_z=float(target_xyz[2]),
-                            init_uv=(float(px[0]), float(px[1])),
-                            arm=arm,
-                            robot_mask=robot_mask,
-                            phase="carry_receptacle",
-                        )
-                else:
-                    with self._lock:
-                        self._ckpt_track_meta = None
-                return
             if matched is None:
                 with self._lock:
                     self._ckpt_track_meta = None
@@ -776,6 +816,7 @@ class LiveSimSys1Hook:
                     anchor_id=str(matched["anchor_id"]),
                     cam=cam,
                     rgb=rgb,
+                    camera=camera,
                     target_xyz=target_xyz,
                     plane_z=plane_z,
                     init_uv=(float(px[0]), float(px[1])),
@@ -886,10 +927,30 @@ class LiveSimSys1Hook:
                 # tracking so carry/placement motions never mistake the held object overlapping
                 # the receptacle for receptacle movement (keeping FrameValidityGate 100% active).
                 held = bool(result is not None and getattr(result, "holding", False))
+                grasp_xy_now: Optional[Tuple[float, float]] = None
+                if held:
+                    _, _, _, _, tcp_g = _extract_host_pure_rgb(host, self._preferred_cams)
+                    if tcp_g is not None:
+                        grasp_xy_now = (float(tcp_g[0]), float(tcp_g[1]))
                 with self._lock:
                     self._is_holding = held
                     self._pending_preempt = None
                     self._ckpt_track_meta = None
+                    if held:
+                        self._last_grasp_xy = grasp_xy_now
+                        best_gid = None
+                        best_gd = 0.10
+                        if grasp_xy_now is not None:
+                            for rec in self._measured_targets.values():
+                                c3 = rec["center_xyz"]
+                                dxy = math.hypot(c3[0] - grasp_xy_now[0], c3[1] - grasp_xy_now[1])
+                                if dxy < best_gd:
+                                    best_gd = dxy
+                                    best_gid = str(rec["anchor_id"])
+                        self._grasped_anchor_id = best_gid
+                    else:
+                        self._last_grasp_xy = None
+                        self._grasped_anchor_id = None
                 if held:
                     self.motion_monitor._target = None
                 return None, None
@@ -1030,7 +1091,13 @@ class LiveSimSys1Hook:
         # tracking, or (b) Stage-2 upgrade whenever CPU ZNCC flags suspect/moved.
         # Strict fail-open: if sidecar is unavailable (`obs.ok=False`), falls through to CPU+SAM3.
         ckpt_handled = False
-        if self.enable_checkpoint_mask_tracker and self.checkpoint_tracker is not None and not commit_locked:
+        if (
+            self.enable_checkpoint_mask_tracker
+            and self.checkpoint_tracker is not None
+            and val_rep.valid
+            and not commit_locked
+            and not is_heartbeat
+        ):
             with self._lock:
                 meta = dict(self._ckpt_track_meta) if self._ckpt_track_meta is not None else None
             should_step = False
@@ -1045,6 +1112,7 @@ class LiveSimSys1Hook:
                     rgb=rgb,
                     camera=camera,
                     robot_mask=robot_mask,
+                    tcp_xyz=tcp_xyz,
                     frame_id=fid,
                     mono_ts=now_ts,
                     generation=int(generation),
@@ -1527,6 +1595,7 @@ class LiveSimSys1Hook:
         anchor_id: str,
         cam: str,
         rgb: np.ndarray,
+        camera: Any = None,
         target_xyz: Tuple[float, float, float],
         plane_z: float,
         init_uv: Tuple[float, float],
@@ -1537,6 +1606,20 @@ class LiveSimSys1Hook:
     ) -> Optional[MaskTrackObservation]:
         """Initialize a single-episode stateful checkpoint mask track (strictly fail-open)."""
         if not self.enable_checkpoint_mask_tracker or self.checkpoint_tracker is None:
+            return None
+        # Stateless pure-RGB blackout/low-variance guard BEFORE initializing tracker memory (Codex P0-4),
+        # without mutating FrameValidityGate's inter-step hash/D11 state.
+        arr_chk = np.asarray(rgb, dtype=np.uint8)
+        if arr_chk.ndim != 3 or arr_chk.size == 0:
+            with self._lock:
+                self._ckpt_track_meta = None
+            return None
+        sub_chk = arr_chk[::4, ::4, :3]
+        mean_chk = float(sub_chk.mean())
+        std_chk = float(sub_chk.std())
+        if std_chk < 4.0 or mean_chk < 5.0 or mean_chk > 250.0:
+            with self._lock:
+                self._ckpt_track_meta = None
             return None
         try:
             obs = self.checkpoint_tracker.init_track(
@@ -1552,8 +1635,13 @@ class LiveSimSys1Hook:
                     self._telemetry["ckpt_tracker_fallbacks"] += 1
                 return obs
             ref_uv = obs.centroid_uv if obs.centroid_uv is not None else init_uv
+            init_world = (float(target_xyz[0]), float(target_xyz[1]), float(target_xyz[2]))
+            if camera is not None:
+                proj0 = _ray_plane_world(camera, float(ref_uv[0]), float(ref_uv[1]), float(plane_z))
+                if proj0 is not None and np.all(np.isfinite(proj0)):
+                    init_world = (float(proj0[0]), float(proj0[1]), float(proj0[2]))
             move_thresh = (
-                max(0.035, float(self.motion_monitor.move_thresh_m))
+                max(0.045, float(self.motion_monitor.move_thresh_m))
                 if phase == "carry_receptacle"
                 else float(self.motion_monitor.move_thresh_m)
             )
@@ -1565,11 +1653,15 @@ class LiveSimSys1Hook:
                     "anchor_id": str(anchor_id),
                     "cam": str(cam),
                     "target_xyz": (float(target_xyz[0]), float(target_xyz[1]), float(target_xyz[2])),
+                    "init_world_xyz": init_world,
+                    "init_mask_area": int(obs.mask_area_px),
                     "plane_z": float(plane_z),
                     "init_uv": (float(ref_uv[0]), float(ref_uv[1])),
                     "arm": arm,
                     "phase": str(phase),
                     "move_thresh_m": move_thresh,
+                    "pending_confirm_xy": None,
+                    "pending_confirm_frame_id": -1,
                 }
                 self._telemetry["ckpt_tracker_inits"] += 1
                 if phase == "carry_receptacle":
@@ -1588,6 +1680,12 @@ class LiveSimSys1Hook:
                 self._telemetry["ckpt_tracker_fallbacks"] += 1
             return None
 
+    def _clear_ckpt_pending_confirm(self, track_id: str) -> None:
+        with self._lock:
+            if self._ckpt_track_meta is not None and self._ckpt_track_meta.get("track_id") == track_id:
+                self._ckpt_track_meta["pending_confirm_xy"] = None
+                self._ckpt_track_meta["pending_confirm_frame_id"] = -1
+
     def _evaluate_checkpoint_track_frame(
         self,
         meta: Mapping[str, Any],
@@ -1595,17 +1693,29 @@ class LiveSimSys1Hook:
         rgb: np.ndarray,
         camera: Any,
         robot_mask: Optional[np.ndarray],
+        tcp_xyz: Optional[Tuple[float, float, float]] = None,
         frame_id: int,
         mono_ts: float,
         generation: int,
         image_id: Optional[str] = None,
         min_pixel_disp: float = 6.0,
     ) -> Tuple[Optional[MaskTrackObservation], Optional[PreemptSignal]]:
-        """Run one `track_step()` checkpoint query and project non-robot centroid onto `plane_z`."""
+        """Run one `track_step()` checkpoint query using same-mask differential 3D projection.
+
+        For `carry_receptacle` tracking, enforces strict zero-static-FPR guards:
+        1. Same-mask differential (`_ray_plane_world(cu, cv) - _ray_plane_world(init_uv)`)
+           eliminating monocular centroid-vs-3D-center bias;
+        2. Mask area integrity (`< 40%` area change) to reject held-object partial occlusion;
+        3. Held-object/TCP projection clearance (`> 60px` from receptacle centroid) so a carried
+           object hovering over a static receptacle never shifts the perceived centroid;
+        4. Consecutive 2-frame spatial agreement (`<= 3.5cm`) before emitting a preempt.
+        """
         if self.checkpoint_tracker is None:
             return None, None
+        tid = str(meta["track_id"])
+        phase = str(meta.get("phase") or "approach")
         obs = self.checkpoint_tracker.step_track(
-            str(meta["track_id"]),
+            tid,
             rgb,
             robot_mask=robot_mask,
             image_id=image_id,
@@ -1619,25 +1729,78 @@ class LiveSimSys1Hook:
         if obs.occluded or obs.centroid_uv is None:
             with self._lock:
                 self._telemetry["ckpt_tracker_occluded"] += 1
+            self._clear_ckpt_pending_confirm(tid)
             return obs, None
 
         cu, cv = float(obs.centroid_uv[0]), float(obs.centroid_uv[1])
         init_uv = meta["init_uv"]
+        if phase == "carry_receptacle":
+            # Guard A: Rigid translated receptacle preserves pixel area (< 40% change);
+            # a held object covering half the receptacle shrinks/warps area -> hold course!
+            init_area = int(meta.get("init_mask_area") or 0)
+            if init_area > 0:
+                area_ratio = float(obs.mask_area_px) / float(init_area)
+                if area_ratio < 0.60 or area_ratio > 1.40:
+                    with self._lock:
+                        self._telemetry["ckpt_tracker_occluded"] += 1
+                    self._clear_ckpt_pending_confirm(tid)
+                    return obs, None
+            # Guard B: Held object is outside RobotPixels; reject when TCP projects within 60px
+            # of the receptacle's initial or current centroid (held object overlapping receptacle).
+            if tcp_xyz is not None and hasattr(camera, "pixel"):
+                try:
+                    tcp_px = camera.pixel(tcp_xyz)
+                    if tcp_px is not None and len(tcp_px) >= 2:
+                        tu, tv = float(tcp_px[0]), float(tcp_px[1])
+                        if (
+                            math.hypot(tu - float(init_uv[0]), tv - float(init_uv[1])) <= 60.0
+                            or math.hypot(tu - cu, tv - cv) <= 60.0
+                        ):
+                            with self._lock:
+                                self._telemetry["ckpt_tracker_occluded"] += 1
+                            self._clear_ckpt_pending_confirm(tid)
+                            return obs, None
+                except Exception:
+                    pass
+
+        eff_min_px = max(float(min_pixel_disp), 8.0) if phase == "carry_receptacle" else float(min_pixel_disp)
         px_disp = math.hypot(cu - float(init_uv[0]), cv - float(init_uv[1]))
-        if px_disp < float(min_pixel_disp):
+        if px_disp < eff_min_px:
+            self._clear_ckpt_pending_confirm(tid)
             return obs, None
 
         refined_pt = _ray_plane_world(camera, cu, cv, float(meta["plane_z"]))
         if refined_pt is None or not np.all(np.isfinite(refined_pt)):
             return obs, None
 
-        old_pt = np.asarray(meta["target_xyz"], dtype=np.float64)
-        delta = refined_pt - old_pt
+        # Same-mask differential projection: eliminates static monocular mask-vs-3D bias!
+        init_w = np.asarray(meta.get("init_world_xyz") or meta["target_xyz"], dtype=np.float64)
+        delta = refined_pt - init_w
         horiz_disp = math.hypot(float(delta[0]), float(delta[1]))
         if horiz_disp < float(meta["move_thresh_m"]):
+            self._clear_ckpt_pending_confirm(tid)
             return obs, None
 
-        phase = str(meta.get("phase") or "approach")
+        old_target = np.asarray(meta["target_xyz"], dtype=np.float64)
+        new_world = old_target + delta
+
+        # Guard C: Consecutive 2-frame consistency for `carry_receptacle` before emitting preempt
+        if phase == "carry_receptacle":
+            prev_xy = meta.get("pending_confirm_xy")
+            prev_fid = int(meta.get("pending_confirm_frame_id", -1))
+            cur_xy = (float(new_world[0]), float(new_world[1]))
+            if (
+                prev_xy is None
+                or int(frame_id) == prev_fid
+                or math.hypot(cur_xy[0] - float(prev_xy[0]), cur_xy[1] - float(prev_xy[1])) > 0.035
+            ):
+                with self._lock:
+                    if self._ckpt_track_meta is not None and self._ckpt_track_meta.get("track_id") == tid:
+                        self._ckpt_track_meta["pending_confirm_xy"] = cur_xy
+                        self._ckpt_track_meta["pending_confirm_frame_id"] = int(frame_id)
+                return obs, None
+            self._clear_ckpt_pending_confirm(tid)
+
         with self._lock:
             self._telemetry["ckpt_tracker_preempts"] += 1
             if phase == "carry_receptacle":
@@ -1650,12 +1813,12 @@ class LiveSimSys1Hook:
             mono_ts=float(mono_ts),
             generation=int(generation),
             anchor_id=str(meta["anchor_id"]),
-            new_target_xyz=(round(float(refined_pt[0]), 4), round(float(refined_pt[1]), 4), round(float(refined_pt[2]), 4)),
+            new_target_xyz=(round(float(new_world[0]), 4), round(float(new_world[1]), 4), round(float(new_world[2]), 4)),
             delta_xyz_m=(round(float(delta[0]), 4), round(float(delta[1]), 4), round(float(delta[2]), 4)),
             displacement_m=round(horiz_disp, 4),
             occluded=False,
             obstacle_provenance="pure_rgb_triangulation",
-            confidence=round(min(0.99, max(0.85, float(obs.object_score))), 4),
+            confidence=round(min(0.99, max(0.0, float(obs.object_score))), 4),
         )
         return obs, sig
 
@@ -1700,6 +1863,7 @@ class LiveSimSys1Hook:
             rgb=rgb,
             camera=camera,
             robot_mask=robot_mask,
+            tcp_xyz=tcp_xyz,
             frame_id=fid,
             mono_ts=now_ts,
             generation=int(generation),

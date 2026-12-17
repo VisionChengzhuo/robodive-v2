@@ -1433,10 +1433,13 @@ def test_wave8_checkpoint_tracker_rle_http_sidecar_and_fail_open():
                 out["mask_rle"] = mask_to_rle(mk)
             return out
 
-        def step_track(self, track_id, rgb, *, image_id=None, return_mask=True):
+        def step_track(self, track_id, rgb, *, robot_mask=None, image_id=None, return_mask=True):
             h, w = rgb.shape[:2]
+            self.last_robot_mask = robot_mask
             fidx = self.tracks.get(track_id, 0)
             self.tracks[track_id] = fidx + 1
+            if self.mode == "error500":
+                raise RuntimeError("simulated_gpu_500")
             if self.mode == "occluded":
                 return {"ok": True, "track_id": track_id, "frame_idx": fidx, "object_score": 0.08, "iou_score": 0.1, "encode_ms": 17.5, "track_step_ms": 5.1, "total_ms": 22.6}
             mk = np.zeros((h, w), dtype=bool)
@@ -1447,9 +1450,12 @@ def test_wave8_checkpoint_tracker_rle_http_sidecar_and_fail_open():
                 out["mask_rle"] = mask_to_rle(mk)
             return out
 
-        def reset_track(self, track_id=None):
-            self.resets.append(track_id)
-            if track_id is None:
+        def reset_track(self, track_id=None, *, prefix=None):
+            self.resets.append((track_id, prefix))
+            if prefix:
+                for k in [t for t in self.tracks if t.startswith(prefix)]:
+                    self.tracks.pop(k, None)
+            elif track_id is None:
                 self.tracks.clear()
             else:
                 self.tracks.pop(track_id, None)
@@ -1478,22 +1484,34 @@ def test_wave8_checkpoint_tracker_rle_http_sidecar_and_fail_open():
         obs1 = client.step_track("t1", rgb, robot_mask=rm_none)
         assert obs1.ok is True and obs1.occluded is False and obs1.centroid_uv is not None
         assert abs(obs1.centroid_uv[0] - 220.0) <= 2.0
+        # Verify server received FK RobotPixels RLE for pre-memory-write occlusion gating (Codex P0-4)
+        assert getattr(fake_eng, "last_robot_mask", None) is not None and fake_eng.last_robot_mask.shape == (240, 320)
 
         fake_eng.mode = "occluded"
         obs2 = client.step_track("t1", rgb, robot_mask=rm_none)
         assert obs2.ok is True and obs2.occluded is True and obs2.centroid_uv is None
 
-        # Even if circuit breaker is open, reset_track() MUST bypass it to prevent active_tracks leaks!
-        client._circuit_open_until = time.monotonic() + 60.0
-        obs_blocked = client.step_track("t1", rgb, robot_mask=rm_none)
+        # Codex P1-3: empty POST /track/reset MUST return HTTP 400 and NEVER clear all tracks!
+        st_bad, _ = client._request_json("POST", "/track/reset", {}, bypass_circuit=True)
+        assert st_bad == 400 and "t1" in fake_eng.tracks
+
+        # Codex P1-3: HTTP 500 JSON responses MUST increment circuit breaker (never reset errors!)
+        fake_eng.mode = "error500"
+        c500 = Sam3TrackerHTTPClient(f"http://127.0.0.1:{port}", timeout_s=1.0, max_consecutive_errors=2, circuit_cooldown_s=30.0)
+        c500.step_track("t1", rgb)
+        c500.step_track("t1", rgb)
+        assert c500._circuit_open_until > time.monotonic()
+        # Even if circuit breaker is open, reset_track() MUST bypass it to prevent active_tracks leaks
+        # AND MUST NOT clear the open circuit breaker (Codex P1-3)!
+        obs_blocked = c500.step_track("t1", rgb, robot_mask=rm_none)
         assert obs_blocked.ok is False and "circuit_open" in obs_blocked.reason
-        client.reset_track("t1")
-        assert "t1" in fake_eng.resets and len(fake_eng.tracks) == 0
-        # Successful reset also clears stale open circuit
-        assert client._circuit_open_until == 0.0
+        c500.reset_track("t1")
+        assert ("t1", None) in fake_eng.resets and len(fake_eng.tracks) == 0
+        assert c500._circuit_open_until > time.monotonic()
+        c500.close()
 
         client.reset_track(None)
-        assert None in fake_eng.resets and len(fake_eng.tracks) == 0
+        assert (None, None) in fake_eng.resets and len(fake_eng.tracks) == 0
         client.close()
     finally:
         srv.shutdown()
@@ -1521,12 +1539,13 @@ def test_wave8_live_hook_checkpoint_tracker_carry_receptacle_and_async_silent_fi
     im_base = _textured_rgb(240, 320, seed=21)
 
     p_obj = tuple(float(v) for v in cam.on_plane([(80.0, 120.0)], 0.0)[0])
-    p_rec = tuple(float(v) for v in cam.on_plane([(110.0, 120.0)], 0.0)[0])
+    p_rec = tuple(float(v) for v in cam.on_plane([(150.0, 120.0)], 0.0)[0])
 
     class _Host:
-        def __init__(self, img, rmask=None):
+        def __init__(self, img, rmask=None, tcp=(0.0, 0.0, 0.35)):
             self.img = img
             self.rmask = np.zeros((240, 320), dtype=bool) if rmask is None else rmask
+            self.tcp = tcp
             self.depth = False
 
         def views(self):
@@ -1534,24 +1553,24 @@ def test_wave8_live_hook_checkpoint_tracker_carry_receptacle_and_async_silent_fi
 
         def _tcp(self):
             t = np.eye(4)
-            t[:3, 3] = (0.0, 0.0, 0.35)
+            t[:3, 3] = self.tcp
             return t
 
-    state = {"cx": 80, "cy": 120, "score": 0.95, "resets": 0}
+    state = {"cx": 80, "cy": 120, "rad": 14, "score": 0.95, "resets": 0}
 
-    def _mk_circle(cx, cy):
+    def _mk_circle(cx, cy, rad=14):
         mk = np.zeros((240, 320), dtype=bool)
         yy, xx = np.ogrid[:240, :320]
-        mk[((xx - cx) ** 2 + (yy - cy) ** 2) <= 14 ** 2] = True
+        mk[((xx - cx) ** 2 + (yy - cy) ** 2) <= rad ** 2] = True
         return mk
 
     def _init_fn(track_id, rgb, *, init_uv=None, **kw):
         cx = int(round(init_uv[0])) if init_uv else 80
         cy = int(round(init_uv[1])) if init_uv else 120
-        return _mk_circle(cx, cy), 0.96, 0.95
+        return _mk_circle(cx, cy, 14), 0.96, 0.95
 
     def _step_fn(track_id, rgb, *, frame_idx=1, **kw):
-        return _mk_circle(state["cx"], state["cy"]), state["score"], 0.92
+        return _mk_circle(state["cx"], state["cy"], state["rad"]), state["score"], 0.92
 
     def _reset_fn(track_id):
         state["resets"] += 1
@@ -1596,19 +1615,60 @@ def test_wave8_live_hook_checkpoint_tracker_carry_receptacle_and_async_silent_fi
     assert abs(sig_mv.new_target_xyz[0] - float(exp_moved[0])) < 0.015
     assert hook.telemetry_snapshot()["ckpt_tracker_preempts"] == 1
 
-    # 3. Carry-phase D02 receptacle teleport tracking while `is_holding=True`!
+    # 3. Carry-phase D02 receptacle tracking (#490 ER-21 + Codex P0-4 zero-static-FPR guards!):
+    #    (a) Grasp object at p_obj: vertical post-grasp lift MUST NOT arm carry_receptacle on grasped object!
+    host.tcp = (p_obj[0], p_obj[1], 0.04)
     hook.on_after_dispatch("gripper", ("close",), {}, SimpleNamespace(holding=True), host=host, sim_step=10)
-    assert hook._is_holding is True
+    assert hook._is_holding is True and hook._grasped_anchor_id == "thing_1_obj"
+    hook.on_before_dispatch("goto", ((p_obj[0], p_obj[1], 0.22),), {}, host=host)
+    assert hook.telemetry_snapshot()["carry_receptacle_tracks"] == 0
+    #    (b) Blackout frame during carry init MUST be rejected before tracker memory init (Codex P0-4)
+    host.img = np.zeros((240, 320, 3), dtype=np.uint8)
+    hook.on_before_dispatch("goto", ((p_rec[0], p_rec[1], 0.14),), {}, host=host)
+    assert hook.telemetry_snapshot()["carry_receptacle_tracks"] == 0
+    host.img = im_base
+    #    (c) Genuine horizontal carry (>=8cm) toward distant receptacle arms carry_receptacle on plate
     hook.on_before_dispatch("goto", ((p_rec[0], p_rec[1], 0.14),), {}, host=host)
     assert hook.telemetry_snapshot()["carry_receptacle_tracks"] == 1
-    # Receptacle teleports from u=110 to u=240 while robot carries object -> poll_host_frame catches it!
+    #    (d) Held object hovering near receptacle (TCP within 60px) or shrinking mask area >40% -> ZERO false preempt!
     state["cx"] = 240
+    state["rad"] = 7  # area drops ~75% (>40% shrinkage) -> occluded, hold course!
     im_carry = im_base.copy()
     cv2.circle(im_carry, (240, 120), 16, (235, 60, 40), -1)
     host.img = im_carry
-    _, sig_carry = hook.poll_host_frame(host, sim_step=15, generation=2)
+    _, sig_shrink = hook.poll_host_frame(host, sim_step=14, generation=2)
+    assert sig_shrink is None
+    state["rad"] = 14
+    host.tcp = (p_rec[0], p_rec[1], 0.12)  # TCP directly above receptacle (<60px) -> held-object occlusion, 0 false preempt!
+    im_carry_near = im_carry.copy()
+    cv2.circle(im_carry_near, (150, 120), 10, (70, 70, 80), -1)
+    host.img = im_carry_near
+    _, sig_near = hook.poll_host_frame(host, sim_step=15, generation=2)
+    assert sig_near is None
+    #    (e) True D02 receptacle teleport while TCP is >60px clear & mask area intact: requires 2 consecutive consistent frames!
+    host.tcp = (p_obj[0], p_obj[1], 0.20)  # far from both init (150,120) and moved (240,120)
+    im_carry_c1 = im_carry.copy()
+    cv2.circle(im_carry_c1, (80, 95), 8, (90, 90, 95), -1)
+    host.img = im_carry_c1
+    _, sig_c1 = hook.poll_host_frame(host, sim_step=16, generation=2)
+    assert sig_c1 is None  # frame 1: pending confirmation (0 single-frame spikes!)
+    im_carry2 = im_carry.copy()
+    cv2.circle(im_carry2, (82, 95), 8, (90, 90, 95), -1)
+    host.img = im_carry2
+    _, sig_carry = hook.poll_host_frame(host, sim_step=17, generation=2)
     assert sig_carry is not None and sig_carry.anchor_id == "thing_2_plate"
     assert hook.telemetry_snapshot()["carry_receptacle_preempts"] == 1
+    #    (f) Confidence is calibrated raw object_score (no artificial 0.85 floor, Codex P0-4)
+    state["score"] = 0.62
+    state["cx"] = 245
+    host.tcp = (p_obj[0], p_obj[1], 0.20)
+    hook.on_after_dispatch("gripper", ("open",), {}, SimpleNamespace(holding=False), host=host, sim_step=18)
+    hook.on_before_dispatch("goto", ((p_obj[0], p_obj[1], 0.12),), {}, host=host)
+    _, sig_cal = hook.step_checkpoint_tracker_for_host(host, sim_step=19, generation=2)
+    assert sig_cal is not None and abs(sig_cal.confidence - 0.62) < 0.01
+    state["score"] = 0.95
+    host.img = im_base
+    host.tcp = (0.0, 0.0, 0.35)
 
     # 4. Episode reset clears ONLY this worker's UUID-namespaced track IDs (multi-worker shared-sidecar isolation!)
     #    Two concurrent workers with identical `thing_1_obj` anchor IDs sharing one tracker MUST NOT collide or wipe each other.
