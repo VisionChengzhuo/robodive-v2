@@ -107,6 +107,55 @@ def code_has_post_motion_measure_or_find(code: str) -> bool:
     return _PARTIAL_MEASURE_OR_FIND_RE.search(tail) is not None
 
 
+def estimate_cell_terminal_fk(code: str, fallback_fk: dict) -> dict:
+    """Estimate terminal TCP `{'at': (x, y, z)}` from the LAST non-dry-run `robot.goto(...)` in `code`.
+
+    Handles multi-goto cells (e.g. `goto(descend); gripper('close'); goto(lift)`) so K=2
+    Commit-Time FK validation compares against the end-of-cell pose rather than the first waypoint.
+    """
+    out = dict(fallback_fk)
+    if not code or not code.strip():
+        return out
+    try:
+        tree = ast.parse(code, "<k2_fk>", "exec")
+    except SyntaxError:
+        return out
+
+    cur_xyz: Optional[Tuple[float, float, float]] = None
+    if isinstance(out.get("at"), (list, tuple)) and len(out["at"]) >= 3:
+        cur_xyz = (float(out["at"][0]), float(out["at"][1]), float(out["at"][2]))
+
+    for node in ast.walk(tree):
+        if not isinstance(node, ast.Call):
+            continue
+        if _extract_robot_call_name(node) != "goto" or _is_dry_run_true(node):
+            continue
+        xyz_node = None
+        by_node = None
+        for kw in node.keywords:
+            if kw.arg == "xyz":
+                xyz_node = kw.value
+            elif kw.arg == "by":
+                by_node = kw.value
+        if xyz_node is None:
+            if len(node.args) >= 2 and _const_str(node.args[0]) is not None:
+                xyz_node = node.args[1]
+            elif len(node.args) >= 1 and _const_str(node.args[0]) is None:
+                xyz_node = node.args[0]
+        if xyz_node is not None:
+            nums = _const_float_tuple(xyz_node)
+            if nums is not None and len(nums) >= 3:
+                cur_xyz = (nums[0], nums[1], nums[2])
+        if by_node is not None and cur_xyz is not None:
+            dnums = _const_float_tuple(by_node)
+            if dnums is not None and len(dnums) >= 3:
+                cur_xyz = (cur_xyz[0] + dnums[0], cur_xyz[1] + dnums[1], cur_xyz[2] + dnums[2])
+
+    if cur_xyz is not None:
+        out["at"] = cur_xyz
+    return out
+
+
 @dataclass(frozen=True)
 class SpeculativePerceptionIntent:
     """Perception intent discovered mid-stream for immediate async SAM 3 prefetch."""

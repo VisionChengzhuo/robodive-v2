@@ -58,6 +58,7 @@ from .stream_ast import (
     code_has_post_motion_barrier,
     code_has_post_motion_measure_or_find,
     encode_point_query,
+    estimate_cell_terminal_fk,
 )
 from .streaming_gateway import StreamingGatewayAdapter, StreamingReply
 
@@ -123,8 +124,10 @@ def build_k2_standby_messages_snapshot(
     """
     snap: List[Dict[str, Any]] = copy.deepcopy(list(base_wire))
     placeholder = (
-        f"[In-flight async_cruise motion {motion_name} -> predicted pose {dict(pred_fk)}; "
-        "prepare next cell assuming clean arrival.]"
+        f"[In-flight async_cruise motion {motion_name} -> predicted terminal pose {dict(pred_fk)}; "
+        "assuming this cell completes cleanly (reached target and holding securely if grasping), "
+        "write the next executable Python cell directly using your known measured 3D coordinates "
+        "without redundant look()-only confirmation turns.]"
     )
 
     # Check if there is a trailing assistant(tool_calls) with unanswered tool_call_ids
@@ -303,12 +306,16 @@ class DuplexDispatchInterceptor:
         self.saw_settle_barrier_in_cell: bool = False
         self.saw_post_motion_barrier_in_cell: bool = False
         self.saw_post_motion_measure_in_cell: bool = False
+        self.last_motion_clean: bool = True
+        self.last_frame_valid: bool = True
 
     def reset_cell_flags(self) -> None:
         self.saw_motion_in_cell = False
         self.saw_settle_barrier_in_cell = False
         self.saw_post_motion_barrier_in_cell = False
         self.saw_post_motion_measure_in_cell = False
+        self.last_motion_clean = True
+        self.last_frame_valid = True
 
     def dispatch(self, name: str, args: tuple, kwargs: dict) -> Any:
         op = str(name or "").strip().lower()
@@ -388,6 +395,21 @@ class DuplexDispatchInterceptor:
                         with self._dispatch_lock:
                             result = self._raw_dispatch(name, args, kwargs)
             self._frame_counter += 1
+            if op in ("goto", "both", "home") and result is not None:
+                if (
+                    bool(getattr(result, "blocked", False))
+                    or bool(getattr(result, "dropped", False))
+                    or getattr(result, "reached", True) is False
+                    or getattr(result, "ok", True) is False
+                ):
+                    self.last_motion_clean = False
+                else:
+                    notes_r = getattr(result, "notes", None) or ()
+                    for n_txt in notes_r:
+                        nl = str(n_txt).lower()
+                        if "short of target" in nl or "blocked" in nl or "jammed" in nl:
+                            self.last_motion_clean = False
+                            break
             latest = self._get_latest_frame() if self._get_latest_frame is not None else None
             end_fid = latest.frame_id if latest is not None else self._frame_counter
             self.safety.record_motion_completed(end_fid)
@@ -894,26 +916,30 @@ class DuplexEpisodeRunner:
         def _k2_blocked_by_code(code_txt: str) -> bool:
             if not code_has_post_motion_barrier(code_txt):
                 return False
-            if self.cfg.enable_sys1_jev_verify and self.live_sys1_hook is not None:
-                # Wave-3 Optimistic K=2 + 0% FPR JEV gate (#122/#126):
-                # Allow optimistic K=2 on `D/E` class (`goto; look()`) ONLY when:
-                # (1) no post-motion `measure`/`find` exists (not `C` class), AND
-                # (2) EpisodeThingCache has >=2 measured objects (pickup & destination known).
-                if code_has_post_motion_measure_or_find(code_txt):
-                    return True
-                recorded = 0
-                if hasattr(self.live_sys1_hook, "measured_thing_count"):
-                    try:
-                        recorded = int(self.live_sys1_hook.measured_thing_count())
-                    except Exception:
-                        recorded = 0
-                elif hasattr(self.live_sys1_hook, "telemetry_snapshot"):
-                    try:
-                        recorded = int(self.live_sys1_hook.telemetry_snapshot().get("thing_cache_recorded", 0))
-                    except Exception:
-                        recorded = 0
-                return recorded < 2
-            return True
+            # Wave-3c Layer-0 Proprioceptive + Pure-RGB FrameValidityGate 0ms K=2 gate (#147/#148):
+            # - Never launch optimistic K=2 on `C`-class cells (`measure`/`find` after motion)
+            # - Never launch optimistic K=2 on `E-place` cells (`gripper('open')`; if episode didn't
+            #   auto-end, Astra needs the fresh `look()` image to inspect placement)
+            # - Allow optimistic K=2 on `D` (`motion_verify`) & `E-grasp` (`grasp_verify`) cells once
+            #   >=2 objects have been 3D-measured in EpisodeThingCache!
+            if code_has_post_motion_measure_or_find(code_txt):
+                return True
+            if "gripper(" in code_txt and ("'open'" in code_txt or '"open"' in code_txt):
+                return True
+            if self.live_sys1_hook is None:
+                return True
+            recorded = 0
+            if hasattr(self.live_sys1_hook, "measured_thing_count"):
+                try:
+                    recorded = int(self.live_sys1_hook.measured_thing_count())
+                except Exception:
+                    recorded = 0
+            elif hasattr(self.live_sys1_hook, "telemetry_snapshot"):
+                try:
+                    recorded = int(self.live_sys1_hook.telemetry_snapshot().get("thing_cache_recorded", 0))
+                except Exception:
+                    recorded = 0
+            return recorded < 2
 
         def _launch_k2_if_clear(name: str, args: tuple, kwargs: dict, pred_fk: Mapping[str, Any]) -> None:
             if not self.cfg.enable_k2_double_buffer or ep.conv is None:
@@ -921,6 +947,9 @@ class DuplexEpisodeRunner:
             code_txt = str(inflight_ctx.get("code") or "")
             if _k2_blocked_by_code(code_txt):
                 return
+            # Use end-of-cell terminal FK (e.g. post-lift pose in `descend -> close -> lift`) so
+            # Commit-Time FK validation matches the final pose of multi-goto cells!
+            term_fk = estimate_cell_terminal_fk(code_txt, dict(pred_fk))
             est_rem_s = max(self.cfg.k2_min_remaining_s, float(kwargs.get("_est_duration_s", 2.0)))
             # Build 100% OpenAI-legal deep-copied snapshot (never mutates live ep.conv!)
             snap_msgs = build_k2_standby_messages_snapshot(
@@ -928,7 +957,7 @@ class DuplexEpisodeRunner:
                 inflight_call_id=str(inflight_ctx.get("call_id") or f"call_k2_t{ep.turns + 1}"),
                 inflight_code=code_txt or f"# in-flight {name}",
                 motion_name=name,
-                pred_fk=pred_fk,
+                pred_fk=term_fk,
             )
 
             def _standby_planner(
@@ -962,7 +991,7 @@ class DuplexEpisodeRunner:
             self.double_buffer.spawn_standby(
                 planner_fn=_standby_planner,
                 messages_snapshot=snap_msgs,
-                predicted_start_fk=pred_fk,
+                predicted_start_fk=term_fk,
                 remaining_est_s=est_rem_s,
                 progress_frac=max(self.cfg.k2_min_progress_frac, 0.25),
                 has_pending_barrier=interceptor.saw_post_motion_barrier_in_cell,
@@ -1016,6 +1045,8 @@ class DuplexEpisodeRunner:
                     generation=self.safety.generation,
                     commit_locked=commit_locked,
                 )
+                if val_rep is not None and not getattr(val_rep, "valid", True):
+                    interceptor.last_frame_valid = False
                 if sig is not None:
                     disturbance_seen_in_turn[0] = True
             except Exception:
@@ -1409,74 +1440,110 @@ class DuplexEpisodeRunner:
                 return
             if self.double_buffer.has_standby_or_inflight and not ep.session.over:
                 effective_barrier = interceptor.saw_post_motion_barrier_in_cell
+                cur_fk_now = get_current_fk()
                 if (
                     effective_barrier
-                    and self.cfg.enable_sys1_jev_verify
                     and not interceptor.saw_post_motion_measure_in_cell
-                    and self.live_sys1_hook is not None
-                    and hasattr(self.live_sys1_hook, "verify_k2_standby_with_jev")
                     and not turn_had_error
                     and not turn_note_changed
                     and not disturbance_seen_in_turn[0]
                 ):
-                    try:
-                        cell_code = str(inflight_ctx.get("code") or "")
-                        has_grip_open = "gripper(" in cell_code and ("'open'" in cell_code or '"open"' in cell_code)
-                        has_grip_close = "gripper(" in cell_code and ("'close'" in cell_code or '"close"' in cell_code)
-                        if has_grip_open:
-                            sg_desc = (
-                                "Confirm the robot gripper opened cleanly at the commanded spot "
-                                "without colliding or knocking scene objects over."
-                            )
-                            v_mode = "placement_verify"
-                        elif has_grip_close:
+                    cell_code = str(inflight_ctx.get("code") or "")
+                    has_grip_open = "gripper(" in cell_code and ("'open'" in cell_code or '"open"' in cell_code)
+                    has_grip_close = "gripper(" in cell_code and ("'close'" in cell_code or '"close"' in cell_code)
+                    holding_now = bool(cur_fk_now["holding"]) if "holding" in cur_fk_now else None
+                    v_mode = (
+                        "placement_verify"
+                        if has_grip_open
+                        else ("grasp_verify" if has_grip_close else "motion_verify")
+                    )
+
+                    # Wave-3c Deterministic Layer-0 Proprioceptive + Pure-RGB FrameValidityGate (0ms!):
+                    # - Type E-place (`gripper('open')`): NEVER optimistic swap (if episode did not
+                    #   auto-end, Astra must inspect the fresh `look()` image).
+                    # - Type E-grasp (`gripper('close')`): requires `holding_now is True` + clean motion + valid RGB frame.
+                    # - Type D (`motion_verify`): requires clean motion (`reached`, `!blocked`, `!dropped`) + valid RGB frame.
+                    proprio_ok = False
+                    proprio_reason = "ok"
+                    if has_grip_open:
+                        proprio_reason = "placement_requires_fresh_look"
+                    elif not interceptor.last_motion_clean:
+                        proprio_reason = "motion_not_clean_blocked_or_short"
+                    elif not interceptor.last_frame_valid:
+                        proprio_reason = "frame_validity_gate_failed"
+                    elif has_grip_close and holding_now is not True:
+                        proprio_reason = f"grasp_not_holding(holding={holding_now})"
+                    else:
+                        proprio_ok = True
+
+                    # Optional JEV safety backstop when `--enable-jev` is explicitly enabled:
+                    # Only rejects on extreme visual disaster (`p_subgoal < 0.15` & `choice_conf >= 0.90`).
+                    jev_disaster_block = False
+                    if (
+                        proprio_ok
+                        and self.cfg.enable_sys1_jev_verify
+                        and self.live_sys1_hook is not None
+                        and hasattr(self.live_sys1_hook, "verify_k2_standby_with_jev")
+                    ):
+                        try:
                             sg_desc = (
                                 "Confirm the robot executed its grasp and lift motion cleanly "
                                 "without collision, tip-over, or unexpected scene disturbance."
-                            )
-                            v_mode = "grasp_verify"
-                        else:
-                            sg_desc = (
-                                "Confirm the robot arm smoothly moved to its commanded intermediate waypoint "
+                                if has_grip_close
+                                else "Confirm the robot arm smoothly moved to its commanded intermediate waypoint "
                                 "without collision or unexpected displacement of scene objects."
                             )
-                            v_mode = "motion_verify"
-                        holding_now = None
-                        try:
-                            cur_fk_now = get_current_fk()
-                            if "holding" in cur_fk_now:
-                                holding_now = bool(cur_fk_now["holding"])
+                            approved, verdict = self.live_sys1_hook.verify_k2_standby_with_jev(
+                                getattr(ep.session, "host", None),
+                                subgoal_desc=sg_desc,
+                                holding_now=holding_now,
+                                verify_mode=v_mode,
+                                sim_step=int(ep.session.step or 0),
+                                turn_id=ep.turns,
+                                generation=self.safety.generation,
+                            )
+                            raw_sig = getattr(verdict, "raw_signals", None) or {}
+                            p_sub = float(raw_sig.get("p_subgoal_achieved", 0.5))
+                            ch_c = float(raw_sig.get("choice_conf", 0.0))
+                            ch_v = str(raw_sig.get("choice", ""))
+                            if not approved and ch_v == "FAIL" and p_sub < 0.15 and ch_c >= 0.90:
+                                jev_disaster_block = True
+                                proprio_ok = False
+                                proprio_reason = f"jev_disaster_backstop(p={p_sub:.2f},conf={ch_c:.2f})"
+                            ep.rec.event(
+                                {
+                                    "kind": "jev_k2_gate",
+                                    "turn": ep.turns,
+                                    "approved": bool(proprio_ok),
+                                    "jev_disaster_block": jev_disaster_block,
+                                    "verify_mode": v_mode,
+                                    "status": getattr(verdict, "status", None),
+                                    "confidence": getattr(verdict, "confidence", None),
+                                    "latency_s": getattr(verdict, "latency_s", None),
+                                    "reason": getattr(verdict, "reason", None),
+                                    "raw_signals": raw_sig,
+                                }
+                            )
                         except Exception:
-                            holding_now = None
-                        approved, verdict = self.live_sys1_hook.verify_k2_standby_with_jev(
-                            getattr(ep.session, "host", None),
-                            subgoal_desc=sg_desc,
-                            holding_now=holding_now,
-                            verify_mode=v_mode,
-                            sim_step=int(ep.session.step or 0),
-                            turn_id=ep.turns,
-                            generation=self.safety.generation,
-                        )
-                        ep.rec.event(
-                            {
-                                "kind": "jev_k2_gate",
-                                "turn": ep.turns,
-                                "approved": bool(approved),
-                                "verify_mode": v_mode,
-                                "status": getattr(verdict, "status", None),
-                                "confidence": getattr(verdict, "confidence", None),
-                                "latency_s": getattr(verdict, "latency_s", None),
-                                "reason": getattr(verdict, "reason", None),
-                                "raw_signals": getattr(verdict, "raw_signals", None),
-                            }
-                        )
-                        if approved:
-                            effective_barrier = False
-                            self.tracker.record_jev_turn_saved()
-                    except Exception:
-                        pass
+                            pass
+
+                    ep.rec.event(
+                        {
+                            "kind": "k2_proprio_gate",
+                            "turn": ep.turns,
+                            "verify_mode": v_mode,
+                            "approved": bool(proprio_ok),
+                            "reason": proprio_reason,
+                            "holding_now": holding_now,
+                            "motion_clean": bool(interceptor.last_motion_clean),
+                            "frame_valid": bool(interceptor.last_frame_valid),
+                        }
+                    )
+                    if proprio_ok:
+                        effective_barrier = False
+
                 swap = self.double_buffer.await_and_validate_swap(
-                    get_current_fk(),
+                    cur_fk_now,
                     cell_ok=not turn_had_error,
                     instruction_changed=turn_note_changed,
                     has_disturbance=disturbance_seen_in_turn[0],

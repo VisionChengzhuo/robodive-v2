@@ -225,6 +225,8 @@ class DoubleBufferCoordinator:
                 code, reply, parsed_ops = planner_fn(frozen_msgs, frozen_fk, feedback, cancel_ev)
                 if cancel_ev.is_set() or reply.cancelled or self.safety.generation != target_gen:
                     return None
+                if not reply.calls and not (code or "").strip():
+                    return None
 
                 if self.sys0 is not None:
                     dry = self.sys0.dry_run_cell(parsed_ops, frozen_fk, scene_geom)

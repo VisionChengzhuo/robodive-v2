@@ -1571,6 +1571,71 @@ def test_wave3_semicolon_leading_space_chunk_boundaries_and_jev_k2_gate() -> Non
     rt_jev.close()
 
 
+def test_wave3c_terminal_fk_and_layer0_proprio_k2_gate() -> None:
+    """Wave-3c (#147/#148): multi-goto terminal FK + 0ms Layer-0 proprioceptive & FrameValidityGate K=2 swap gate."""
+    from dataclasses import dataclass, field
+    from robodive_v2.duplex.stream_ast import estimate_cell_terminal_fk
+
+    # 1) Terminal FK estimation on multi-goto grasp+lift cells (prevents false FK drift discard!)
+    code_lift = (
+        "m=robot.goto((0.597, 0.155, 0.018)); print(m)\n"
+        "g=robot.gripper('close')\n"
+        "if g.holding: print(robot.goto((0.597, 0.155, 0.086)))\n"
+        "robot.look('all', tile=True)\n"
+    )
+    tfk = estimate_cell_terminal_fk(code_lift, {"at": (0.597, 0.155, 0.018)})
+    assert tfk["at"] == (0.597, 0.155, 0.086)
+
+    code_rel = "robot.goto((0.60, 0.20, 0.02)); robot.gripper('close'); robot.goto(by=(0.0, 0.0, 0.07))"
+    tfk_rel = estimate_cell_terminal_fk(code_rel, {"at": (0.60, 0.20, 0.02)})
+    assert abs(tfk_rel["at"][2] - 0.09) < 1e-6
+
+    # 2) DuplexDispatchInterceptor tracks proprioceptive motion cleanliness (`blocked`, `reached=False`, `short of target`)
+    @dataclass
+    class _Mv:
+        reached: bool = True
+        blocked: bool = False
+        dropped: bool = False
+        notes: List[str] = field(default_factory=list)
+
+    rt = RoboDiveV2Runtime(IntegratedConfig(benchmark="liberopro2", mode="robodive_v2"))
+    rt.runner.tracker.start_episode()
+
+    mv_clean = _Mv(reached=True, blocked=False, notes=[])
+    mv_short = _Mv(reached=True, blocked=False, notes=["Move: short of target by 18mm"])
+    mv_blocked = _Mv(reached=False, blocked=True, notes=["blocked"])
+    seq = [mv_clean, mv_short, mv_blocked]
+    idx = [0]
+
+    def _raw(name: str, args: tuple, kwargs: dict) -> Any:
+        if name == "goto":
+            r = seq[idx[0]]
+            idx[0] += 1
+            return r
+        return {}
+
+    inter = DuplexDispatchInterceptor(
+        _raw,
+        config=rt.duplex_cfg,
+        safety=rt.runner.safety,
+        tracker=rt.runner.tracker,
+    )
+    inter.reset_cell_flags()
+    inter.dispatch("goto", ((0.5, 0.1, 0.2),), {})
+    assert inter.last_motion_clean is True
+
+    inter.reset_cell_flags()
+    inter.dispatch("goto", ((0.5, 0.1, 0.2),), {})
+    assert inter.last_motion_clean is False  # `short of target` caught!
+
+    inter.reset_cell_flags()
+    inter.dispatch("goto", ((0.5, 0.1, 0.2),), {})
+    assert inter.last_motion_clean is False  # `blocked=True` caught!
+
+    rt.close()
+
+
+
 
 
 
