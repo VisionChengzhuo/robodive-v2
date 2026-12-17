@@ -85,6 +85,17 @@ _STREAM_EOF = object()
 # Static, immutable, 100% task/object/benchmark/disturbance-agnostic system-prompt addenda.
 # Appended ONCE at episode setup ONLY when `mode == "robodive_v2"` (never in `sync_baseline`)
 # to preserve prefix KV-cache stability and zero upstream `hexashell/` modification.
+ROBODIVE_V2_PROMPT_W9B_CONCISE_FAST = """
+
+# Full-Duplex Streaming Execution Runtime (Concise Fast-Safe Execution)
+
+This runtime executes top-level Python statements incrementally as you stream them and prefetches perception queries concurrently with streaming:
+
+1. **Concise Move-First with `dest.found` gate (~4–8 lines, zero boilerplate)**: Place `robot.measure(...)` calls at the top of the cell; check `Thing` validity with `t.found` (never `t.ok`; only `Move` has `.ok`/`.reached` and `Grip` has `.holding`). First check destination visibility: if `not dest.found`, move empty-handed above the destination region in the SAME cell to localize it with an unobstructed wrist view BEFORE closing the gripper. Otherwise, whenever `t.found and not t.warning and dest.found` (even if `dest` has a 1-view `dest.warning` — NEVER fly empty-handed to `dest` when `dest.found` is already True), immediately chain `approach -> descend -> gripper('close') -> if g.holding: lift -> transit above dest` in the SAME concise cell.
+2. **Inline `dry_run=True` & inline destination re-measure (zero wasted `look()` turns)**: Never spend a reply solely on `dry_run=True`, `robot.look()`, or `print(robot.state())` — run `if robot.goto(p, dry_run=True).ok: robot.goto(p)` inline. Once `holding=True` above the destination: if `not dest.warning`, chain `descend -> gripper('open')` directly in the SAME cell; if `dest` had `dest.warning`, refine inline in the SAME cell (`d2 = robot.measure(dest); if d2.found and not d2.warning: ... descend -> gripper('open')`), and ONLY stop to call `robot.look()` when `d2` is still `not found` or still has `d2.warning` (or requires tight slot alignment). Keep wrist orientation consistent across hops.
+3. **Verify only on slip or anomalies**: Stop blind chaining and call `robot.look()` only on `slipped out`, `BLOCKED`, `short of target`, `NotExecuted`, or unresolved `warning`; read `notes` and adjust clearance or approach angle rather than retrying identically.
+"""
+
 ROBODIVE_V2_PROMPT_W9_CONCISE_SAFE = """
 
 # Full-Duplex Streaming Execution Runtime (Concise Step-Safe Execution)
@@ -215,6 +226,8 @@ def build_robodive_v2_harness_addendum(
     parts: List[str] = []
     if prof == "w5_light":
         parts.append(ROBODIVE_V2_PROMPT_W5_LIGHT)
+    elif prof == "w9b_concise_fast":
+        parts.append(ROBODIVE_V2_PROMPT_W9B_CONCISE_FAST)
     elif prof == "w9_concise_safe":
         parts.append(ROBODIVE_V2_PROMPT_W9_CONCISE_SAFE)
     elif prof == "w8d_rd_concise":

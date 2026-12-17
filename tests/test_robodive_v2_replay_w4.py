@@ -1422,6 +1422,7 @@ def test_wave9_codex2_hardening_all_p0_p1() -> None:
         DuplexDispatchInterceptor,
         DuplexEpisodeRunner,
         ROBODIVE_V2_PROMPT_W9_CONCISE_SAFE,
+        ROBODIVE_V2_PROMPT_W9B_CONCISE_FAST,
         build_robodive_v2_harness_addendum,
     )
     from robodive_v2.duplex.latency_tracker import LatencyBreakdownTracker
@@ -1443,6 +1444,22 @@ def test_wave9_codex2_hardening_all_p0_p1() -> None:
         )
     )
     assert ns_w9.prompt_profile == "w9_concise_safe" and ns_w9.effective_k2_double_buffer() is True
+
+    # 0b) Wave-9b `w9b_concise_fast` prompt profile (#599): zero forbidden words, explicit `not dest.found` gate
+    #     first + inline `d2 = robot.measure(dest)` instead of forced turn-splitting `robot.look()`
+    add_w9b = build_robodive_v2_harness_addendum(
+        prompt_profile="w9b_concise_fast", enable_compound_cell_prompt=True, two_hands=False
+    )
+    assert add_w9b == ROBODIVE_V2_PROMPT_W9B_CONCISE_FAST
+    assert "not dest.found" in add_w9b and "robot.measure(dest)" in add_w9b
+    for forbidden in ("book", "caddy", "bowl", "basket", "pudding", "drawer", "mug", "libero", "robodojo", "target.ok"):
+        assert forbidden not in add_w9b.lower()
+    ns_w9b = config_from_args(
+        build_arg_parser().parse_args(
+            ["--bench", "liberopro2", "--task", "t0", "--seed", "1", "--out", "/tmp/x", "--prompt-profile", "w9b_concise_fast"]
+        )
+    )
+    assert ns_w9b.prompt_profile == "w9b_concise_fast" and ns_w9b.effective_k2_double_buffer() is True
 
     # 1) P0-A: Move.notes slip detection & unexpected holding: True->False transition (NO .dropped attr!)
     import threading
