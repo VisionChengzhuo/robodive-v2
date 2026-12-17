@@ -605,6 +605,26 @@ class TestSys0LiveMotionHook(unittest.TestCase):
         self.assertIn("pitch=45", ctx_rd.exception.text)
         self.assertEqual(rd_hook.stats["ik_unreachable_hints"], 1)
 
+        # Already-stretched armserver lock emits 0ms post-home re-approach hint without useless dry_run loops
+        stretched_probes = [0]
+
+        def stretched_dispatch(name: str, args: tuple, kwargs: dict) -> Any:
+            if name == "state":
+                return _MockState(at=(0.76, -0.15, 0.11), step=60)
+            if name == "goto":
+                if kwargs.get("dry_run"):
+                    stretched_probes[0] += 1
+                    return _MockMove(at=args[0], steps=0, reached=False)
+                raise CallFailed("NotExecuted", "Move: NOT executed - the arm is stretched almost straight now")
+            return None
+
+        w_st = hook.wrap_dispatch(stretched_dispatch, threading.RLock())
+        with self.assertRaises(CallFailed) as ctx_st:
+            w_st("goto", ((0.56, -0.06, 0.13),), {"pitch": 75})
+        self.assertEqual(stretched_probes[0], 0)
+        self.assertIn("sys0_ik_hint", ctx_st.exception.text)
+        self.assertIn("60-75", ctx_st.exception.text)
+
     def test_wave5_rotation_aware_proprio_stall_and_release_floor_guard(self) -> None:
         from robodive_v2.sys0 import RotationAwareProprioStallDetector
 
@@ -638,9 +658,11 @@ class TestSys0LiveMotionHook(unittest.TestCase):
 
         hook = Sys0LiveMotionHook(
             eng,
-            config=LiveMotionHookConfig(benchmark="liberopro2"),
+            config=LiveMotionHookConfig(benchmark="liberopro2", enable_release_floor_guard=True),
             get_support_surface_z_fn=lambda _xy: 0.02,
         )
+        # Default config MUST keep enable_release_floor_guard=False (never false-block elevated drawers/shelves!)
+        self.assertFalse(LiveMotionHookConfig().enable_release_floor_guard)
         w = hook.wrap_dispatch(raw_dispatch, threading.RLock())
         # 1st high-air open while holding -> safely refused (holding=True!)
         g1 = w("gripper", ("open",), {})

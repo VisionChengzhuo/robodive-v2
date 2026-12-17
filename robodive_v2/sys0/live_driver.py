@@ -55,9 +55,10 @@ class LiveMotionHookConfig:
     enable_loaded_lift_soft_breakaway: bool = True  # T5o: softer speed on pure vertical post-grasp lift
     # Wave-5 zero-step IK unreachable nearby pitch/z hint (prevents NotExecuted -> home() 123-step burns)
     enable_ik_unreachable_hint: bool = True
-    # Wave-5 <1ms cached-support Release Floor guard (prevents accidental high mid-air drops when holding;
-    # strictly passive when no local support surface Z is cached, with once-only per-pose override).
-    enable_release_floor_guard: bool = True
+    # Wave-5 <1ms cached-support Release Floor guard (opt-in default False: multi-level scenes with
+    # elevated drawers/shelves/racks can match lower table objects in 12cm XY radius and falsely block
+    # legitimate high releases).
+    enable_release_floor_guard: bool = False
     release_floor_max_height_m: float = 0.18
     corridor_cluster_xy_m: float = 0.05
     corridor_min_repeats: int = 2
@@ -444,11 +445,12 @@ class Sys0LiveMotionHook:
             return None
         gx, gy, gz = float(p_goal[0]), float(p_goal[1]), float(p_goal[2])
         cur_pitch = base_kwargs.get("pitch")
+        # Include a slight pull-back toward base (0.85*r in XY, +4cm Z) for far-reach limits
         probes: List[Tuple[str, Tuple[float, float, float], Optional[float]]] = [
             ("pitch=65", (gx, gy, gz), 65.0),
             ("pitch=45", (gx, gy, gz), 45.0),
             ("z+4cm", (gx, gy, gz + 0.04), None if cur_pitch is None else float(cur_pitch)),
-            ("z+4cm,pitch=65", (gx, gy, gz + 0.04), 65.0),
+            ("retract+4cm", (gx * 0.88, gy * 0.88, gz + 0.04), 65.0),
         ]
         found: List[str] = []
         for label, probe_xyz, probe_pitch in probes:
@@ -540,13 +542,22 @@ class Sys0LiveMotionHook:
                     and getattr(exc, "kind", None) == "NotExecuted"
                     and hasattr(exc, "text")
                 ):
-                    hint = self._probe_nearby_reachable_hint(
-                        raw_dispatch,
-                        dispatch_lock,
-                        arm=arm,
-                        p_goal=p_goal_est,
-                        base_kwargs=kw,
-                    )
+                    exc_low = str(getattr(exc, "text", "")).lower()
+                    if "stretched almost straight now" in exc_low:
+                        self.stats["ik_unreachable_hints"] += 1
+                        hint = (
+                            "[sys0_ik_hint] elbow is locked near straight by arm controller; "
+                            "after recovering with home(), re-approach with a slightly closer XY or "
+                            "tilted pitch (60-75 deg) to avoid re-entering full extension"
+                        )
+                    else:
+                        hint = self._probe_nearby_reachable_hint(
+                            raw_dispatch,
+                            dispatch_lock,
+                            arm=arm,
+                            p_goal=p_goal_est,
+                            base_kwargs=kw,
+                        )
                     if hint:
                         new_text = f"{exc.text}\n  {hint}"
                         exc.text = new_text
