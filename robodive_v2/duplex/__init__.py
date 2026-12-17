@@ -2,6 +2,7 @@
 
 from .contracts import (
     ALLOWED_GEOM_PROVENANCES,
+    ApiProtocol,
     ArmStatus,
     BatchCorroborateRequest,
     ComplianceError,
@@ -50,6 +51,13 @@ from .replay_streamer import (
     ReplayMockStreamer,
     StreamTraceRecorder,
 )
+from .responses_gateway import (
+    ResponsesApiGateway,
+    chat_messages_to_responses_input,
+    chat_tools_to_responses,
+    parse_whole_responses_json,
+    read_responses_usage,
+)
 from .safety_boundary import (
     ExecutedStatementLedger,
     ExecutedStatementRecord,
@@ -69,6 +77,7 @@ from .streaming_gateway import StreamingGatewayAdapter, StreamingReply
 
 __all__ = [
     "ALLOWED_GEOM_PROVENANCES",
+    "ApiProtocol",
     "ArmStatus",
     "BatchCorroborateRequest",
     "ComplianceError",
@@ -100,6 +109,7 @@ __all__ = [
     "RecordedSSEChunk",
     "RecordedStreamTurn",
     "ReplayMockStreamer",
+    "ResponsesApiGateway",
     "SafetyBoundaryController",
     "SafetyTier",
     "SimClockMode",
@@ -121,7 +131,11 @@ __all__ = [
     "Sys1VerifierProtocol",
     "analyze_statement_ast",
     "build_k2_standby_messages_snapshot",
+    "chat_messages_to_responses_input",
+    "chat_tools_to_responses",
     "classify_call_safety",
+    "parse_whole_responses_json",
+    "read_responses_usage",
     "validate_openai_message_sequence",
     "validate_provenance",
 ]

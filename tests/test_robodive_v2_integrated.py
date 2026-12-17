@@ -830,5 +830,137 @@ def test_live_bound_prefetch_hits_and_k2_post_motion_barrier_semantics() -> None
     rt.close()
 
 
+def test_responses_api_gateway_streaming_tools_usage_and_cli(monkeypatch) -> None:
+    """Fix #74: OpenAI /v1/responses streaming adapter works for both sync_baseline and robodive_v2."""
+    import inspect
+    import httpx
+    from hexashell.benches.armserver import main as serve_main
+    from hexashell.runtime.episode import TOOLS
+    from hexashell.runtime.llm import Gateway
+    from robodive_v2.duplex import (
+        DuplexConfig,
+        ResponsesApiGateway,
+        StreamingGatewayAdapter,
+        parse_whole_responses_json,
+    )
+    from robodive_v2.eval import xpl_policy
+
+    # Verify StressLiberoPro2Server serve_main call matches 2-arg signature `(argv, server)`
+    sig = inspect.signature(serve_main)
+    assert len(sig.parameters) == 2
+
+    # Verify request body conversion (instructions, input_image, function_call, function_call_output, reasoning.effort)
+    gw = ResponsesApiGateway(
+        "http://127.0.0.1:4141/v1",
+        "copilot",
+        "gpt-6.2-astra",
+        reasoning_effort="xhigh",
+        max_tokens=4096,
+        stream=True,
+    )
+    assert gw.url == "http://127.0.0.1:4141/v1/responses"
+    messages = [
+        {"role": "system", "content": "You are a robot controller."},
+        {
+            "role": "user",
+            "content": [
+                {"type": "text", "text": "Task card"},
+                {"type": "image_url", "image_url": {"url": "data:image/jpeg;base64,AAAA"}},
+            ],
+        },
+        {
+            "role": "assistant",
+            "content": "Checking object.",
+            "tool_calls": [
+                {"id": "call_1", "type": "function", "function": {"name": "python", "arguments": '{"code": "x=1"}'}}
+            ],
+        },
+        {"role": "tool", "tool_call_id": "call_1", "content": "ok"},
+    ]
+    body = gw.body(messages, TOOLS)
+    assert body["instructions"] == "You are a robot controller."
+    assert body["reasoning"] == {"effort": "xhigh"}
+    assert body["max_output_tokens"] == 4096
+    assert body["store"] is False and body["stream"] is True
+    assert body["tools"][0]["type"] == "function" and body["tools"][0]["name"] == "python"
+    assert any(it.get("type") == "function_call" and it.get("call_id") == "call_1" for it in body["input"])
+    assert any(it.get("type") == "function_call_output" and it.get("call_id") == "call_1" for it in body["input"])
+    user_parts = body["input"][0]["content"]
+    assert user_parts[1] == {"type": "input_image", "image_url": "data:image/jpeg;base64,AAAA"}
+
+    # Verify streaming SSE over mock HTTP transport for BOTH Gateway.ask (sync_baseline) AND StreamingGatewayAdapter (v2)
+    sse_events = [
+        {"type": "response.reasoning_summary_text.delta", "delta": "plan move"},
+        {"type": "response.output_item.added", "item": {"type": "function_call", "id": "fc_1", "call_id": "call_r1", "name": "python"}},
+        {"type": "response.function_call_arguments.delta", "item_id": "fc_1", "delta": '{"code": "a = 1\\n'},
+        {"type": "response.function_call_arguments.delta", "item_id": "fc_1", "delta": 'b = 2\\n"}'},
+        {
+            "type": "response.completed",
+            "response": {
+                "model": "gpt-6.2-astra",
+                "usage": {
+                    "input_tokens": 1200,
+                    "output_tokens": 80,
+                    "input_tokens_details": {"cached_tokens": 900},
+                    "output_tokens_details": {"reasoning_tokens": 45},
+                },
+            },
+        },
+    ]
+    sse_body = "".join(f"data: {json.dumps(e)}\n\n" for e in sse_events).encode("utf-8")
+
+    def _mock_handler(request: httpx.Request) -> httpx.Response:
+        assert request.url.path.endswith("/responses")
+        return httpx.Response(200, headers={"content-type": "text/event-stream"}, content=sse_body)
+
+    gw._http = httpx.Client(transport=httpx.MockTransport(_mock_handler))
+    # 1) sync_baseline path via Gateway.ask
+    reply_sync = gw.ask(messages, TOOLS, deadline=time.monotonic() + 10.0)
+    assert reply_sync.finish_reason == "tool_calls"
+    assert reply_sync.usage == {"prompt": 1200, "completion": 80, "cached": 900, "reasoning": 45}
+    assert json.loads(reply_sync.calls[0]["function"]["arguments"])["code"] == "a = 1\nb = 2\n"
+
+    # 2) robodive_v2 path via StreamingGatewayAdapter live deltas
+    seen_deltas: List[str] = []
+    adapter = StreamingGatewayAdapter(gw, config=DuplexConfig(pinned_reasoning_effort="xhigh"))
+    reply_v2 = adapter.ask_streaming(
+        messages,
+        TOOLS,
+        deadline=time.monotonic() + 10.0,
+        on_tool_arg_delta=lambda idx, name, delta, ts: seen_deltas.append(delta),
+    )
+    assert "".join(seen_deltas) == '{"code": "a = 1\\nb = 2\\n"}'
+    assert reply_v2.usage == {"prompt": 1200, "completion": 80, "cached": 900, "reasoning": 45}
+
+    # 3) Non-streaming JSON parsing & from_hexashell_gateway conversion
+    st_code, parsed_whole, err_whole = parse_whole_responses_json(
+        {
+            "model": "gpt-6.2-astra",
+            "output": [{"type": "function_call", "call_id": "c_ns", "name": "python", "arguments": '{"code": "z=3"}'}],
+            "usage": {"input_tokens": 100, "output_tokens": 10, "input_tokens_details": {"cached_tokens": 60}},
+        }
+    )
+    assert st_code == 200 and err_whole is None
+    assert parsed_whole["usage"]["prompt_tokens_details"]["cached_tokens"] == 60
+
+    orig_gw = Gateway("http://127.0.0.1:4141/v1", "secret_tok", "gpt-6.2-astra", reasoning_effort="high")
+    wrapped_gw = ResponsesApiGateway.from_hexashell_gateway(orig_gw)
+    assert wrapped_gw.url == "http://127.0.0.1:4141/v1/responses"
+    assert wrapped_gw.reasoning_effort == "high"
+    orig_gw.close()
+    wrapped_gw.close()
+    gw.close()
+
+    # 4) CLI `--api-protocol responses` & `ROBODIVE_API_PROTOCOL=responses`
+    ap = build_arg_parser()
+    a = ap.parse_args(
+        ["--bench", "liberopro2", "--task", "libero_goal_t9_S15", "--seed", "152", "--api-protocol", "responses", "--out", "/tmp/o"]
+    )
+    assert config_from_args(a).api_protocol == "responses"
+    monkeypatch.setenv("ROBODIVE_API_PROTOCOL", "responses")
+    assert xpl_policy.build_robodojo_integrated_config({}).api_protocol == "responses"
+
+
+
 
 

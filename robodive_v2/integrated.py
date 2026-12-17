@@ -34,6 +34,7 @@ import time
 from typing import Any, Callable, Dict, List, Literal, Mapping, Optional, Sequence, Tuple
 
 from .duplex.contracts import (
+    ApiProtocol,
     BatchCorroborateRequest as DuplexBatchCorroborateRequest,
     ComplianceError,
     DisturbanceEvent,
@@ -86,6 +87,7 @@ class IntegratedConfig:
     benchmark: Literal["liberopro2", "robodojo"] = "liberopro2"
     mode: ExecutionMode = "robodive_v2"
     clock_mode: SimClockMode = "official_stepped"
+    api_protocol: ApiProtocol = "chat_completions"
 
     # Benchmark-specific effort pin (rev 433: RoboDojo xhigh, LIBERO-Pro 2.0 high/xhigh)
     reasoning_effort: Optional[str] = None
@@ -143,6 +145,7 @@ class IntegratedConfig:
         return DuplexConfig(
             mode=self.mode,
             clock_mode=self.clock_mode,
+            api_protocol=self.api_protocol,
             realtime_stress_hz=self.realtime_stress_hz * max(0.05, float(self.stress_clock_scale)),
             enable_stream_ast_dispatch=is_v2 and self.enable_stream_ast_dispatch,
             enable_speculative_prefetch=is_v2 and self.enable_speculative_prefetch,
@@ -207,6 +210,7 @@ class IntegratedConfig:
             "benchmark": self.benchmark,
             "mode": self.mode,
             "clock_mode": self.clock_mode,
+            "api_protocol": self.api_protocol,
             "reasoning_effort": self.effective_reasoning_effort(),
             "max_turns_cap": self.max_turns_cap,
             "images_max_cap": self.images_max_cap,
@@ -749,6 +753,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
     ap.add_argument("--seed", type=int, required=True)
     ap.add_argument("--mode", default="robodive_v2", choices=("sync_baseline", "robodive_v2"))
     ap.add_argument("--clock-mode", default="official_stepped", choices=("official_stepped", "realtime_hold_still_20hz"))
+    ap.add_argument("--api-protocol", default="chat_completions", choices=("chat_completions", "responses"))
     ap.add_argument("--reasoning-effort", default=None)
     ap.add_argument("--max-turns", type=int, default=None)
     ap.add_argument("--images-max", type=int, default=None)
@@ -779,6 +784,7 @@ def config_from_args(args: argparse.Namespace) -> IntegratedConfig:
         benchmark=args.bench,
         mode=args.mode,
         clock_mode=args.clock_mode,
+        api_protocol=args.api_protocol,
         reasoning_effort=args.reasoning_effort,
         max_turns_cap=args.max_turns,
         images_max_cap=args.images_max,

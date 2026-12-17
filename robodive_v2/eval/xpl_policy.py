@@ -52,6 +52,10 @@ def build_robodojo_integrated_config(cfg: Mapping[str, Any] | None = None) -> In
     if clock_mode not in ("official_stepped", "realtime_hold_still_20hz"):
         raise ValueError(f"Invalid ROBODIVE_CLOCK_MODE={clock_mode!r}")
 
+    api_protocol = str(_env_or_cfg(raw, "api_protocol", "chat_completions")).strip().lower()
+    if api_protocol not in ("chat_completions", "responses"):
+        raise ValueError(f"Invalid ROBODIVE_API_PROTOCOL={api_protocol!r}")
+
     effort_raw = _env_or_cfg(raw, "reasoning_effort", None)
     effort = str(effort_raw).strip().lower() if effort_raw else None
 
@@ -59,6 +63,7 @@ def build_robodojo_integrated_config(cfg: Mapping[str, Any] | None = None) -> In
         benchmark="robodojo",
         mode=mode,  # type: ignore[arg-type]
         clock_mode=clock_mode,  # type: ignore[arg-type]
+        api_protocol=api_protocol,  # type: ignore[arg-type]
         reasoning_effort=effort,
         max_turns_cap=_as_opt_int(_env_or_cfg(raw, "max_turns_cap", _env_or_cfg(raw, "max_turns", None))),
         images_max_cap=_as_opt_int(_env_or_cfg(raw, "images_max_cap", None)),

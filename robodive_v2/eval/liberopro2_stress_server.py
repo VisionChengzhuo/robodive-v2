@@ -13,6 +13,7 @@ Zero modifications to upstream `hexashell/`:
 from __future__ import annotations
 
 from pathlib import Path
+import sys
 from typing import Any
 
 from hexashell.benches.armserver import main as serve_main
@@ -126,4 +127,4 @@ class StressLiberoPro2Session(LiberoPro2Session):
 
 
 if __name__ == "__main__":
-    serve_main(StressLiberoPro2Server)
+    serve_main(sys.argv[1:], StressLiberoPro2Server())

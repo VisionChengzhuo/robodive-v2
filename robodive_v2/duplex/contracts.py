@@ -35,6 +35,7 @@ from typing import (
 ExecutionMode = Literal["sync_baseline", "robodive_v2"]
 SimClockMode = Literal["official_stepped", "realtime_hold_still_20hz"]
 StreamCancelMode = Literal["logical_drain", "hard_close"]
+ApiProtocol = Literal["chat_completions", "responses"]
 SafetyTier = Literal["async_cruise", "commit_lock", "sync_settle_barrier"]
 ArmName = Literal["auto", "single", "left", "right", "bimanual"]
 DisturbanceKind = Literal["target_moved", "sudden_obstacle", "slip_or_drop", "hard_stop"]
@@ -102,6 +103,8 @@ class DuplexConfig:
     realtime_stress_hz: float = 20.0
     # Logical cancel + background SSE drain avoids gateway false-error accounting (llm.py:238)
     stream_cancel_mode: StreamCancelMode = "logical_drain"
+    # API wire protocol (default chat_completions untouched; responses enables Copilot / Yinhe /v1/responses)
+    api_protocol: ApiProtocol = "chat_completions"
 
     # Independent feature switches (paired A/B ablation)
     enable_stream_ast_dispatch: bool = True
@@ -225,6 +228,8 @@ class DuplexConfig:
             raise ValueError(f"Unknown clock_mode: {kwargs['clock_mode']!r}")
         if kwargs["stream_cancel_mode"] not in ("logical_drain", "hard_close"):
             raise ValueError(f"Unknown stream_cancel_mode: {kwargs['stream_cancel_mode']!r}")
+        if kwargs["api_protocol"] not in ("chat_completions", "responses"):
+            raise ValueError(f"Unknown api_protocol: {kwargs['api_protocol']!r}")
         return cls(**kwargs)
 
 

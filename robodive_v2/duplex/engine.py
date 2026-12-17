@@ -770,6 +770,7 @@ class DuplexEpisodeRunner:
             session.dispatch = _passive_dispatch
             try:
                 ep._setup()
+                self._maybe_wrap_responses_gateway(ep)
                 orig_ask = ep.gateway.ask
 
                 def _timed_ask(*a: Any, **kw: Any) -> Any:
@@ -898,6 +899,7 @@ class DuplexEpisodeRunner:
         session.dispatch = interceptor.dispatch
         try:
             ep._setup()
+            self._maybe_wrap_responses_gateway(ep)
             adapter.gateway = ep.gateway
             # Bind live HexaShell dispatch to perception prefetcher once session.open() has run
             if self.sys1_perception is not None and hasattr(self.sys1_perception, "bind_dispatch"):
@@ -928,6 +930,24 @@ class DuplexEpisodeRunner:
             self.last_record_dir = ep.rec.dir
             self._write_breakdown(ep.rec.dir, breakdown)
         return breakdown
+
+    def _maybe_wrap_responses_gateway(self, ep: Any) -> None:
+        """Swap HexaShell's Chat Completions Gateway to `/v1/responses` when explicitly configured."""
+        if (
+            self.cfg.api_protocol != "responses"
+            or ep.gateway is None
+            or not hasattr(ep.gateway, "_http")
+            or bool(getattr(ep.s, "script", ""))
+        ):
+            return
+        from .responses_gateway import ResponsesApiGateway
+
+        old_gw = ep.gateway
+        ep.gateway = ResponsesApiGateway.from_hexashell_gateway(old_gw, log=ep.rec.event)
+        try:
+            old_gw.close()
+        except Exception:
+            pass
 
     @staticmethod
     def _estimate_target_fk(name: str, args: tuple, kwargs: dict) -> Dict[str, Any]:
