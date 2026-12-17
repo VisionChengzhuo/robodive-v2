@@ -1,0 +1,355 @@
+"""Offline CPU unit tests for RoboDive v2 System-1 (JEV / Doppio / Frame-Validity / Stall Guard)."""
+
+from __future__ import annotations
+
+import json
+import time
+
+import cv2
+import numpy as np
+import pytest
+
+from hexashell.vision.cameras import Camera
+from robodive_v2.sys1 import (
+    ActionCandidate,
+    AsyncSys1Verifier,
+    BatchCorroborateRequest,
+    FrameEnvelope,
+    FrameValidityGate,
+    JevVerdict,
+    ObjectAgnosticStallGuard,
+    PreemptSignal,
+    PureRGBMotionMonitor,
+    SameTimestampFrameTracker,
+    SubgoalVerifyRequest,
+    Sys1Config,
+    TargetPlanItem,
+    build_target_detail_composite,
+    sanitize_error_text,
+    validate_endpoint_url,
+)
+
+
+def _textured_rgb(h: int = 240, w: int = 320, seed: int = 0) -> np.ndarray:
+    rng = np.random.default_rng(seed)
+    img = rng.integers(80, 150, size=(h, w, 3), dtype=np.uint8)
+    cv2.rectangle(img, (20, 20), (90, 80), (200, 60, 60), -1)
+    cv2.circle(img, (220, 150), 28, (50, 180, 70), -1)
+    cv2.line(img, (10, 200), (300, 210), (220, 220, 40), 3)
+    return img
+
+
+def test_sys1_config_defaults_and_security():
+    cfg = Sys1Config()
+    assert cfg.normalized_backend() == "disabled"
+    assert cfg.enable_silent_finish is False
+    assert cfg.enable_pre_action_corroboration is False
+    assert cfg.enable_constrained_recheck is False
+    assert cfg.enable_stall_guard is False
+
+    with pytest.raises(ValueError):
+        Sys1Config(backend="qwen_flash").normalized_backend()
+
+    ok_lb, _ = validate_endpoint_url("http://127.0.0.1:18769/v1/systemone", allow_loopback_bridge=True)
+    assert ok_lb is True
+    ok_klink, _ = validate_endpoint_url("http://klink.internal/v1/responses")
+    assert ok_klink is True
+    ok_bad, _ = validate_endpoint_url("http://example.com/v1/systemone")
+    assert ok_bad is False
+
+    redacted = sanitize_error_text("Authorization: Bearer sk-secret1234567890 failed", secret="mysecretkey")
+    assert "sk-secret1234567890" not in redacted
+    assert "<REDACTED>" in redacted
+
+
+def test_silent_finish_high_conf_pass_and_asymmetric_zero_hard_veto():
+    cands = (
+        ActionCandidate("c1", "grasp red mug at (0.1, 0.2)"),
+        ActionCandidate("c2", "grasp blue mug at (0.3, 0.1)"),
+    )
+    img_before = _textured_rgb(seed=1)
+    img_after = _textured_rgb(seed=2)
+    env_b = FrameEnvelope(frame_id=1, mono_ts=1.0, turn_id=1, generation=1, rgb_by_cam={"head": img_before})
+    env_a = FrameEnvelope(frame_id=2, mono_ts=1.5, turn_id=1, generation=1, rgb_by_cam={"head": img_after})
+
+    # 1. High-confidence JEV PASS -> silent_finish=True
+    def ok_transport(url, headers, payload, timeout_s):
+        assert headers.get("TypeSafe-Danger-Zone-Images") == "true"
+        assert "state" in payload and "questions" in payload
+        body = json.dumps(
+            {
+                "answers": {
+                    "is_occluded": {"type": "noul", "noul": 0.05},
+                    "subgoal_achieved": {"type": "noul", "noul": 0.94},
+                    "state_changed": {"type": "noul", "noul": 0.91},
+                    "verdict": {"type": "choice", "choice": "PASS", "probabilities": {"PASS": 0.95, "FAIL": 0.02, "AMBIGUOUS": 0.03}},
+                }
+            }
+        )
+        return 200, {}, body
+
+    cfg = Sys1Config(backend="jev", enable_silent_finish=True, enable_constrained_recheck=True)
+    verifier = AsyncSys1Verifier(cfg, transport_fn=ok_transport)
+    verifier.observe_frame(env_b, role="pre_action")
+    verifier.observe_frame(env_a, role="post_action")
+    req = SubgoalVerifyRequest(
+        req_id="r1", turn_id=1, step_id="s1", generation=1, frame_id=2, mono_ts=1.5,
+        subgoal="grasp mug", before_frame=env_b, after_frame=env_a, candidates=cands,
+    )
+    v_ok = verifier.verify_subgoal_sync(req)
+    assert v_ok.status == "pass"
+    assert v_ok.silent_finish is True
+    assert v_ok.directive == "silent_finish"
+    assert v_ok.confidence >= 0.85
+
+    # 2. Timeout -> NEVER hard-veto, continues safely
+    def timeout_transport(url, headers, payload, timeout_s):
+        return 504, {}, json.dumps({"error": "timeout"})
+
+    v_to = AsyncSys1Verifier(cfg, transport_fn=timeout_transport).verify_subgoal_sync(req)
+    assert v_to.status == "timeout"
+    assert v_to.directive == "continue"
+    assert v_to.silent_finish is False
+
+    # 3. Occluded -> ABSTAINED, NEVER hard-veto
+    def occ_transport(url, headers, payload, timeout_s):
+        return 200, {}, json.dumps(
+            {
+                "answers": {
+                    "is_occluded": {"type": "noul", "noul": 0.72},
+                    "subgoal_achieved": {"type": "noul", "noul": 0.10},
+                    "state_changed": {"type": "noul", "noul": 0.10},
+                    "verdict": {"type": "choice", "choice": "FAIL", "probabilities": {"FAIL": 0.90}},
+                }
+            }
+        )
+
+    v_occ = AsyncSys1Verifier(cfg, transport_fn=occ_transport).verify_subgoal_sync(req)
+    assert v_occ.status == "abstained"
+    assert v_occ.directive == "continue"
+    assert v_occ.silent_finish is False
+
+    # 4. Divergence -> constrained_recheck over ORIGINAL candidates ONLY at low reasoning effort!
+    def diverge_transport(url, headers, payload, timeout_s):
+        return 200, {}, json.dumps(
+            {
+                "answers": {
+                    "is_occluded": {"type": "noul", "noul": 0.05},
+                    "subgoal_achieved": {"type": "noul", "noul": 0.12},
+                    "state_changed": {"type": "noul", "noul": 0.10},
+                    "verdict": {"type": "choice", "choice": "FAIL", "probabilities": {"FAIL": 0.92}},
+                }
+            }
+        )
+
+    v_div = AsyncSys1Verifier(cfg, transport_fn=diverge_transport).verify_subgoal_sync(req)
+    assert v_div.status == "diverge"
+    assert v_div.directive == "constrained_recheck"
+    assert v_div.restricted_recheck_candidates == cands
+    assert v_div.recheck_reasoning_effort == "low"
+    assert v_div.silent_finish is False
+
+    # 5. Forbidden motor keys in response -> rejected as invalid, NEVER hard veto
+    def bad_keys_transport(url, headers, payload, timeout_s):
+        return 200, {}, json.dumps({"answers": {"verdict": {"choice": "PASS"}}, "tcp_pose": [0, 0, 0]})
+
+    v_inv = AsyncSys1Verifier(cfg, transport_fn=bad_keys_transport).verify_subgoal_sync(req)
+    assert v_inv.status == "invalid"
+    assert v_inv.directive == "continue"
+
+    verifier.close()
+
+
+def test_jev_fallback_to_klink_luna():
+    calls = []
+
+    def fallback_transport(url, headers, payload, timeout_s):
+        calls.append(url)
+        if "18769" in url:
+            return 502, {}, json.dumps({"error": "bridge_down"})
+        return 200, {}, json.dumps(
+            {
+                "output_text": json.dumps({"verdict": "PASS", "confidence": 0.92, "p_occluded": 0.05, "reason": "held"}),
+                "usage": {"input_tokens": 100, "output_tokens": 20},
+            }
+        )
+
+    cfg = Sys1Config(backend="jev", fallback_backend="luna", enable_silent_finish=True)
+    verifier = AsyncSys1Verifier(cfg, transport_fn=fallback_transport)
+    req = SubgoalVerifyRequest(
+        req_id="fb1", turn_id=1, step_id="s1", generation=1, frame_id=1, mono_ts=1.0,
+        subgoal="grasp cube", metrics={"holding_now": True},
+    )
+    verdict = verifier.verify_subgoal_sync(req)
+    assert len(calls) == 2
+    assert "klink.internal" in calls[1]
+    assert verdict.backend_used == "luna"
+    assert verdict.status == "pass"
+    assert verdict.silent_finish is True
+    verifier.close()
+
+
+def test_pre_action_batch_corroboration_same_frame_and_orig_coords():
+    img = _textured_rgb(h=240, w=320, seed=7)
+    comp = build_target_detail_composite(img, [("pick", (55.0, 50.0)), ("place", (220.0, 150.0))])
+    assert comp is not None
+    assert comp.coord_frame == "original_image"
+    assert comp.orig_size_wh == (320, 240)
+    assert len(comp.crops_meta) == 2
+    assert comp.crops_meta[0]["orig_uv"] == [55.0, 50.0]
+
+    seen_payloads = []
+
+    def batch_transport(url, headers, payload, timeout_s):
+        seen_payloads.append(payload)
+        assert "full_frame" in payload["assets"]
+        assert "target_detail" in payload["assets"]
+        assert payload["state"]["coordinate_frame"] == "original_image"
+        return 200, {}, json.dumps(
+            {
+                "answers": {
+                    "is_occluded": {"type": "noul", "noul": 0.04},
+                    "batch_corroborated": {"type": "noul", "noul": 0.92},
+                    "target_ok_pick": {"type": "noul", "noul": 0.94},
+                    "target_ok_place": {"type": "noul", "noul": 0.89},
+                }
+            }
+        )
+
+    cfg = Sys1Config(backend="jev", enable_pre_action_corroboration=True)
+    verifier = AsyncSys1Verifier(cfg, transport_fn=batch_transport)
+    env = FrameEnvelope(frame_id=5, mono_ts=2.0, turn_id=1, generation=1, rgb_by_cam={"head": img})
+    req = BatchCorroborateRequest(
+        req_id="b1",
+        turn_id=1,
+        generation=1,
+        frame=env,
+        targets=(
+            TargetPlanItem("pick", "red block", "head", (55.0, 50.0)),
+            TargetPlanItem("place", "green plate", "head", (220.0, 150.0)),
+        ),
+        task_instruction="put red block on green plate",
+    )
+    v = verifier.corroborate_plan_batch_sync(req)
+    assert len(seen_payloads) == 1
+    assert v.status == "pass"
+    assert v.directive == "continue"
+    assert v.per_target_results["pick"]["coord_frame"] == "original_image"
+    assert v.per_target_results["place"]["orig_uv"] == [220.0, 150.0]
+    verifier.close()
+
+
+def test_same_timestamp_heartbeat_isolation_and_stale_discard():
+    tracker = SameTimestampFrameTracker()
+    f1 = FrameEnvelope(frame_id=10, mono_ts=1.0, turn_id=1, cell_id="c1", generation=1, is_heartbeat=False)
+    f2 = FrameEnvelope(frame_id=11, mono_ts=1.2, turn_id=1, cell_id="c1", generation=1, is_heartbeat=False)
+    hb = FrameEnvelope(frame_id=12, mono_ts=1.4, turn_id=1, cell_id="c1", generation=1, is_heartbeat=True)
+
+    assert tracker.ingest(f1, role="pre_action") is True
+    assert tracker.ingest(f2, role="post_action") is True
+    assert tracker.ingest(hb, role="obs") is True
+
+    # Heartbeat MUST NEVER overwrite real pre/post action frames!
+    before, after = tracker.get_before_after_pair("c1")
+    assert before is f1 and after is f2
+    assert tracker.latest_real is f2
+    assert tracker.latest_heartbeat is hb
+
+    # Generation advance immediately marks older in-flight responses stale
+    def slow_transport(url, headers, payload, timeout_s):
+        tracker_ref.advance_generation(2, turn_id=2)
+        return 200, {}, json.dumps({"answers": {"is_occluded": {"noul": 0.0}, "subgoal_achieved": {"noul": 0.99}, "state_changed": {"noul": 0.99}, "verdict": {"choice": "PASS", "probabilities": {"PASS": 0.99}}}})
+
+    cfg = Sys1Config(backend="jev", enable_silent_finish=True)
+    verifier = AsyncSys1Verifier(cfg, transport_fn=slow_transport)
+    tracker_ref = verifier.frames
+    req = SubgoalVerifyRequest(req_id="stale1", turn_id=1, step_id="s1", generation=1, frame_id=11, mono_ts=1.2, subgoal="grasp")
+    v = verifier.verify_subgoal_sync(req)
+    assert v.stale_discarded is True
+    assert v.silent_finish is False
+    assert v.directive == "continue"
+    verifier.close()
+
+
+def test_object_agnostic_stall_guard():
+    guard = ObjectAgnosticStallGuard(max_streak=3, visual_l1_eps=0.015, tcp_delta_eps_m=0.01)
+    img1 = _textured_rgb(seed=10)
+    img_changed = _textured_rgb(seed=99)
+
+    assert guard.observe(FrameEnvelope(frame_id=1, mono_ts=1.0, rgb_by_cam={"head": img1}, fk_state={"tcp_xyz": [0.1, 0.2, 0.3], "gripper": 0.8}), subgoal_signature="pick").stalled is False
+    # Heartbeats are ignored and do not increment streak
+    assert guard.observe(FrameEnvelope(frame_id=2, mono_ts=1.1, rgb_by_cam={"head": img1}, is_heartbeat=True)).streak == 0
+    assert guard.observe(FrameEnvelope(frame_id=3, mono_ts=2.0, rgb_by_cam={"head": img1}, fk_state={"tcp_xyz": [0.1, 0.2, 0.3], "gripper": 0.8}), subgoal_signature="pick").streak == 1
+    assert guard.observe(FrameEnvelope(frame_id=4, mono_ts=3.0, rgb_by_cam={"head": img1}, fk_state={"tcp_xyz": [0.1, 0.2, 0.3], "gripper": 0.8}), subgoal_signature="pick").streak == 2
+    sv = guard.observe(FrameEnvelope(frame_id=5, mono_ts=4.0, rgb_by_cam={"head": img1}, fk_state={"tcp_xyz": [0.1, 0.2, 0.3], "gripper": 0.8}), subgoal_signature="pick")
+    assert sv.stalled is True and sv.streak == 3
+
+    # Real progress resets streak
+    sv_reset = guard.observe(FrameEnvelope(frame_id=6, mono_ts=5.0, rgb_by_cam={"head": img_changed}, fk_state={"tcp_xyz": [0.25, 0.2, 0.3], "gripper": 0.2}), subgoal_signature="place")
+    assert sv_reset.stalled is False and sv_reset.streak == 0
+
+
+def test_frame_validity_gate_d07_d08_d09_d10_and_motion_preempt():
+    gate = FrameValidityGate()
+    base = _textured_rgb(h=240, w=320, seed=42)
+    assert gate.check("head", base, tcp_xyz=[0.0, 0.0, 0.5]).valid is True
+
+    # D08 blackout
+    black = np.zeros_like(base)
+    r_d08 = gate.check("head", black, tcp_xyz=[0.0, 0.0, 0.5])
+    assert r_d08.valid is False and r_d08.blackout_or_low_var is True
+
+    # D09 global exposure jump (brightened uniformly while edge structure preserved)
+    bright = np.clip(base.astype(np.int32) + 55, 0, 255).astype(np.uint8)
+    r_d09 = gate.check("head", bright, tcp_xyz=[0.0, 0.0, 0.5])
+    assert r_d09.valid is False and r_d09.exposure_jump is True
+
+    # D10/D11 frozen frame while TCP moved > 10mm
+    r_d10 = gate.check("head", base.copy(), tcp_xyz=[0.05, 0.0, 0.5])
+    assert r_d10.valid is False and r_d10.frozen_frame is True
+
+    # D07 viewpoint shift (completely scrambled background structure)
+    shifted = np.flip(np.rot90(_textured_rgb(h=240, w=320, seed=123), 2), axis=1)
+    r_d07 = gate.check("head", shifted, tcp_xyz=[0.0, 0.0, 0.5])
+    assert r_d07.valid is False and r_d07.viewpoint_shift is True and r_d07.needs_recalibration is True
+
+    # Mid-motion target move emits pure-RGB PreemptSignal (and respects commit_lock!)
+    # Top-down camera at z=1.0 looking straight down at z=0.0
+    pose_gl = np.eye(4)
+    pose_gl[:3, 3] = [0.0, 0.0, 1.0]
+    cam = Camera("head", focal=320.0, pose=pose_gl, width=320, height=240)
+
+    def _scene_with_target(tx: int, ty: int) -> np.ndarray:
+        im = np.full((240, 320, 3), 135, dtype=np.uint8)
+        # Static tabletop border & room background (realistic scene variance)
+        im[:35, :] = (65, 70, 80)
+        im[210:, :] = (90, 85, 75)
+        cv2.rectangle(im, (15, 50), (60, 110), (70, 120, 170), -1)
+        cv2.rectangle(im, (tx - 12, ty - 12), (tx + 12, ty + 12), (220, 40, 40), -1)
+        cv2.circle(im, (tx, ty), 6, (250, 240, 50), -1)
+        return im
+
+    img0 = _scene_with_target(160, 120)
+    # Shift target +20px in x -> ~62.5mm at z=0 from 1m away with f=320
+    img1 = _scene_with_target(180, 120)
+
+    mon = PureRGBMotionMonitor(move_thresh_m=0.025)
+    assert mon.start_tracking(anchor_id="obj1", cam="head", rgb=img0, target_xyz=(0.0, 0.0, 0.0), ref_uv=(160.0, 120.0), plane_z=0.0)
+
+    env_moved = FrameEnvelope(frame_id=2, mono_ts=1.1, generation=1, rgb_by_cam={"head": img1}, camera_calib={"head": cam}, fk_state={"tcp_xyz": [0.0, 0.0, 0.6]})
+    # Under commit_lock -> suppressed!
+    _, sig_locked = mon.process_frame(env_moved, commit_locked=True)
+    assert sig_locked is None
+
+    # Reset & re-check without commit_lock -> fires PreemptSignal!
+    mon.start_tracking(anchor_id="obj1", cam="head", rgb=img0, target_xyz=(0.0, 0.0, 0.0), ref_uv=(160.0, 120.0), plane_z=0.0)
+    rep, sig = mon.process_frame(env_moved, commit_locked=False)
+    assert rep.valid is True
+    assert sig is not None
+    assert sig.kind == "target_moved"
+    assert sig.obstacle_provenance == "pure_rgb_triangulation"
+    assert sig.displacement_m >= 0.05
+
+    # Reject non-pure-RGB provenance
+    with pytest.raises(ValueError):
+        PreemptSignal(event_id="bad", kind="sudden_obstacle", arm="single", frame_id=1, mono_ts=0.0, generation=1, obstacle_provenance="sim_gt_bbox")

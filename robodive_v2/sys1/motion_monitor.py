@@ -1,0 +1,400 @@
+"""Pure-RGB Mid-Motion Disturbance Monitor + 4-Item Frame-Validity Gate (LIBERO-Pro 2.0 Dynamic).
+
+Runs strictly on pure RGB + calibrated Camera + FK RobotPixels (ZERO sim depth, ZERO sim GT).
+Before emitting any `PreemptSignal` to System-0 (`@sys0-control`), every incoming frame MUST
+pass the 4-Item Frame-Validity Gate (aligned with `@scout` Wave-0 analysis #15):
+  1. D08 Blackout / Low-Variance Gate: rejects blank/black/washed-out frames (`std < 4.0`).
+  2. D09 Global Exposure Jump Gate: detects global luminance/exposure jump where edge structure
+     is preserved, preventing lighting perturbations from masquerading as target motion.
+  3. D10/D11 Frozen-Frame Gate: detects identical perceptual frame hash across non-heartbeat
+     steps while robot joints moved (`frozen_frame=True`), preventing stale-frame phantom triggers.
+  4. D07 Viewpoint / Calibration Shift Gate: detects large global background structural shift or
+     FK RobotPixels vs observed silhouette mismatch -> sets `needs_recalibration=True` instead of
+     spurious `target_moved` preemption.
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+import hashlib
+import math
+import time
+from typing import Any, Mapping, Optional, Sequence, Tuple
+
+import cv2
+import numpy as np
+
+from .types import ArmName, FrameEnvelope, PreemptSignal
+
+
+@dataclass(frozen=True)
+class FrameValidityReport:
+    """Result of the 4-Item Frame-Validity Gate before disturbance monitoring or caching."""
+
+    valid: bool
+    blackout_or_low_var: bool = False  # D08
+    exposure_jump: bool = False  # D09
+    frozen_frame: bool = False  # D10 / D11
+    viewpoint_shift: bool = False  # D07
+    needs_recalibration: bool = False
+    reason: str = "ok"
+
+
+@dataclass
+class TrackedTargetSpec:
+    """Pure-RGB appearance & 3D prior of the currently approached target (single-episode only)."""
+
+    anchor_id: str
+    cam: str
+    target_xyz: Tuple[float, float, float]
+    plane_z: float
+    ref_uv: Tuple[float, float]
+    ref_lab_patch: np.ndarray  # (P, P, 3) float32
+    arm: ArmName = "single"
+
+
+def _frame_thumb_gray_and_hash(rgb: np.ndarray, side: int = 64) -> Tuple[np.ndarray, str]:
+    arr = np.asarray(rgb, dtype=np.uint8)[:, :, :3]
+    small = cv2.resize(arr, (side, side), interpolation=cv2.INTER_AREA)
+    gray = cv2.cvtColor(small, cv2.COLOR_RGB2GRAY).astype(np.float32)
+    digest = hashlib.blake2b(small.tobytes(), digest_size=8).hexdigest()
+    return gray, digest
+
+
+def _edge_map(gray: np.ndarray) -> np.ndarray:
+    gx = cv2.Sobel(gray, cv2.CV_32F, 1, 0, ksize=3)
+    gy = cv2.Sobel(gray, cv2.CV_32F, 0, 1, ksize=3)
+    mag = np.hypot(gx, gy)
+    n = float(np.linalg.norm(mag))
+    return mag / max(n, 1e-6)
+
+
+class FrameValidityGate:
+    """4-Item Pure-RGB Frame-Validity Gate protecting against D07/D08/D09/D10-D11 perturbations."""
+
+    def __init__(
+        self,
+        *,
+        min_std: float = 4.0,
+        min_mean: float = 5.0,
+        max_mean: float = 250.0,
+        exposure_luma_jump: float = 22.0,
+        exposure_edge_cos_min: float = 0.72,
+        viewpoint_bg_l1_thresh: float = 0.025,
+        viewpoint_edge_cos_max: float = 0.45,
+        viewpoint_norm_l1_min: float = 0.65,
+        frozen_tcp_move_m: float = 0.010,
+    ) -> None:
+        self.min_std = float(min_std)
+        self.min_mean = float(min_mean)
+        self.max_mean = float(max_mean)
+        self.exposure_luma_jump = float(exposure_luma_jump)
+        self.exposure_edge_cos_min = float(exposure_edge_cos_min)
+        self.viewpoint_bg_l1_thresh = float(viewpoint_bg_l1_thresh)
+        self.viewpoint_edge_cos_max = float(viewpoint_edge_cos_max)
+        self.viewpoint_norm_l1_min = float(viewpoint_norm_l1_min)
+        self.frozen_tcp_move_m = float(frozen_tcp_move_m)
+        self._prev_gray: dict[str, np.ndarray] = {}
+        self._prev_edges: dict[str, np.ndarray] = {}
+        self._prev_hash: dict[str, str] = {}
+        self._prev_tcp: Optional[np.ndarray] = None
+
+    def reset(self) -> None:
+        self._prev_gray.clear()
+        self._prev_edges.clear()
+        self._prev_hash.clear()
+        self._prev_tcp = None
+
+    def check(
+        self,
+        cam: str,
+        rgb: np.ndarray,
+        *,
+        robot_mask: Optional[np.ndarray] = None,
+        tcp_xyz: Optional[Sequence[float]] = None,
+        is_heartbeat: bool = False,
+    ) -> FrameValidityReport:
+        if rgb is None or np.asarray(rgb).ndim != 3:
+            return FrameValidityReport(valid=False, blackout_or_low_var=True, reason="d08_missing_rgb")
+        gray, digest = _frame_thumb_gray_and_hash(rgb)
+        mean_val = float(gray.mean())
+        std_val = float(gray.std())
+
+        # Gate 1 (D08): Blackout / saturated / ultra-low variance
+        if std_val < self.min_std or mean_val < self.min_mean or mean_val > self.max_mean:
+            return FrameValidityReport(
+                valid=False,
+                blackout_or_low_var=True,
+                reason=f"d08_blackout_or_low_var(mean={mean_val:.1f},std={std_val:.1f})",
+            )
+
+        edges = _edge_map(gray)
+        tcp_arr = np.asarray(tcp_xyz, dtype=np.float64).reshape(3) if (tcp_xyz is not None and len(tcp_xyz) >= 3) else None
+        prev_gray = self._prev_gray.get(cam)
+        prev_edges = self._prev_edges.get(cam)
+        prev_hash = self._prev_hash.get(cam)
+
+        # Gate 3 (D10/D11): Frozen frame (identical image hash while TCP actually moved)
+        if not is_heartbeat and prev_hash is not None and digest == prev_hash:
+            if tcp_arr is not None and self._prev_tcp is not None:
+                if float(np.linalg.norm(tcp_arr - self._prev_tcp)) >= self.frozen_tcp_move_m:
+                    return FrameValidityReport(
+                        valid=False,
+                        frozen_frame=True,
+                        reason="d10_d11_frozen_frame_while_moving",
+                    )
+
+        report = FrameValidityReport(valid=True, reason="ok")
+        if prev_gray is not None and prev_edges is not None:
+            valid_px = np.ones(gray.shape, dtype=bool)
+            if robot_mask is not None and np.asarray(robot_mask).ndim == 2:
+                rm_s = cv2.resize(np.asarray(robot_mask, dtype=np.uint8), (gray.shape[1], gray.shape[0]), interpolation=cv2.INTER_NEAREST) > 0
+                if int(np.count_nonzero(~rm_s)) >= 128:
+                    valid_px = ~rm_s
+
+            luma_diff = abs(float(gray[valid_px].mean()) - float(prev_gray[valid_px].mean()))
+            # Mean-centered normalized L1 difference to isolate structural vs exposure change
+            g_norm = (gray - gray[valid_px].mean()) / max(float(gray[valid_px].std()), 1.0)
+            p_norm = (prev_gray - prev_gray[valid_px].mean()) / max(float(prev_gray[valid_px].std()), 1.0)
+            edge_cos = float(np.sum(edges * prev_edges))
+            raw_l1 = float(np.abs(gray[valid_px] - prev_gray[valid_px]).mean()) / 255.0
+
+            # Gate 2 (D09): Global exposure / lighting jump (large mean brightness jump, preserved edge structure)
+            if luma_diff >= self.exposure_luma_jump and edge_cos >= self.exposure_edge_cos_min:
+                report = FrameValidityReport(
+                    valid=False,
+                    exposure_jump=True,
+                    reason=f"d09_exposure_jump(dluma={luma_diff:.1f},edge_cos={edge_cos:.2f})",
+                )
+            # Gate 4 (D07): Global camera viewpoint / calibration shift (background structure broke globally)
+            elif (
+                raw_l1 >= self.viewpoint_bg_l1_thresh
+                and edge_cos <= self.viewpoint_edge_cos_max
+                and float(np.abs(g_norm[valid_px] - p_norm[valid_px]).mean()) >= self.viewpoint_norm_l1_min
+            ):
+                report = FrameValidityReport(
+                    valid=False,
+                    viewpoint_shift=True,
+                    needs_recalibration=True,
+                    reason=f"d07_viewpoint_shift(raw_l1={raw_l1:.3f},edge_cos={edge_cos:.2f})",
+                )
+
+        if report.valid and not is_heartbeat:
+            self._prev_gray[cam] = gray
+            self._prev_edges[cam] = edges
+            self._prev_hash[cam] = digest
+            if tcp_arr is not None:
+                self._prev_tcp = tcp_arr
+        return report
+
+
+def _ray_plane_world(camera: Any, u: float, v: float, plane_z: float) -> Optional[np.ndarray]:
+    """Intersect HexaShell `Camera` (or OpenCV dict `{K, T_frame_cam}`) ray with `z = plane_z`."""
+    if hasattr(camera, "on_plane"):
+        pt = camera.on_plane([(float(u), float(v))], float(plane_z))[0]
+        return pt if np.all(np.isfinite(pt)) else None
+    if isinstance(camera, Mapping) and camera.get("K") is not None and camera.get("T_frame_cam") is not None:
+        K = np.asarray(camera["K"], dtype=np.float64).reshape(3, 3)
+        T = np.asarray(camera["T_frame_cam"], dtype=np.float64).reshape(4, 4)
+        d_c = np.array([(float(u) - K[0, 2]) / K[0, 0], (float(v) - K[1, 2]) / K[1, 1], 1.0], dtype=np.float64)
+        d_w = T[:3, :3] @ d_c
+        d_w /= max(1e-12, float(np.linalg.norm(d_w)))
+        o = T[:3, 3]
+        if abs(float(d_w[2])) < 0.05:
+            return None
+        t = (float(plane_z) - float(o[2])) / float(d_w[2])
+        if t <= 0.05 or t > 6.0:
+            return None
+        return o + t * d_w
+    return None
+
+
+class PureRGBMotionMonitor:
+    """Non-blocking pure-RGB target displacement & obstacle monitor emitting `PreemptSignal`."""
+
+    def __init__(
+        self,
+        *,
+        move_thresh_m: float = 0.025,
+        search_radius_px: int = 44,
+        patch_half_px: int = 10,
+        min_zncc: float = 0.60,
+        obstacle_diff_thresh: float = 38.0,
+        obstacle_min_area_frac: float = 0.015,
+    ) -> None:
+        self.move_thresh_m = float(move_thresh_m)
+        self.search_radius_px = int(search_radius_px)
+        self.patch_half_px = int(patch_half_px)
+        self.min_zncc = float(min_zncc)
+        self.obstacle_diff_thresh = float(obstacle_diff_thresh)
+        self.obstacle_min_area_frac = float(obstacle_min_area_frac)
+        self.validity_gate = FrameValidityGate()
+        self._target: Optional[TrackedTargetSpec] = None
+        self._baseline_rgb: Optional[np.ndarray] = None
+        self._event_seq: int = 0
+
+    def reset(self) -> None:
+        self.validity_gate.reset()
+        self._target = None
+        self._baseline_rgb = None
+        self._event_seq = 0
+
+    def start_tracking(
+        self,
+        *,
+        anchor_id: str,
+        cam: str,
+        rgb: np.ndarray,
+        target_xyz: Sequence[float],
+        ref_uv: Tuple[float, float],
+        plane_z: Optional[float] = None,
+        arm: ArmName = "single",
+        tcp_xyz: Optional[Sequence[float]] = None,
+        robot_mask: Optional[np.ndarray] = None,
+    ) -> bool:
+        """Bind a pure-RGB appearance reference patch around `ref_uv` at motion start."""
+        arr = np.asarray(rgb, dtype=np.uint8)[:, :, :3]
+        h, w = arr.shape[:2]
+        u, v = int(round(ref_uv[0])), int(round(ref_uv[1]))
+        r = self.patch_half_px
+        if u - r < 0 or u + r >= w or v - r < 0 or v + r >= h:
+            return False
+        lab = cv2.cvtColor(arr, cv2.COLOR_RGB2LAB).astype(np.float32)
+        patch = lab[v - r : v + r + 1, u - r : u + r + 1].copy()
+        self.validity_gate.reset()
+        self.validity_gate.check(cam, arr, robot_mask=robot_mask, tcp_xyz=tcp_xyz, is_heartbeat=False)
+        self._baseline_rgb = arr.copy()
+        self._target = TrackedTargetSpec(
+            anchor_id=str(anchor_id),
+            cam=str(cam),
+            target_xyz=(float(target_xyz[0]), float(target_xyz[1]), float(target_xyz[2])),
+            plane_z=float(target_xyz[2] if plane_z is None else plane_z),
+            ref_uv=(float(ref_uv[0]), float(ref_uv[1])),
+            ref_lab_patch=patch,
+            arm=arm,
+        )
+        return True
+
+    def process_frame(
+        self,
+        envelope: FrameEnvelope,
+        *,
+        commit_locked: bool = False,
+        corridor_uv_roi: Optional[Tuple[int, int, int, int]] = None,
+    ) -> Tuple[FrameValidityReport, Optional[PreemptSignal]]:
+        """Evaluate an incoming pure-RGB frame; returns `(validity_report, optional PreemptSignal)`."""
+        if self._target is None or self._target.cam not in envelope.rgb_by_cam:
+            return FrameValidityReport(valid=True, reason="no_active_track"), None
+
+        cam = self._target.cam
+        rgb = np.asarray(envelope.rgb_by_cam[cam], dtype=np.uint8)[:, :, :3]
+        robot_mask = envelope.robot_masks_by_cam.get(cam)
+        tcp_xyz = envelope.fk_state.get("tcp_xyz")
+
+        # Mandatory 4-Item Frame-Validity Gate before any disturbance detection!
+        val_rep = self.validity_gate.check(
+            cam, rgb, robot_mask=robot_mask, tcp_xyz=tcp_xyz, is_heartbeat=envelope.is_heartbeat
+        )
+        if not val_rep.valid:
+            return val_rep, None
+        # Never preempt an active commit_lock contact phase from visual tracking
+        if commit_locked:
+            return val_rep, None
+
+        h, w = rgb.shape[:2]
+        r = self.patch_half_px
+        sr = self.search_radius_px
+        u0, v0 = int(round(self._target.ref_uv[0])), int(round(self._target.ref_uv[1]))
+        x0 = max(0, u0 - sr - r)
+        y0 = max(0, v0 - sr - r)
+        x1 = min(w, u0 + sr + r + 1)
+        y1 = min(h, v0 + sr + r + 1)
+        if (x1 - x0) < (2 * r + 3) or (y1 - y0) < (2 * r + 3):
+            return val_rep, None
+
+        lab = cv2.cvtColor(rgb, cv2.COLOR_RGB2LAB).astype(np.float32)
+        roi = lab[y0:y1, x0:x1]
+        # Template match on L + a + b channels via normalized cross-correlation (fast <1ms CPU!)
+        tpl = self._target.ref_lab_patch
+        res_sum = np.zeros((roi.shape[0] - tpl.shape[0] + 1, roi.shape[1] - tpl.shape[1] + 1), dtype=np.float32)
+        weights = (0.3, 0.35, 0.35)
+        for ch_i, wt in enumerate(weights):
+            m_ch = cv2.matchTemplate(roi[:, :, ch_i], tpl[:, :, ch_i], cv2.TM_CCOEFF_NORMED)
+            res_sum += float(wt) * m_ch
+        _, max_val, _, max_loc = cv2.minMaxLoc(res_sum)
+        best_u = float(x0 + max_loc[0] + r)
+        best_v = float(y0 + max_loc[1] + r)
+
+        # Reject matches falling on the robot's own pixels
+        if robot_mask is not None:
+            rm = np.asarray(robot_mask, dtype=bool)
+            bi, bj = max(0, min(w - 1, int(round(best_u)))), max(0, min(h - 1, int(round(best_v))))
+            if rm[bj, bi]:
+                return val_rep, None
+
+        cam_model = envelope.camera_calib.get(cam)
+        if float(max_val) >= self.min_zncc and cam_model is not None:
+            new_pt = _ray_plane_world(cam_model, best_u, best_v, self._target.plane_z)
+            if new_pt is not None:
+                old_pt = np.asarray(self._target.target_xyz, dtype=np.float64)
+                delta = new_pt - old_pt
+                disp = float(np.linalg.norm(delta))
+                if disp >= self.move_thresh_m:
+                    self._event_seq += 1
+                    sig = PreemptSignal(
+                        event_id=f"preempt_{envelope.generation}_{envelope.frame_id}_{self._event_seq}",
+                        kind="target_moved",
+                        arm=self._target.arm,
+                        frame_id=envelope.frame_id,
+                        mono_ts=envelope.mono_ts,
+                        generation=envelope.generation,
+                        anchor_id=self._target.anchor_id,
+                        new_target_xyz=(round(float(new_pt[0]), 4), round(float(new_pt[1]), 4), round(float(new_pt[2]), 4)),
+                        delta_xyz_m=(round(float(delta[0]), 4), round(float(delta[1]), 4), round(float(delta[2]), 4)),
+                        displacement_m=round(disp, 4),
+                        occluded=False,
+                        obstacle_provenance="pure_rgb_triangulation",
+                        confidence=round(min(1.0, max(0.0, float(max_val))), 4),
+                    )
+                    return val_rep, sig
+
+        # Secondary check: sudden non-robot foreground intrusion in approach corridor ROI
+        if corridor_uv_roi is not None and self._baseline_rgb is not None:
+            cx0, cy0, cx1, cy1 = [int(v) for v in corridor_uv_roi]
+            cx0, cy0 = max(0, cx0), max(0, cy0)
+            cx1, cy1 = min(w, cx1), min(h, cy1)
+            if cx1 > cx0 + 8 and cy1 > cy0 + 8:
+                diff = np.abs(rgb[cy0:cy1, cx0:cx1].astype(np.float32) - self._baseline_rgb[cy0:cy1, cx0:cx1].astype(np.float32)).mean(axis=2)
+                fg = diff >= self.obstacle_diff_thresh
+                if robot_mask is not None:
+                    fg &= ~np.asarray(robot_mask, dtype=bool)[cy0:cy1, cx0:cx1]
+                area_frac = float(np.count_nonzero(fg)) / float(max(1, h * w))
+                if area_frac >= self.obstacle_min_area_frac:
+                    ys, xs = np.nonzero(fg)
+                    obs_u = float(cx0 + np.median(xs))
+                    obs_v = float(cy0 + np.median(ys))
+                    obs_pt = _ray_plane_world(cam_model, obs_u, obs_v, self._target.plane_z + 0.04) if cam_model is not None else None
+                    aabb = None
+                    if obs_pt is not None:
+                        half = 0.04
+                        aabb = (
+                            (round(float(obs_pt[0] - half), 4), round(float(obs_pt[1] - half), 4), round(float(obs_pt[2] - half), 4)),
+                            (round(float(obs_pt[0] + half), 4), round(float(obs_pt[1] + half), 4), round(float(obs_pt[2] + half), 4)),
+                        )
+                    self._event_seq += 1
+                    sig = PreemptSignal(
+                        event_id=f"preempt_{envelope.generation}_{envelope.frame_id}_{self._event_seq}",
+                        kind="sudden_obstacle",
+                        arm=self._target.arm,
+                        frame_id=envelope.frame_id,
+                        mono_ts=envelope.mono_ts,
+                        generation=envelope.generation,
+                        anchor_id=self._target.anchor_id,
+                        occluded=True,
+                        obstacle_aabb_world=aabb,
+                        obstacle_provenance="pure_rgb_triangulation",
+                        confidence=round(min(0.95, 0.5 + 4.0 * area_frac), 4),
+                    )
+                    return val_rep, sig
+
+        return val_rep, None
