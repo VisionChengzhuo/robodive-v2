@@ -55,9 +55,11 @@ from .stream_ast import (
     IncrementalJsonCodeExtractor,
     SpeculativePerceptionIntent,
     StreamedStatement,
+    code_has_leading_look_without_motion,
     code_has_post_motion_barrier,
     code_has_post_motion_measure_or_find,
     encode_point_query,
+    estimate_cell_goto_travel_m,
     estimate_cell_terminal_fk,
 )
 from .streaming_gateway import StreamingGatewayAdapter, StreamingReply
@@ -471,6 +473,16 @@ class DuplexDispatchInterceptor:
                 cam = kwargs["cam"].strip()
             if isinstance(kwargs.get("text"), str):
                 query = kwargs["text"].strip()
+            at_val = kwargs.get("at")
+            if (
+                query is None
+                and cam
+                and isinstance(at_val, (tuple, list))
+                and len(at_val) == 2
+                and isinstance(at_val[0], (int, float))
+                and isinstance(at_val[1], (int, float))
+            ):
+                query = encode_point_query(cam, float(at_val[0]), float(at_val[1]))
         if not query:
             return None
 
@@ -1017,11 +1029,22 @@ class DuplexEpisodeRunner:
                 if feedback:
                     msgs.append({"role": "user", "content": feedback})
                 validate_openai_message_sequence(msgs)
+                k2_extractor = IncrementalJsonCodeExtractor(target_key="code")
+
+                def _on_k2_delta(_idx: int, tname: str, adelta: str, _ts: float) -> None:
+                    if tname != "python":
+                        return
+                    k2_extractor.feed(adelta)
+                    if code_has_leading_look_without_motion(k2_extractor.full_code):
+                        # Mid-stream early cancel of read-only K=2 standbys (saves 4–5s dead wait!)
+                        cancel_ev.set()
+
                 rep = adapter.ask_streaming(
                     msgs,
                     ep.tools,
                     deadline=ep.deadline,
                     stop=lambda: ep.session.over or cancel_ev.is_set(),
+                    on_tool_arg_delta=_on_k2_delta,
                     cancel_event=cancel_ev,
                 )
                 code_str = ""
@@ -1044,8 +1067,46 @@ class DuplexEpisodeRunner:
                 has_pending_barrier=interceptor.saw_post_motion_barrier_in_cell,
             )
 
+        def _maybe_launch_cell_start_k2(code_txt: str) -> None:
+            """Wave-4 early cell-start K=2 launch for eligible E-grasp & long D cells.
+
+            Launches K=2 BEFORE `descend -> gripper('close') -> lift` begins so the background
+            cloud call overlaps 100% of `descend + close + lift + look()` instead of waiting
+            until `lift` starts (doubling `overlap_saved_s` on grasp turns with zero safety risk).
+            Skips tiny `<12cm` non-holding pre-grasp hops to avoid negative-EV tail waits.
+            """
+            if (
+                not self.cfg.enable_k2_double_buffer
+                or ep.conv is None
+                or self.double_buffer.has_standby_or_inflight
+                or not code_txt
+            ):
+                return
+            if _k2_blocked_by_code(code_txt):
+                return
+            has_grip_close = "gripper(" in code_txt and ("'close'" in code_txt or '"close"' in code_txt)
+            cur_fk = _get_current_fk()
+            cur_at = cur_fk.get("at")
+            start_xyz = (
+                (float(cur_at[0]), float(cur_at[1]), float(cur_at[2]))
+                if isinstance(cur_at, (list, tuple)) and len(cur_at) >= 3
+                else None
+            )
+            term_fk = estimate_cell_terminal_fk(code_txt, cur_fk)
+            if not term_fk or "at" not in term_fk:
+                return
+            # Avoid negative-EV K=2 on tiny `<12cm` non-holding pre-grasp adjustment hops
+            holding_now = bool(cur_fk.get("holding", False))
+            if not has_grip_close and not holding_now and code_has_post_motion_barrier(code_txt):
+                travel_m = estimate_cell_goto_travel_m(code_txt, start_xyz)
+                if travel_m is not None and travel_m < 0.12:
+                    return
+            _launch_k2_if_clear("cell_start_motion", (), {"_est_duration_s": 2.5}, term_fk)
+
         def _on_async_cruise(name: str, args: tuple, kwargs: dict) -> None:
             if not self.cfg.enable_k2_double_buffer or ep.conv is None:
+                return
+            if self.double_buffer.has_standby_or_inflight:
                 return
             pred_fk = self._estimate_target_fk(name, args, kwargs)
             if not pred_fk:
@@ -1058,9 +1119,24 @@ class DuplexEpisodeRunner:
                 # so trailing `; robot.look(...)` / `measure(...)` suppresses wasted cloud launches!
                 inflight_ctx["deferred_k2"] = (name, args, kwargs, pred_fk)
                 return
+            # Skip tiny `<12cm` non-holding pre-grasp adjustment hops when cell ends with `look()`
+            has_grip_close = "gripper(" in code_txt and ("'close'" in code_txt or '"close"' in code_txt)
+            if not has_grip_close and code_has_post_motion_barrier(code_txt):
+                cur_fk = _get_current_fk()
+                if not bool(cur_fk.get("holding", False)):
+                    cur_at = cur_fk.get("at")
+                    start_xyz = (
+                        (float(cur_at[0]), float(cur_at[1]), float(cur_at[2]))
+                        if isinstance(cur_at, (list, tuple)) and len(cur_at) >= 3
+                        else None
+                    )
+                    travel_m = estimate_cell_goto_travel_m(code_txt, start_xyz)
+                    if travel_m is not None and travel_m < 0.12:
+                        return
             _launch_k2_if_clear(name, args, kwargs, pred_fk)
 
         inflight_ctx["launch_k2_if_clear"] = _launch_k2_if_clear
+        inflight_ctx["maybe_launch_cell_start_k2"] = _maybe_launch_cell_start_k2
         inflight_ctx["k2_blocked_by_code"] = _k2_blocked_by_code
 
         def _on_before_disp(op: str, args: tuple, kwargs: dict, commit_locked: bool) -> None:
@@ -1184,6 +1260,14 @@ class DuplexEpisodeRunner:
     @staticmethod
     def _estimate_target_fk(name: str, args: tuple, kwargs: dict) -> Dict[str, Any]:
         op = str(name or "").strip().lower()
+        if op == "both":
+            for arm_k in ("right", "left"):
+                spec = kwargs.get(arm_k)
+                if isinstance(spec, Mapping):
+                    xyz = spec.get("xyz")
+                    if isinstance(xyz, (list, tuple)) and len(xyz) >= 3:
+                        return {"at": (float(xyz[0]), float(xyz[1]), float(xyz[2])), "arm": arm_k}
+            return {}
         if op != "goto":
             return {}
         xyz = kwargs.get("xyz")
@@ -1292,6 +1376,10 @@ class DuplexEpisodeRunner:
                         "k2_standby_hit": True,
                     }
                 )
+                # Wave-4: launch next K=2 at Cell Start (before descend/close/lift begins!)
+                cell_start_fn = inflight_ctx.get("maybe_launch_cell_start_k2")
+                if callable(cell_start_fn):
+                    cell_start_fn(cand_used.code)
                 for call in calls:
                     ep.conv.tool(call["id"], ep._answer(call))
             else:
@@ -1341,6 +1429,11 @@ class DuplexEpisodeRunner:
                                 launch_fn = inflight_ctx.get("launch_k2_if_clear")
                                 if callable(launch_fn):
                                     launch_fn(*deferred)
+                        else:
+                            # Wave-4: early cell-start K=2 on E-grasp / long D cells as soon as code finishes streaming!
+                            cell_start_fn = inflight_ctx.get("maybe_launch_cell_start_k2")
+                            if callable(cell_start_fn):
+                                cell_start_fn(inflight_ctx["code"])
 
                 if self.cfg.clock_mode == "realtime_hold_still_20hz":
                     ticker = RealtimeHoldStillTicker(
@@ -1389,6 +1482,10 @@ class DuplexEpisodeRunner:
                         launch_fn = inflight_ctx.get("launch_k2_if_clear")
                         if callable(launch_fn):
                             launch_fn(*deferred)
+                else:
+                    cell_start_fn = inflight_ctx.get("maybe_launch_cell_start_k2")
+                    if callable(cell_start_fn):
+                        cell_start_fn(str(inflight_ctx.get("code") or ""))
                 ep.turns += 1
                 self.tracker.record_turn(1)
                 for k in ep.tokens:

@@ -278,7 +278,11 @@ class PerceptionToDuplexBridge:
                 t0 = time.monotonic()
                 with dispatch_lock:
                     if req.op_kind == "find":
-                        val = raw_dispatch("find", (req.cam, req.query), {})
+                        pt = decode_point_query(req.query)
+                        if pt is not None:
+                            val = raw_dispatch("find", (pt[0],), {"at": pt[1]})
+                        else:
+                            val = raw_dispatch("find", (req.cam, req.query), {})
                     elif req.op_kind == "measure":
                         pt = decode_point_query(req.query)
                         if pt is not None:

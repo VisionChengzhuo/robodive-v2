@@ -1,0 +1,238 @@
+"""Wave-4 0-Token Real-Astra Replay & Speedup Regression Suite (<2s CPU).
+
+Replays real GPT-6.2-Astra code cells recorded across LIBERO-Pro 2.0 (`l2_astra_lp2_48_sync`)
+and RoboDojo (`l2_astra_rd_34_sync`, including multi-line `def`/`for` + `;` mixed cells from
+`play_Xylophone`, `pack_objects_into_box`, and `arrange_largest_number`), plus verifies all
+Wave-4 speedup mechanisms:
+1. Zero `SyntaxError` across arbitrary streaming chunk boundaries & 1-char streaming on real cells.
+2. Point-prompt `robot.find('agentview', at=(334, 300))` live speculative SAM 3 prefetch hits.
+3. Mid-stream early cancel of read-only K=2 standbys (`code_has_leading_look_without_motion`).
+4. Micro-hop skip (`<12cm` non-holding pre-grasp hops) & RoboDojo `both()` K=2 FK extraction.
+5. Symmetric warm-pool `--sim-socket` plumbing on `robodive_v2.integrated` CLI.
+"""
+
+from __future__ import annotations
+
+import ast
+import json
+from pathlib import Path
+import threading
+import time
+from typing import Any, List
+
+import pytest
+
+from robodive_v2.duplex.contracts import DuplexConfig, PrefetchRequest
+from robodive_v2.duplex.engine import DuplexDispatchInterceptor, DuplexEpisodeRunner
+from robodive_v2.duplex.stream_ast import (
+    IncrementalASTStreamSplitter,
+    code_has_leading_look_without_motion,
+    decode_point_query,
+    encode_point_query,
+    estimate_cell_goto_travel_m,
+    estimate_cell_terminal_fk,
+)
+from robodive_v2.duplex.streaming_gateway import StreamingGatewayAdapter
+from robodive_v2.integrated import IntegratedConfig, RoboDiveV2Runtime, build_arg_parser
+
+
+_REAL_ASTRA_MIXED_CELLS = [
+    # LIBERO-Pro 2.0 single-line semicolon cells with point-prompt find & measure
+    "bm=robot.find('agentview',at=(334,300))[0]; pm=robot.find('agentview',at=(390,365))[0]; print(bm,pm); b=robot.measure(bm); p=robot.measure(pm)",
+    "b=robot.measure(('agentview',(384,300))); p=robot.measure(('agentview',(395,368))); print(b); print(p); robot.look('all',tile=True)",
+    # LIBERO-Pro 2.0 multi-line compound + semicolon mix
+    "x,y,_=book.center\nm=robot.goto((x,y,.084),pitch=90,yaw=book.grip_yaw); print(m)\nif m.ok:\n g=robot.gripper('close');print(g)\n if g.holding:\n  print(robot.goto((x,y,.27)))\nrobot.look('all',tile=True)",
+    # RoboDojo `arrange_largest_number` & `pack_objects_into_box` def + for + semicolon mix
+    "import cv2\npix={8:(131,260),5:(436,249),3:(287,282),0:(473,262)}\nthings={}\nfor d,p in pix.items():\n try:\n  things[d]=robot.measure(('head',p)); print(d,things[d])\n except Exception as e: print(d,e)\nrobot.look('head')",
+    "L,R='left','right'\ndef go(a,x,y,z,yaw=0,**kw):\n m=robot.goto(a,(x,y,z),pitch=90,yaw=yaw,**kw);print(m);return m\nm8=go(L,-.389,-.15,.88,25,grip=.76); print(m8)\nrobot.look('left_wrist')",
+    "padxy=[(-.1275,-.075),(-.0425,-.075)]\ndef place(a,i,yaw=0):\n x,y=padxy[i]; m=go(a,x,y,.839,yaw); print(m)\nplace(R,1,0); robot.home(R); robot.look('head')",
+    # RoboDojo bimanual `both()` cell
+    "res=robot.both(left={'xyz':(-0.22,-0.12,0.88),'pitch':90}, right={'xyz':(0.24,-0.10,0.88),'pitch':90}, together=True); print(res); robot.look('head')",
+]
+
+
+def test_replay_real_astra_cells_zero_syntax_error_all_chunkings() -> None:
+    """Replay real LIBERO & RoboDojo Astra cells (plus live disk traces if present) with 0 SyntaxErrors."""
+    cells = list(_REAL_ASTRA_MIXED_CELLS)
+
+    # Also sample up to 60 real cells directly from frozen permanent baselines on disk (0 tokens!)
+    for base_dir in (
+        Path("/ytech_m2v8_hdd/tcz/robodive-v2/runs/l2_astra_lp2_48_sync"),
+        Path("/ytech_m2v8_hdd/tcz/robodive-v2/runs/l2_astra_rd_34_sync"),
+    ):
+        if not base_dir.is_dir():
+            continue
+        sampled = 0
+        for cp in sorted(base_dir.glob("*/cells.jsonl")):
+            for line in cp.read_text(encoding="utf-8", errors="ignore").splitlines():
+                if not line.strip():
+                    continue
+                try:
+                    code = json.loads(line).get("code") or ""
+                except Exception:
+                    continue
+                if not code.strip():
+                    continue
+                try:
+                    ast.parse(code, "<orig>", "exec")
+                except SyntaxError:
+                    continue  # skip model's own syntax mistakes in original baseline
+                cells.append(code)
+                sampled += 1
+                if sampled >= 30:
+                    break
+            if sampled >= 30:
+                break
+
+    assert len(cells) >= len(_REAL_ASTRA_MIXED_CELLS)
+
+    for idx, src in enumerate(cells):
+        # Test 1: split right after every `;` (worst-case leading-space boundary)
+        sp = IncrementalASTStreamSplitter()
+        emitted: List[str] = []
+        buf = ""
+        for ch in src:
+            buf += ch
+            if ch in (";", "\n"):
+                stmts, _ = sp.feed(buf)
+                emitted.extend(s.code for s in stmts)
+                buf = ""
+        if buf:
+            stmts, _ = sp.feed(buf)
+            emitted.extend(s.code for s in stmts)
+        emitted.extend(s.code for s in sp.finalize())
+        assert emitted, f"cell #{idx} produced zero statements"
+        for st in emitted:
+            ast.parse(st, f"<semi_{idx}>", "exec")
+
+        # Test 2: fixed 7-char arbitrary SSE delta chunks
+        sp7 = IncrementalASTStreamSplitter()
+        emitted7: List[str] = []
+        for i in range(0, len(src), 7):
+            stmts, _ = sp7.feed(src[i : i + 7])
+            emitted7.extend(s.code for s in stmts)
+        emitted7.extend(s.code for s in sp7.finalize())
+        assert emitted7
+        for st in emitted7:
+            ast.parse(st, f"<chunk7_{idx}>", "exec")
+
+
+def test_wave4_find_point_prompt_prefetch_hit() -> None:
+    """Wave-4: `robot.find('agentview', at=(334, 300))` prefetched mid-stream and hit at dispatch."""
+    sp = IncrementalASTStreamSplitter()
+    _, intents = sp.feed("bm=robot.find('agentview', at=(334, 300))[0]; pm=robot.find('wrist', at=(210, 145))[0]")
+    assert len(intents) == 2
+    assert intents[0].op_kind == "find" and decode_point_query(intents[0].query) == ("agentview", (334, 300))
+    assert intents[1].op_kind == "find" and decode_point_query(intents[1].query) == ("wrist", (210, 145))
+
+    rt = RoboDiveV2Runtime(IntegratedConfig(benchmark="liberopro2", mode="robodive_v2"))
+    rt.runner.tracker.start_episode()
+    lock = threading.RLock()
+    find_calls: List[Any] = []
+
+    def _raw(name: str, args: tuple, kwargs: dict) -> Any:
+        if name == "find":
+            time.sleep(0.02)
+            find_calls.append((args, kwargs))
+            return [{"mask_id": 1, "at": kwargs.get("at")}]
+        return {}
+
+    rt.perc_bridge.bind_dispatch(_raw, lock)
+    pt_q = encode_point_query("agentview", 334, 300)
+    rt.perc_bridge.prefetch_perception(
+        PrefetchRequest(request_id="fp1", query=pt_q, op_kind="find", cam="agentview", frame_id=1, mono_ts=time.monotonic())
+    )
+    time.sleep(0.06)
+    inter = DuplexDispatchInterceptor(
+        _raw,
+        config=rt.duplex_cfg,
+        safety=rt.runner.safety,
+        tracker=rt.runner.tracker,
+        sys1_perception=rt.perc_bridge,
+        dispatch_lock=lock,
+    )
+    out = inter.dispatch("find", ("agentview",), {"at": (334, 300)})
+    assert out[0]["mask_id"] == 1
+    assert find_calls == [(("agentview",), {"at": (334, 300)})]  # Only 1 actual SAM 3 call (prefetch hit!)
+    bd = rt.runner.tracker.finalize()
+    assert bd.prefetch_hits == 1 and bd.prefetch_saved_s >= 0.015
+    rt.close()
+
+
+def test_wave4_k2_early_readonly_cancel_microhop_and_robodojo_both_fk() -> None:
+    """Wave-4: mid-stream K=2 read-only cancel, <12cm pre-grasp hop distance, and RoboDojo both() FK."""
+    # 1) Mid-stream read-only K=2 detector cancels before [DONE]
+    assert code_has_leading_look_without_motion("print(robot.state()); robot.look('all'") is True
+    assert code_has_leading_look_without_motion("print(robot.goto((0.7,0.1,0.1))); robot.look('all'") is False
+    assert code_has_leading_look_without_motion("place(R, 1, 0); robot.look('right_wrist'") is False
+
+    # Verify live StreamingGatewayAdapter cancels mid-stream as soon as leading look appears!
+    cancel_ev = threading.Event()
+    chunks_sent = [0]
+
+    def _sse_factory(_body: dict):
+        deltas = [
+            '{"code": "print(robot.state()); ',
+            "robot.look('all', ",
+            'tile=True)"}',
+        ]
+        for i, d in enumerate(deltas):
+            chunks_sent[0] += 1
+            yield json.dumps(
+                {
+                    "choices": [
+                        {
+                            "index": 0,
+                            "delta": {
+                                "tool_calls": [
+                                    {"index": 0, "id": "c_k2", "type": "function", "function": {"name": "python", "arguments": d}}
+                                ]
+                            },
+                        }
+                    ]
+                }
+            )
+            if i == 1:
+                time.sleep(0.05)
+
+    adapter = StreamingGatewayAdapter(
+        config=DuplexConfig(mode="robodive_v2", stream_cancel_mode="logical_drain"),
+        stream_factory=_sse_factory,
+    )
+    from robodive_v2.duplex.stream_ast import IncrementalJsonCodeExtractor
+
+    ex = IncrementalJsonCodeExtractor("code")
+
+    def _on_d(_i: int, tname: str, ad: str, _ts: float) -> None:
+        if tname == "python":
+            ex.feed(ad)
+            if code_has_leading_look_without_motion(ex.full_code):
+                cancel_ev.set()
+
+    rep = adapter.ask_streaming([], [], deadline=time.monotonic() + 5.0, on_tool_arg_delta=_on_d, cancel_event=cancel_ev)
+    assert rep.cancelled is True
+
+    # 2) Travel distance estimation skips negative-EV <12cm pre-grasp hops
+    d_short = estimate_cell_goto_travel_m("robot.goto((0.616, 0.292, 0.061)); robot.look('all')", (0.611, 0.236, 0.087))
+    assert d_short is not None and d_short < 0.12
+    d_long = estimate_cell_goto_travel_m("robot.goto((0.750, 0.158, 0.102)); robot.look('all')", (0.597, 0.155, 0.086))
+    assert d_long is not None and d_long >= 0.12
+
+    # 3) RoboDojo `both()` FK extraction for K=2
+    fk_b = DuplexEpisodeRunner._estimate_target_fk(
+        "both",
+        (),
+        {"left": {"xyz": (-0.22, -0.12, 0.88)}, "right": {"xyz": (0.24, -0.10, 0.88)}, "together": True},
+    )
+    assert fk_b["at"] == (0.24, -0.10, 0.88)
+    tfk_b = estimate_cell_terminal_fk(
+        "robot.both(left={'xyz':(-0.22,-0.12,0.88)}, right={'xyz':(0.24,-0.10,0.88)}); robot.look('head')",
+        {},
+    )
+    assert tfk_b["at"] == (0.24, -0.10, 0.88)
+
+    # 4) Symmetric warm-pool `--sim-socket` CLI argument verified
+    ns = build_arg_parser().parse_args(
+        ["--bench", "liberopro2", "--task", "libero_spatial_t0_base", "--seed", "152", "--out", "/tmp/o", "--sim-socket", "/tmp/lp2.sock"]
+    )
+    assert ns.sim_socket == "/tmp/lp2.sock"

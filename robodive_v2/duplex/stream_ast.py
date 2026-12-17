@@ -50,6 +50,10 @@ _PARTIAL_FIND_POS_RE = re.compile(
 _PARTIAL_FIND_KW_RE = re.compile(
     r"""\brobot\.find\s*\([^)\n]*?\btext\s*=\s*(?P<q>['"])(?P<text>(?:\\.|[^\\'"\n])+?)(?P=q)\s*(?:,|\))"""
 )
+#   robot.find('agentview', at=(334, 300)) / robot.find("wrist", at=(210, 145))
+_PARTIAL_FIND_POINT_RE = re.compile(
+    r"""\brobot\.find\s*\(\s*(?P<q>['"])(?P<cam>[a-zA-Z0-9_]+)(?P=q)\s*,\s*at\s*=\s*\(\s*(?P<u>\d+(?:\.\d+)?)\s*,\s*(?P<v>\d+(?:\.\d+)?)\s*\)\s*(?:,|\))"""
+)
 _PARTIAL_MOTION_RE = re.compile(
     r"""\brobot\.(?:goto|gripper|home|wait|arc|both)\s*\("""
 )
@@ -180,6 +184,91 @@ def code_is_read_only_observation(code: str) -> bool:
     return saw_any_call and (not saw_any_action)
 
 
+_PARTIAL_LOOK_ONLY_RE = re.compile(r"""\brobot\.(?:look|look_from)\s*\(""")
+
+
+def code_has_leading_look_without_motion(code: str) -> bool:
+    """Return True as soon as partial streaming code calls `robot.look()` with NO prior motion/action call.
+
+    Used inside K=2 standby streaming to cancel useless read-only standbys mid-stream (`<0.5s`)
+    instead of waiting 5+ seconds for `[DONE]` only to discard a read-only cell.
+    """
+    if not code:
+        return False
+    m_look = _PARTIAL_LOOK_ONLY_RE.search(code)
+    if m_look is None:
+        return False
+    prefix = code[: m_look.start()]
+    # If any non-dry-run robot motion appeared before `robot.look(`, it is NOT look-only!
+    if SpeculativePerceptionScanner._find_first_motion_pos(prefix) is not None:
+        return False
+    # Check if any non-read-only helper call (like RoboDojo `place(...)`, `picklow(...)`, `go(...)`) appeared
+    for m_call in re.finditer(r"""(?<!\.)\b([a-zA-Z_][a-zA-Z0-9_]*)\s*\(""", prefix):
+        cname = m_call.group(1)
+        if cname not in _READ_ONLY_CALL_NAMES and cname not in ("if", "for", "while", "with", "def", "class", "return", "elif"):
+            return False
+    return True
+
+
+def estimate_cell_goto_travel_m(
+    code: str,
+    start_xyz: Optional[Tuple[float, float, float]],
+) -> Optional[float]:
+    """Estimate total Euclidean travel distance (m) of non-dry-run `robot.goto(...)` calls in `code`."""
+    if not code or not code.strip():
+        return None
+    try:
+        tree = ast.parse(code, "<k2_dist>", "exec")
+    except SyntaxError:
+        return None
+    cur = start_xyz
+    total = 0.0
+    saw_goto = False
+    for node in ast.walk(tree):
+        if not isinstance(node, ast.Call):
+            continue
+        rname = _extract_robot_call_name(node)
+        if rname not in ("goto", "both") or _is_dry_run_true(node):
+            continue
+        if rname == "both":
+            for kw in node.keywords:
+                if kw.arg in ("left", "right") and isinstance(kw.value, ast.Dict):
+                    for dk, dv in zip(kw.value.keys, kw.value.values):
+                        if _const_str(dk) == "xyz":
+                            nums = _const_float_tuple(dv)
+                            if nums is not None and len(nums) >= 3:
+                                cur_xyz = (nums[0], nums[1], nums[2])
+            continue
+        xyz_node = None
+        by_node = None
+        for kw in node.keywords:
+            if kw.arg == "xyz":
+                xyz_node = kw.value
+            elif kw.arg == "by":
+                by_node = kw.value
+        if xyz_node is None:
+            if len(node.args) >= 2 and _const_str(node.args[0]) is not None:
+                xyz_node = node.args[1]
+            elif len(node.args) >= 1 and _const_str(node.args[0]) is None:
+                xyz_node = node.args[0]
+        if xyz_node is not None:
+            nums = _const_float_tuple(xyz_node)
+            if nums is not None and len(nums) >= 3:
+                nxt = (nums[0], nums[1], nums[2])
+                if cur is not None:
+                    total += ((nxt[0] - cur[0]) ** 2 + (nxt[1] - cur[1]) ** 2 + (nxt[2] - cur[2]) ** 2) ** 0.5
+                    saw_goto = True
+                cur = nxt
+        if by_node is not None:
+            dnums = _const_float_tuple(by_node)
+            if dnums is not None and len(dnums) >= 3:
+                total += (dnums[0] ** 2 + dnums[1] ** 2 + dnums[2] ** 2) ** 0.5
+                saw_goto = True
+                if cur is not None:
+                    cur = (cur[0] + dnums[0], cur[1] + dnums[1], cur[2] + dnums[2])
+    return total if saw_goto else None
+
+
 def estimate_cell_terminal_fk(code: str, fallback_fk: dict) -> dict:
     """Estimate terminal TCP `{'at': (x, y, z)}` from the LAST non-dry-run `robot.goto(...)` in `code`.
 
@@ -201,7 +290,17 @@ def estimate_cell_terminal_fk(code: str, fallback_fk: dict) -> dict:
     for node in ast.walk(tree):
         if not isinstance(node, ast.Call):
             continue
-        if _extract_robot_call_name(node) != "goto" or _is_dry_run_true(node):
+        rname = _extract_robot_call_name(node)
+        if rname not in ("goto", "both") or _is_dry_run_true(node):
+            continue
+        if rname == "both":
+            for kw in node.keywords:
+                if kw.arg in ("left", "right") and isinstance(kw.value, ast.Dict):
+                    for dk, dv in zip(kw.value.keys, kw.value.values):
+                        if _const_str(dk) == "xyz":
+                            nums = _const_float_tuple(dv)
+                            if nums is not None and len(nums) >= 3:
+                                cur_xyz = (nums[0], nums[1], nums[2])
             continue
         xyz_node = None
         by_node = None
@@ -634,6 +733,14 @@ class SpeculativePerceptionScanner:
             if q and key not in self._seen_keys:
                 self._seen_keys.add(key)
                 discovered.append(SpeculativePerceptionIntent("find", q, cam, now))
+
+        for match in _PARTIAL_FIND_POINT_RE.finditer(search_text):
+            cam = match.group("cam").strip()
+            pt_q = encode_point_query(cam, float(match.group("u")), float(match.group("v")))
+            key = ("find", pt_q, cam)
+            if key not in self._seen_keys:
+                self._seen_keys.add(key)
+                discovered.append(SpeculativePerceptionIntent("find", pt_q, cam, now))
 
         if motion_pos is not None and motion_pos >= prev_len - 32:
             self.motion_barrier_active = True
