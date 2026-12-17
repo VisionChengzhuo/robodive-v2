@@ -670,6 +670,10 @@ class RoboDiveV2Runtime:
             # ER-4 (#246): disable ReleaseFloorGuard by default so elevated receptacles
             # (drawers, stands, racks >18cm above tabletop cache) are never falsely blocked!
             get_support_surface_z_fn=None,
+            # Wave-7 zero-static-tax dynamic hot-swap: 0 segments on static episodes,
+            # automatic 1-midpoint poll + altitude-hold air realign ONLY when Sys1 flags
+            # non-stationary target motion or Smith-predictor lag_steps > 0!
+            is_dynamic_motion_detected_fn=self.live_sys1_hook.is_scene_nonstationary,
         )
 
         self.runner = DuplexEpisodeRunner(

@@ -1271,6 +1271,7 @@ class DuplexEpisodeRunner:
             "deferred_k2": None,
             "consecutive_k2_swaps": 0,
             "get_partial_stdout": lambda: "",
+            "active_executor": None,
         }
 
         def _get_tracked_3d_snapshot() -> Dict[str, Tuple[float, float, float]]:
@@ -1692,6 +1693,18 @@ class DuplexEpisodeRunner:
             if (not interceptor.last_motion_clean) or interceptor.last_grasp_empty:
                 if self.double_buffer.has_standby_or_inflight:
                     self.double_buffer.invalidate_all("action_failed_in_cell")
+            # Wave-7 ReKep path-invariant abort (#365): if Sys0 detected carry drop (`Move.dropped`),
+            # immediately halt remaining statements in the active streamed cell & cancel K=2!
+            if self.live_sys0_hook is not None and hasattr(self.live_sys0_hook, "consume_cell_abort_reason"):
+                try:
+                    abort_why = self.live_sys0_hook.consume_cell_abort_reason()
+                    if abort_why:
+                        self.double_buffer.invalidate_all(str(abort_why))
+                        act_ex = inflight_ctx.get("active_executor")
+                        if act_ex is not None and hasattr(act_ex, "notify_preempted"):
+                            act_ex.notify_preempted(str(abort_why))
+                except Exception:
+                    pass
             if self.live_sys1_hook is None:
                 return
             try:
@@ -2135,6 +2148,7 @@ class DuplexEpisodeRunner:
                             clock=self._clock,
                         )
                         ex_k2.start()
+                        inflight_ctx["active_executor"] = ex_k2
                         inflight_ctx["get_partial_stdout"] = lambda _ex=ex_k2: _ex.current_output
                         before_step = ep.session.step
                         ex_k2.on_arg_delta(json.dumps({"code": k2_code}, ensure_ascii=False))
@@ -2247,6 +2261,7 @@ class DuplexEpisodeRunner:
                             )
                             ex.start()
                             exec_by_idx[call_idx] = ex
+                            inflight_ctx["active_executor"] = ex
                             inflight_ctx["get_partial_stdout"] = lambda _ex=ex: _ex.current_output
                     ex.on_arg_delta(arg_delta)
                     inflight_ctx["code"] = ex.json_extractor.full_code
