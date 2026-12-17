@@ -19,6 +19,7 @@ import math
 import threading
 import time
 from typing import Any, Callable, Dict, Mapping, Optional, Sequence, Tuple
+import uuid
 
 import cv2
 import numpy as np
@@ -316,6 +317,8 @@ class LiveSimSys1Hook:
         self._subgoal_future: Any = None
         self._subgoal_meta: Optional[Dict[str, Any]] = None
         self._ckpt_track_meta: Optional[Dict[str, Any]] = None
+        self._episode_uid: str = uuid.uuid4().hex[:10]
+        self._active_ckpt_track_ids: set[str] = set()
         self._last_contact_zoom_tcp: Optional[Tuple[float, float, float]] = None
         self._turn_visual_anomaly_reason: str = ""
         self._miscalibrated_cams: set[str] = set()
@@ -378,6 +381,9 @@ class LiveSimSys1Hook:
                 self._subgoal_future = None
             self._subgoal_meta = None
             self._ckpt_track_meta = None
+            old_track_ids = list(self._active_ckpt_track_ids)
+            self._active_ckpt_track_ids.clear()
+            self._episode_uid = uuid.uuid4().hex[:10]
             self._aim_generation = 0
             self._last_contact_zoom_tcp = None
             self._turn_visual_anomaly_reason = ""
@@ -387,11 +393,14 @@ class LiveSimSys1Hook:
             self._measure_drift_detected = False
             for k in self._telemetry:
                 self._telemetry[k] = 0
-        if self.checkpoint_tracker is not None:
-            try:
-                self.checkpoint_tracker.reset_track(None)
-            except Exception:
-                pass
+        if self.checkpoint_tracker is not None and old_track_ids:
+            # Clear ONLY this episode's UUID-namespaced track IDs so concurrent workers
+            # sharing one GPU sidecar NEVER wipe each other's active memory banks.
+            for tid in old_track_ids:
+                try:
+                    self.checkpoint_tracker.reset_track(tid)
+                except Exception:
+                    pass
         self.failure_deduplicator.reset()
         self.motion_monitor.reset()
 
@@ -716,8 +725,10 @@ class LiveSimSys1Hook:
                     target_xyz = matched["center_xyz"]
                     px = camera.pixel(target_xyz) if hasattr(camera, "pixel") else None
                     if px is not None:
+                        with self._lock:
+                            ep_uid = self._episode_uid
                         self._init_checkpoint_track(
-                            track_id=f"carry_{matched['anchor_id']}",
+                            track_id=f"{ep_uid}:carry_{matched['anchor_id']}",
                             anchor_id=str(matched["anchor_id"]),
                             cam=cam,
                             rgb=rgb,
@@ -758,8 +769,10 @@ class LiveSimSys1Hook:
                 with self._lock:
                     self._telemetry["tracks_armed"] += 1
             if self.enable_checkpoint_mask_tracker and self.checkpoint_tracker is not None:
+                with self._lock:
+                    ep_uid = self._episode_uid
                 self._init_checkpoint_track(
-                    track_id=f"approach_{matched['anchor_id']}",
+                    track_id=f"{ep_uid}:approach_{matched['anchor_id']}",
                     anchor_id=str(matched["anchor_id"]),
                     cam=cam,
                     rgb=rgb,
@@ -1545,6 +1558,8 @@ class LiveSimSys1Hook:
                 else float(self.motion_monitor.move_thresh_m)
             )
             with self._lock:
+                prev_tid = self._ckpt_track_meta["track_id"] if self._ckpt_track_meta is not None else None
+                self._active_ckpt_track_ids.add(str(track_id))
                 self._ckpt_track_meta = {
                     "track_id": str(track_id),
                     "anchor_id": str(anchor_id),
@@ -1559,6 +1574,13 @@ class LiveSimSys1Hook:
                 self._telemetry["ckpt_tracker_inits"] += 1
                 if phase == "carry_receptacle":
                     self._telemetry["carry_receptacle_tracks"] += 1
+            if prev_tid is not None and prev_tid != str(track_id):
+                try:
+                    self.checkpoint_tracker.reset_track(prev_tid)
+                except Exception:
+                    pass
+                with self._lock:
+                    self._active_ckpt_track_ids.discard(prev_tid)
             return obs
         except Exception:
             with self._lock:
