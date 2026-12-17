@@ -89,10 +89,14 @@ class LiveMotionHookConfig:
     low_wrist_lift_dz_m: float = 0.075
     low_wrist_distal_r_xy_m: float = 0.74
     low_wrist_distal_z_cap_m: float = 0.22
-    # Wave-7b pure-FK compliant horizontal pull speed cap for tilted/side-grasped articulated motion
-    # (prevents high-damping pull reaction from tripping force limit; 0 triggers on top-down carry).
+    # Wave-7b/7c pure-FK compliant horizontal pull speed cap: on tight step-budget episodes (<=350),
+    # only activate reactive 0.09 m/s pull slowdown after a tilted-holding move is actually obstructed
+    # (saves 25-35 steps on clean first-try pulls while preserving resistance fallback).
     enable_compliant_pull_ramp: bool = True
     compliant_pull_speed_mps: float = 0.09
+    compliant_pull_reactive_only_step_limit: int = 350
+    # Wave-7c pure-geometry overhead overhang detector (1st-hit alert when pitch>=75 deg stops >2.5cm above target).
+    enable_overhead_blocked_guard: bool = True
     # Skip LIBERO 0.14 m/s loaded-lift slowdown when episode step_limit <= 350 (tight step budget).
     loaded_lift_min_step_limit_libero: int = 351
     corridor_cluster_xy_m: float = 0.05
@@ -329,6 +333,7 @@ class Sys0LiveMotionHook:
         self._last_pre_close_xy_by_arm: Dict[str, Tuple[float, float]] = {}
         self._last_release_floor_xy_by_arm: Dict[str, Tuple[float, float]] = {}
         self._last_safe_tcp_by_arm: Dict[str, Tuple[float, float, float]] = {}
+        self._pull_obstructed_by_arm: Dict[str, bool] = {}
         self.corridor_tracker = RepeatedCorridorObstructionTracker(
             cluster_xy_m=self.cfg.corridor_cluster_xy_m,
             min_repeats=self.cfg.corridor_min_repeats,
@@ -362,6 +367,7 @@ class Sys0LiveMotionHook:
             "air_realign_hotswaps": 0,
             "low_wrist_clearance_lifts": 0,
             "compliant_pull_ramps": 0,
+            "overhead_blocked_notes": 0,
         }
 
     def reset_episode(self) -> None:
@@ -373,6 +379,7 @@ class Sys0LiveMotionHook:
             self._last_pre_close_xy_by_arm.clear()
             self._last_release_floor_xy_by_arm.clear()
             self._last_safe_tcp_by_arm.clear()
+            self._pull_obstructed_by_arm.clear()
             self.corridor_tracker.reset()
             self.blocked_inventory.reset()
             self.engine.preempt_engine.reset()
@@ -676,6 +683,7 @@ class Sys0LiveMotionHook:
         if not is_obstructed:
             # Healthy move: reset stagnation streak in <0.01ms with 0 bytes added!
             self.blocked_inventory.record_progress(arm)
+            self._pull_obstructed_by_arm.pop(str(arm), None)
             at_ok = getattr(move_obj, "at", None)
             if at_ok is not None and len(at_ok) >= 3:
                 try:
@@ -685,6 +693,48 @@ class Sys0LiveMotionHook:
                 except Exception:
                     pass
             return move_obj
+
+        ch_obs = self.engine.dual_arm.channels.get(arm)
+        if ch_obs is not None and ch_obs.is_holding:
+            self._pull_obstructed_by_arm[str(arm)] = True
+
+        # Wave-7c pure-geometry 1st-hit overhead overhang detector:
+        # When a steep vertical approach (pitch>=75deg) hits BLOCKED directly above the target
+        # (horiz_err < 3cm, stopped > 2.5cm above target_z), warn immediately on the FIRST hit!
+        if self.cfg.enable_overhead_blocked_guard and blocked and notes_list is not None:
+            eff_p = pitch_deg
+            if eff_p is None:
+                ang_m = getattr(move_obj, "angles", None)
+                if ang_m is not None and len(ang_m) >= 1:
+                    try:
+                        eff_p = float(ang_m[0])
+                    except Exception:
+                        eff_p = None
+            at_b = getattr(move_obj, "at", None)
+            tgt_b = target_xyz if target_xyz is not None else getattr(move_obj, "target", None)
+            if (
+                eff_p is not None
+                and float(eff_p) >= 75.0
+                and at_b is not None
+                and tgt_b is not None
+                and len(at_b) >= 3
+                and len(tgt_b) >= 3
+            ):
+                try:
+                    ax, ay, az = float(at_b[0]), float(at_b[1]), float(at_b[2])
+                    tx, ty, tz = float(tgt_b[0]), float(tgt_b[1]), float(tgt_b[2])
+                    horiz_err = math.hypot(ax - tx, ay - ty)
+                    dz_above = az - tz
+                    if math.isfinite(horiz_err) and math.isfinite(dz_above) and horiz_err < 0.03 and dz_above > 0.025:
+                        notes_list.append(
+                            f"[sys0_overhead_blocked] vertical descent stopped {dz_above*100:.1f}cm above target "
+                            f"(horiz_err={horiz_err*100:.1f}cm): overhang/obstacle directly above target; "
+                            "do NOT retry pitch≈90° — retract horizontally 6-8cm and switch to a low-pitch "
+                            "side approach (pitch 0-25°)"
+                        )
+                        self.stats["overhead_blocked_notes"] += 1
+                except Exception:
+                    pass
 
         if self.cfg.enable_corridor_obstruction_guard:
             note = self.corridor_tracker.observe_move(arm, move_obj, target_xyz=target_xyz)
@@ -750,15 +800,23 @@ class Sys0LiveMotionHook:
             return kwargs
         ch = self.engine.dual_arm.channels.get(arm)
         if ch is None or not ch.is_holding:
+            self._pull_obstructed_by_arm.pop(str(arm), None)
             return kwargs
         dz = float(p_goal[2] - p_cur[2])
         horiz = math.hypot(float(p_goal[0] - p_cur[0]), float(p_goal[1] - p_cur[1]))
 
-        # Wave-7b pure-FK compliant horizontal pull ramp: when holding in a tilted/side grasp
-        # (cur_pitch <= 55 deg) and pulling/pushing horizontally >= 6cm, bound speed to ~0.09 m/s
-        # so high-damping articulated mechanisms stay under free-space force limits (0 triggers on top-down carry).
+        # Wave-7b/7c pure-FK compliant horizontal pull ramp: when holding in a tilted/side grasp
+        # (cur_pitch <= 55 deg) and pulling/pushing horizontally >= 6cm, bound speed to ~0.09 m/s.
+        # On tight step-budget episodes (step_limit <= 350), only trigger reactively after an
+        # obstructed pull so clean first-try pulls save 25-35 steps!
+        tight_pull_budget = (
+            step_limit is not None
+            and int(step_limit) <= int(self.cfg.compliant_pull_reactive_only_step_limit)
+        )
+        allow_pull_ramp = (not tight_pull_budget) or bool(self._pull_obstructed_by_arm.get(str(arm), False))
         if (
             self.cfg.enable_compliant_pull_ramp
+            and allow_pull_ramp
             and self.cfg.benchmark != "robodojo"
             and cur_angles_deg is not None
             and float(cur_angles_deg[0]) <= float(self.cfg.low_wrist_max_cur_pitch_deg)

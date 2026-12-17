@@ -1160,11 +1160,31 @@ class TestSys0LiveMotionHook(unittest.TestCase):
         self.assertAlmostEqual(float(seen_live_kw[-1]["speed"]), 0.14, places=3)
         self.assertEqual(hook.stats["loaded_lift_soft_ramps"], 1)
 
-        # Tilted holding horizontal pull (cur_pitch=15 deg, horiz=12cm) applies 0.09m/s compliant pull ramp!
+        # Tilted holding horizontal pull on tight step_limit=300 skips pre-emptive 0.09m/s slowdown
+        # (saves 25-35 steps on clean first-try pulls!), and activates reactively ONLY after obstruction
+        # or on long step-budget episodes (step_limit=520)!
         st_box[0] = _StepBudgetState(at=(0.68, -0.14, 0.18), angles=(15.0, -90.0, -90.0), holding=True, step_limit=300)
+        w("goto", ((0.68, 0.02, 0.18),), {"pitch": 15.0, "yaw": -90.0, "roll": -90.0})
+        self.assertIsNone(seen_live_kw[-1].get("speed"))
+        self.assertEqual(hook.stats["compliant_pull_ramps"], 0)
+
+        # Reactive pull ramp activates on tight budget AFTER an obstructed pull (or on long budget=520)
+        hook._pull_obstructed_by_arm["single"] = True
         w("goto", ((0.68, 0.02, 0.18),), {"pitch": 15.0, "yaw": -90.0, "roll": -90.0})
         self.assertAlmostEqual(float(seen_live_kw[-1]["speed"]), 0.09, places=3)
         self.assertEqual(hook.stats["compliant_pull_ramps"], 1)
+
+        # Wave-7c 1st-hit pure-geometry overhead overhang detector ([sys0_overhead_blocked]):
+        # Vertical descent (pitch=90) blocked 5.2cm above target (horiz_err=0.5cm) fires on VERY FIRST HIT!
+        mv_ov = _MockMove(at=(0.688, -0.144, 0.225), steps=12, reached=False, blocked=True)
+        mv_ov = hook._annotate_corridor_guard("single", mv_ov, target_xyz=(0.684, -0.141, 0.173), pitch_deg=90.0)
+        self.assertEqual(hook.stats["overhead_blocked_notes"], 1)
+        self.assertTrue(any("sys0_overhead_blocked" in n for n in mv_ov.notes))
+        # Side approach (pitch=15) blocked does NOT falsely trigger overhead_blocked
+        mv_side = _MockMove(at=(0.688, -0.144, 0.225), steps=12, reached=False, blocked=True)
+        mv_side = hook._annotate_corridor_guard("single", mv_side, target_xyz=(0.684, -0.141, 0.173), pitch_deg=15.0)
+        self.assertEqual(hook.stats["overhead_blocked_notes"], 1)
+        self.assertFalse(any("sys0_overhead_blocked" in n for n in mv_side.notes))
 
         # 4. Codex Bug 10: if K=4 Leg 1 succeeds and Leg 2 fails, MUST NOT replay BiKC stagger using stale pose!
         q_init = {
