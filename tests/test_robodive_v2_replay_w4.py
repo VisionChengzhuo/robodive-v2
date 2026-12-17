@@ -1365,6 +1365,32 @@ def test_wave8c_codex_p0_store_laptop_numpy_413_and_tracker_config() -> None:
             )
         )
 
+    # 5) Wave-8d: `adaptive_med_escalate` (clean medium -> 2-turn base_effort recovery on anomaly, never low)
+    #    and `w8d_concise` prompt (zero forbidden task/object words, inline dry_run, no look-only turns)
+    from robodive_v2.duplex.effort_router import AdaptiveEffortRouter, EffortRoutingContext
+    from robodive_v2.duplex.engine import ROBODIVE_V2_PROMPT_W8D_CONCISE, build_robodive_v2_harness_addendum
+    from robodive_v2.integrated import build_arg_parser, config_from_args
+
+    rm = AdaptiveEffortRouter(mode="adaptive_med_escalate", base_effort="high")
+    assert rm.select_effort(EffortRoutingContext(turn_index=0)).effort == "medium"
+    assert rm.select_effort(EffortRoutingContext(turn_index=1, prev_hard_anomaly=True)).effort == "high"
+    assert rm.select_effort(EffortRoutingContext(turn_index=2)).effort == "high"  # hold 1
+    assert rm.select_effort(EffortRoutingContext(turn_index=3)).effort == "high"  # hold 2
+    assert rm.select_effort(EffortRoutingContext(turn_index=4)).effort == "medium"  # resumed clean!
+
+    add_c = build_robodive_v2_harness_addendum(prompt_profile="w8d_concise", enable_compound_cell_prompt=True, two_hands=False)
+    assert add_c == ROBODIVE_V2_PROMPT_W8D_CONCISE
+    for forbidden in ("book", "caddy", "bowl", "drawer", "libero", "robodojo", "target.ok"):
+        assert forbidden not in add_c.lower()
+    ap = build_arg_parser()
+    ns_d = config_from_args(
+        ap.parse_args(
+            ["--bench", "liberopro2", "--task", "t0", "--seed", "1", "--out", "/tmp/x", "--prompt-profile", "w8d_concise", "--adaptive-effort", "adaptive_med_escalate"]
+        )
+    )
+    assert ns_d.prompt_profile == "w8d_concise" and ns_d.effort_routing_mode == "adaptive_med_escalate"
+
+
 
 
 

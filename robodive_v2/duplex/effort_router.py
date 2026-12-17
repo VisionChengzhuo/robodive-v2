@@ -32,7 +32,7 @@ import threading
 from typing import Any, Deque, Dict, Literal, Optional, Tuple
 
 EffortLevel = Literal["low", "medium", "high", "xhigh"]
-EffortRoutingMode = Literal["fixed", "adaptive_safe", "adaptive_fast", "adaptive_v2_safe"]
+EffortRoutingMode = Literal["fixed", "adaptive_safe", "adaptive_fast", "adaptive_v2_safe", "adaptive_med_escalate"]
 
 _EFFORT_RANK: Dict[str, int] = {
     "low": 0,
@@ -175,7 +175,7 @@ class AdaptiveEffortRouter:
         k2_max_consecutive_rejects: int = 2,
     ) -> None:
         clean_mode = str(mode or "fixed").strip().lower()
-        if clean_mode not in ("fixed", "adaptive_safe", "adaptive_fast", "adaptive_v2_safe"):
+        if clean_mode not in ("fixed", "adaptive_safe", "adaptive_fast", "adaptive_v2_safe", "adaptive_med_escalate"):
             raise ValueError(f"Unknown effort_routing_mode={mode!r}")
         self.mode: EffortRoutingMode = clean_mode  # type: ignore[assignment]
         self.base_effort: EffortLevel = normalize_effort(base_effort)
@@ -186,7 +186,7 @@ class AdaptiveEffortRouter:
         self.k2_max_consecutive_rejects: int = max(1, int(k2_max_consecutive_rejects))
         self.cruise_effort: EffortLevel = (
             clamp_effort_downward("medium", ceiling=self.base_effort)
-            if self.mode in ("adaptive_safe", "adaptive_v2_safe")
+            if self.mode in ("adaptive_safe", "adaptive_v2_safe", "adaptive_med_escalate")
             else clamp_effort_downward("low", ceiling=self.base_effort)
         )
         self._enter_clean_streak: int = 1 if self.base_effort == "xhigh" else 2
@@ -321,6 +321,8 @@ class AdaptiveEffortRouter:
 
         if self.mode == "adaptive_v2_safe":
             return self._select_v2_safe(ctx)
+        if self.mode == "adaptive_med_escalate":
+            return self._select_med_escalate(ctx)
 
         # Classic `adaptive_safe` / `adaptive_fast` (upgraded with surgical benign-`⚠` filter)
         if ctx.verify_finish_escalation:
@@ -455,6 +457,44 @@ class AdaptiveEffortRouter:
                 reason=f"wait_clean_streak({self._clean_streak}/{self._enter_clean_streak})",
                 escalated=False,
             )
+
+    def _select_med_escalate(self, ctx: EffortRoutingContext) -> EffortDecision:
+        """rev 439 downward-only `medium`-default + anomaly-escalation router (NEVER drops to `low`).
+
+        Clean episodes stay 100% in `medium` (zero mid-episode bucket flip / 100% prefix KV cache).
+        Any runtime error, hard anomaly, rough/unlocalized `t.warning`, empty grasp, disturbance,
+        instruction change, contact_zoom, verify_finish, or late-turn urgency immediately escalates
+        to full `base_effort` for 2 consecutive recovery turns until clean execution resumes.
+        """
+        hard_unloc = ctx.prev_had_unlocalized_or_rough or classify_stdout_unlocalized(ctx.prev_stdout)
+        need_base = (
+            ctx.verify_finish_escalation
+            or ctx.prev_had_error
+            or ctx.prev_hard_anomaly
+            or ctx.prev_grasp_empty
+            or ctx.prev_disturbance
+            or ctx.prev_instruction_changed
+            or ctx.prev_had_contact_zoom
+            or hard_unloc
+            or ctx.low_budget_urgency
+        )
+        with self._lock:
+            if need_base:
+                self._cooldown_left = 2
+                why = (
+                    "verify_finish_high_effort"
+                    if ctx.verify_finish_escalation
+                    else ("late_turn_or_step_urgency" if ctx.low_budget_urgency else "med_escalate_anomaly")
+                )
+                return EffortDecision(effort=self.base_effort, reason=why, escalated=True)
+            if self._cooldown_left > 0:
+                self._cooldown_left -= 1
+                return EffortDecision(
+                    effort=self.base_effort,
+                    reason=f"med_escalate_hold({self._cooldown_left})",
+                    escalated=True,
+                )
+            return EffortDecision(effort=self.cruise_effort, reason="med_default_clean", escalated=False)
 
     def record_verify_finish_intercept(self) -> None:
         with self._lock:

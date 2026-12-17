@@ -67,12 +67,12 @@ def build_robodojo_integrated_config(cfg: Mapping[str, Any] | None = None) -> In
         raise ValueError(f"Invalid ROBODIVE_MOTION_PROFILE={motion_prof!r}")
 
     prompt_profile = str(_env_or_cfg(raw, "prompt_profile", "w5b_sweet")).strip().lower()
-    if prompt_profile not in ("off", "arm_a", "arm_b", "arm_c", "w4b_safe", "w4b_fast", "w5_light", "w5_med", "w5_safe", "w5_fast", "w5b_sweet", "w5b_gold", "w6b_gold", "w8_fast"):
+    if prompt_profile not in ("off", "arm_a", "arm_b", "arm_c", "w4b_safe", "w4b_fast", "w5_light", "w5_med", "w5_safe", "w5_fast", "w5b_sweet", "w5b_gold", "w6b_gold", "w8_fast", "w8d_concise"):
         raise ValueError(f"Invalid ROBODIVE_PROMPT_PROFILE={prompt_profile!r}")
     eff_mode_raw = str(_env_or_cfg(raw, "effort_routing_mode", _env_or_cfg(raw, "adaptive_effort", "fixed"))).strip().lower()
     if eff_mode_raw == "off":
         eff_mode_raw = "fixed"
-    if eff_mode_raw not in ("fixed", "adaptive_safe", "adaptive_fast", "adaptive_v2_safe"):
+    if eff_mode_raw not in ("fixed", "adaptive_safe", "adaptive_fast", "adaptive_v2_safe", "adaptive_med_escalate"):
         raise ValueError(f"Invalid ROBODIVE_EFFORT_ROUTING_MODE={eff_mode_raw!r}")
     late_turn_frac = float(_env_or_cfg(raw, "late_turn_frac", 0.50))
     enable_compound = _as_bool(_env_or_cfg(raw, "enable_compound_cell_prompt", True), True) and (

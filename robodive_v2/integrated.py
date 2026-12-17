@@ -1094,7 +1094,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
     ap.add_argument(
         "--prompt-profile",
         default="w5b_sweet",
-        choices=("off", "arm_a", "arm_b", "arm_c", "w4b_safe", "w4b_fast", "w5_light", "w5_med", "w5_safe", "w5_fast", "w5b_sweet", "w5b_gold", "w6b_gold", "w8_fast"),
+        choices=("off", "arm_a", "arm_b", "arm_c", "w4b_safe", "w4b_fast", "w5_light", "w5_med", "w5_safe", "w5_fast", "w5b_sweet", "w5b_gold", "w6b_gold", "w8_fast", "w8d_concise"),
         help="Static RoboDive v2 streaming execution harness profile (ignored in sync_baseline)",
     )
     ap.add_argument(
@@ -1109,7 +1109,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
         "--adaptive-effort",
         dest="effort_routing_mode",
         default="fixed",
-        choices=("off", "fixed", "adaptive_safe", "adaptive_fast", "adaptive_v2_safe"),
+        choices=("off", "fixed", "adaptive_safe", "adaptive_fast", "adaptive_v2_safe", "adaptive_med_escalate"),
         help="rev 439 downward-only adaptive reasoning effort router (off/fixed = 100%% same-effort ablation; adaptive_v2_safe = cache-aware monotonic 2-tier; strictly fixed in sync_baseline)",
     )
     ap.add_argument("--late-turn-frac", type=float, default=0.50, help="Fraction of max_turns where effort_router enters late-turn urgency (default 0.50; Phase-2 ablation e.g. 0.80)")

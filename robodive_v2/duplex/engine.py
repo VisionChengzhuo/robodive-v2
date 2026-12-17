@@ -85,6 +85,17 @@ _STREAM_EOF = object()
 # Static, immutable, 100% task/object/benchmark/disturbance-agnostic system-prompt addenda.
 # Appended ONCE at episode setup ONLY when `mode == "robodive_v2"` (never in `sync_baseline`)
 # to preserve prefix KV-cache stability and zero upstream `hexashell/` modification.
+ROBODIVE_V2_PROMPT_W8D_CONCISE = """
+
+# Full-Duplex Streaming Execution Runtime (Concise Zero-Waste Execution)
+
+This runtime executes top-level Python statements incrementally as you stream them and prefetches perception queries concurrently with streaming:
+
+1. **Concise Move-First (zero boilerplate)**: Place `robot.measure(...)` calls at the top of the cell and write compact direct calls (~4–8 lines, avoid verbose wrapper functions). Check `Thing` validity with `t.found` (never `t.ok`; only `Move` has `.ok`/`.reached` and `Grip` has `.holding`). When `t.found and not t.warning`, chain `approach -> descend -> gripper('close') -> if g.holding: lift` (and transit above the destination when `dest.found and not dest.warning`) in the SAME cell; if `dest` is `not found`, move empty-handed above the destination region first to localize it with an unobstructed wrist view BEFORE closing the gripper.
+2. **Never waste a turn on `dry_run=True` or `look()` alone**: If you check reachability with `dry_run=True`, execute the real move inline in the SAME cell (`if robot.goto(p, dry_run=True).ok: robot.goto(p)`). Once `holding=True` and the destination is cleanly localized (`dest.found and not dest.warning`), chain `transit -> descend -> gripper('open')` directly in one concise cell rather than stopping to look first.
+3. **Verify only on uncertainty or anomalies**: Only spend a verification turn when `not t.found`, `t.warning`, `dest.warning`, `BLOCKED`, or `NotExecuted` — read `notes` and adjust clearance or approach angle rather than retrying identically.
+"""
+
 ROBODIVE_V2_PROMPT_W8_FAST = """
 
 # Full-Duplex Streaming Execution Runtime (Phase-2 Zero-Waste Move-First)
@@ -182,6 +193,8 @@ def build_robodive_v2_harness_addendum(
     parts: List[str] = []
     if prof == "w5_light":
         parts.append(ROBODIVE_V2_PROMPT_W5_LIGHT)
+    elif prof == "w8d_concise":
+        parts.append(ROBODIVE_V2_PROMPT_W8D_CONCISE)
     elif prof == "w8_fast":
         parts.append(ROBODIVE_V2_PROMPT_W8_FAST)
     elif prof == "w6b_gold":
