@@ -54,6 +54,9 @@ class LiveMotionHookConfig:
     # Wave-8 opt-in Pre-Open chase/gate for carry-phase receptacle shift (D02) when paired with
     # Sam3TrackerBase carry-receptacle tracking (strictly default False; empty-hand opens never gated).
     enable_pre_open_chase: bool = False
+    # Wave-9 Codex P0-2 fail-closed receipt provenance binding: reject receipts missing episode_uid,
+    # arm, grasp_rev, goal_rev, obs_step, or disagreeing on anchor_id / generation.
+    require_strict_receipt_binding: bool = True
     enable_d17_grasp_backoff: bool = True
     enable_bimanual_k4_recovery: bool = True
     # Wave-3 v1-proven object-agnostic guards (directly targeting 8/11 sync48 failures):
@@ -342,11 +345,11 @@ class Sys0LiveMotionHook:
         self._goal_rev_by_arm: Dict[str, int] = {}
         self._anchor_id_by_arm: Dict[str, str] = {}
         self._last_motion_end_step_by_arm: Dict[str, int] = {}
-        self._applied_midmotion_goal_rev_by_arm: Dict[str, int] = {}
-        # Per-(pose, grasp_rev, goal_rev) once-only Pre-Close / Pre-Open / Release-Floor guards:
-        # retry suppresses refusal ONLY for the SAME grasp and target revision (P0-3)!
-        self._last_pre_close_key_by_arm: Dict[str, Tuple[float, float, int, int]] = {}
-        self._last_pre_open_key_by_arm: Dict[str, Tuple[float, float, int, int]] = {}
+        self._applied_midmotion_shift_by_arm: Dict[str, Tuple[int, int, Tuple[float, float]]] = {}
+        # Per-(pose, grasp_rev, goal_rev, anchor_id, obs_step) once-only Pre-Close / Pre-Open guards:
+        # retry suppresses refusal ONLY for the SAME grasp, goal, and anchor revision (Codex P0-3)!
+        self._last_pre_close_key_by_arm: Dict[str, Tuple[float, float, int, int, str, int]] = {}
+        self._last_pre_open_key_by_arm: Dict[str, Tuple[float, float, int, int, str, int]] = {}
         self._last_release_floor_xy_by_arm: Dict[str, Tuple[float, float]] = {}
         self._last_safe_tcp_by_arm: Dict[str, Tuple[float, float, float]] = {}
         self._pull_obstructed_by_arm: Dict[str, bool] = {}
@@ -398,7 +401,7 @@ class Sys0LiveMotionHook:
             self._goal_rev_by_arm.clear()
             self._anchor_id_by_arm.clear()
             self._last_motion_end_step_by_arm.clear()
-            self._applied_midmotion_goal_rev_by_arm.clear()
+            self._applied_midmotion_shift_by_arm.clear()
             self._last_pre_close_key_by_arm.clear()
             self._last_pre_open_key_by_arm.clear()
             self._last_release_floor_xy_by_arm.clear()
@@ -441,45 +444,57 @@ class Sys0LiveMotionHook:
         arm: str,
         cur_sim_step: int = 0,
     ) -> bool:
-        """Validate receipt provenance against `(episode, arm, grasp_rev, anchor_id, goal_rev, obs_step)`."""
+        """Fail-closed validation of receipt provenance against `(episode, arm, grasp_rev, anchor_id, goal_rev, obs_step, generation)`."""
         if receipt is None:
             return False
         arm_k = str(arm)
         ep_uid, _, cur_grasp_rev, cur_anchor, cur_goal_rev, _ = self.get_binding_tuple(arm_k, cur_sim_step)
+        strict = bool(self.cfg.require_strict_receipt_binding)
 
         r_ep = str(getattr(receipt, "episode_uid", "") or "")
-        if r_ep and r_ep != ep_uid:
+        if (strict and not r_ep) or (r_ep and r_ep != ep_uid):
             self.stats["stale_binding_receipts_dropped"] += 1
             return False
         r_arm = str(getattr(receipt, "arm", "") or "")
-        if r_arm and r_arm != arm_k:
+        if (strict and not r_arm) or (r_arm and r_arm != arm_k):
             self.stats["stale_binding_receipts_dropped"] += 1
             return False
         r_grasp = getattr(receipt, "grasp_rev", -1)
-        if isinstance(r_grasp, int) and r_grasp >= 0 and r_grasp != cur_grasp_rev:
+        if not isinstance(r_grasp, int) or (strict and r_grasp < 0) or (r_grasp >= 0 and r_grasp != cur_grasp_rev):
             self.stats["stale_binding_receipts_dropped"] += 1
             return False
         r_goal = getattr(receipt, "goal_rev", -1)
-        if isinstance(r_goal, int) and r_goal >= 0 and r_goal != cur_goal_rev:
+        if not isinstance(r_goal, int) or (strict and r_goal < 0) or (r_goal >= 0 and r_goal != cur_goal_rev):
             self.stats["stale_binding_receipts_dropped"] += 1
             return False
         r_anc = str(getattr(receipt, "anchor_id", "") or "")
-        if r_anc and cur_anchor and r_anc != cur_anchor:
+        if (r_anc or cur_anchor) and r_anc != cur_anchor:
             self.stats["stale_binding_receipts_dropped"] += 1
             return False
         r_step = getattr(receipt, "obs_step", -1)
         last_end_step = self._last_motion_end_step_by_arm.get(arm_k, 0)
-        if isinstance(r_step, int) and r_step >= 0 and last_end_step > 0 and r_step < last_end_step:
+        if not isinstance(r_step, int) or (strict and r_step < 0) or (r_step >= 0 and last_end_step > 0 and r_step < last_end_step):
             self.stats["stale_binding_receipts_dropped"] += 1
             return False
-        # P0-2 A: prevent double-applying a mid-motion hot_swap shift again at pre-commit for same goal_rev!
-        if (
-            str(getattr(receipt, "action_taken", "") or "") == "hot_swap"
-            and self._applied_midmotion_goal_rev_by_arm.get(arm_k, -1) == cur_goal_rev
-            and cur_goal_rev > 0
-        ):
+        r_gen = int(getattr(receipt, "generation", 0) or 0)
+        if self._generation > 0 and r_gen < self._generation:
             self.stats["stale_binding_receipts_dropped"] += 1
             return False
+        # P0-2 A / P0-3 #3: prevent double-applying the SAME mid-motion shift at pre-commit while
+        # still allowing a genuinely NEW distinct shift observed at a newer obs_step!
+        if str(getattr(receipt, "action_taken", "") or "") == "hot_swap":
+            prev_shift = self._applied_midmotion_shift_by_arm.get(arm_k)
+            if prev_shift is not None and prev_shift[0] == cur_goal_rev and cur_goal_rev > 0:
+                prev_step, prev_xy = prev_shift[1], prev_shift[2]
+                res_g = getattr(receipt, "residual_goal", None)
+                same_xy = (
+                    res_g is not None
+                    and len(res_g) >= 2
+                    and math.hypot(float(res_g[0]) - prev_xy[0], float(res_g[1]) - prev_xy[1]) < 0.015
+                )
+                if r_step <= prev_step or same_xy:
+                    self.stats["stale_binding_receipts_dropped"] += 1
+                    return False
         return True
 
     def consume_cell_abort_reason(self) -> Optional[str]:
@@ -660,20 +675,30 @@ class Sys0LiveMotionHook:
                     img = raw_dispatch("image", (cam,), {})
                     if img is not None:
                         rgb_by_cam[cam] = img
-        except Exception:
+        except Exception as exc:
+            if self._is_episode_termination_exc(exc):
+                raise
             return None
 
         if not rgb_by_cam:
             return None
 
         at = self._sync_engine_state(state_obj, arm)
+        sim_step = self._extract_step(state_obj)
+        ep_uid, _, g_rev, anc_id, goal_rev, _ = self.get_binding_tuple(arm, sim_step)
         fid = self._next_frame_id()
         self.stats["midmotion_rgb_polls"] += 1
         payload = {
             "frame_id": fid,
             "generation": self._generation,
             "mono_ts": time.monotonic(),
-            "sim_step": self._extract_step(state_obj),
+            "sim_step": sim_step,
+            "obs_step": sim_step,
+            "episode_uid": ep_uid,
+            "arm": str(arm),
+            "grasp_rev": g_rev,
+            "anchor_id": anc_id,
+            "goal_rev": goal_rev,
             "rgb_by_cam": rgb_by_cam,
             "fk_state": {"at": at, "arm": arm} if at is not None else {"arm": arm},
             "is_heartbeat": bool(is_heartbeat),
@@ -681,7 +706,9 @@ class Sys0LiveMotionHook:
         try:
             _, receipt = self._on_rgb_frame_cb(payload)
             return receipt
-        except Exception:
+        except Exception as exc:
+            if self._is_episode_termination_exc(exc):
+                raise
             return None
 
     def _parse_goto_signature(
@@ -751,6 +778,42 @@ class Sys0LiveMotionHook:
             f"{self.cfg.wrist_headroom_warn_rad:.2f}); consider yaw±180° when empty or smaller wrist turn"
         )
 
+    @staticmethod
+    def _classify_grip_cmd(grip_val: Any) -> Tuple[bool, bool]:
+        """Return `(is_open_cmd, is_close_cmd)` matching HexaShell LIBERO/RoboDojo semantics."""
+        if grip_val is None or isinstance(grip_val, bool):
+            return (False, False)
+        if isinstance(grip_val, str):
+            g = grip_val.strip().lower()
+            return (g in ("open", "opened"), g in ("close", "closed"))
+        if isinstance(grip_val, (int, float)) and math.isfinite(float(grip_val)):
+            v = float(grip_val)
+            return (v > 0.05, v <= 0.05)
+        return (False, False)
+
+    @staticmethod
+    def _detect_payload_drop(
+        move_obj: Any,
+        *,
+        holding_before: Optional[bool] = None,
+        holding_after: Optional[bool] = None,
+        intentional_release: bool = False,
+    ) -> bool:
+        """Detect live payload slip/drop from upstream `Move.notes`, `.dropped`, or proprio `holding: True->False`."""
+        if move_obj is None:
+            return False
+        if bool(getattr(move_obj, "dropped", False)):
+            return True
+        notes = getattr(move_obj, "notes", None)
+        if isinstance(notes, (list, tuple)):
+            for entry in notes:
+                low = str(entry).lower()
+                if "slipped out" in low or "dropped during motion" in low:
+                    return True
+        if holding_before is True and holding_after is False and not intentional_release:
+            return True
+        return False
+
     def _annotate_corridor_guard(
         self,
         arm: str,
@@ -760,16 +823,28 @@ class Sys0LiveMotionHook:
         pitch_deg: Optional[float] = None,
         yaw_deg: Optional[float] = None,
         start_z: Optional[float] = None,
+        holding_before: Optional[bool] = None,
+        holding_after: Optional[bool] = None,
+        intentional_release: bool = False,
     ) -> Any:
         if move_obj is None:
             return move_obj
         notes_list = move_obj.notes if (hasattr(move_obj, "notes") and isinstance(move_obj.notes, list)) else None
-        if self.cfg.enable_rekep_drop_invariant_abort and bool(getattr(move_obj, "dropped", False)):
+        payload_dropped = self._detect_payload_drop(
+            move_obj,
+            holding_before=holding_before,
+            holding_after=holding_after,
+            intentional_release=intentional_release,
+        )
+        if self.cfg.enable_rekep_drop_invariant_abort and payload_dropped:
+            ch_drop = self.engine.dual_arm.channels.get(arm)
+            if ch_drop is not None:
+                ch_drop.is_holding = False
             with self._lock:
                 self._pending_cell_abort_reason = f"rekep_drop_invariant:{arm}"
                 self._grasp_rev_by_arm[str(arm)] = self._grasp_rev_by_arm.get(str(arm), 0) + 1
             self.stats["rekep_invariant_aborts"] += 1
-            if notes_list is not None:
+            if notes_list is not None and not any("[sys0_invariant_abort]" in str(x) for x in notes_list):
                 notes_list.append(
                     "[sys0_invariant_abort] object dropped during motion; aborting current cell for immediate recovery"
                 )
@@ -1087,12 +1162,17 @@ class Sys0LiveMotionHook:
 
         arm, xyz, by, kw = self._parse_goto_signature(args, kwargs)
         want_segment = self._should_segment_goto() and self.cfg.benchmark != "robodojo"
+        st0: Any = None
         cur_at: Optional[Tuple[float, float, float]] = None
         cur_angles_deg: Optional[Tuple[float, float, float]] = None
         ep_step_limit: Optional[int] = None
+        sim_step_before = 0
+        holding_before: Optional[bool] = None
         if (
             self.cfg.enable_loaded_lift_soft_breakaway
             or self.cfg.enable_compliant_pull_ramp
+            or self.cfg.enable_rekep_drop_invariant_abort
+            or self.cfg.enable_pre_commit_gate
             or want_segment
             or (self.cfg.enable_low_wrist_reorient_clearance and self.cfg.benchmark != "robodojo")
         ):
@@ -1101,12 +1181,20 @@ class Sys0LiveMotionHook:
                     st0 = raw_dispatch("state", (), {})
                 cur_at = self._sync_engine_state(st0, arm)
                 cur_angles_deg = self._extract_arm_angles_deg(st0, arm)
+                sim_step_before = self._extract_step(st0)
+                holding_before = self._extract_holding(st0, arm)
                 sl = getattr(st0, "step_limit", None)
                 if isinstance(sl, (int, float)) and sl > 0:
                     ep_step_limit = int(sl)
-            except Exception:
+            except Exception as exc:
+                if self._is_episode_termination_exc(exc):
+                    raise
+                st0 = None
                 cur_at = None
                 cur_angles_deg = None
+        if holding_before is None and arm in self.engine.dual_arm.channels:
+            holding_before = bool(self.engine.dual_arm.channels[arm].is_holding)
+        embedded_open, embedded_close = self._classify_grip_cmd(kwargs.get("grip"))
 
         p_cur_est: Optional[np.ndarray] = None
         p_goal_est: Optional[np.ndarray] = None
@@ -1222,8 +1310,9 @@ class Sys0LiveMotionHook:
                             f"[sys0_low_wrist_lift] lifted to z={z_lift:.3f}m before large wrist reorient "
                             f"(|Δpitch|={dp_deg:.0f}°, |Δroll|={dr_deg:.0f}°)"
                         )
-                    except Exception:
-                        pass
+                    except Exception as exc:
+                        if self._is_episode_termination_exc(exc):
+                            raise
 
         dist_m = (
             float(np.linalg.norm(p_goal_est - p_cur_est))
@@ -1316,15 +1405,24 @@ class Sys0LiveMotionHook:
                                         mv_flip.notes.append(
                                             f"[sys0_yaw_flip_retry] auto-recovered empty-hand NotExecuted via {flbl}"
                                         )
-                                    return self._annotate_corridor_guard(
-                                        arm,
-                                        mv_flip,
+                                    return self._finalize_goto_move(
+                                        raw_dispatch,
+                                        dispatch_lock,
+                                        arm=arm,
+                                        move_obj=mv_flip,
                                         target_xyz=p_goal_est,
                                         pitch_deg=kw_live.get("pitch"),
                                         yaw_deg=kw_live.get("yaw"),
+                                        start_z=float(p_cur_est[2]) if p_cur_est is not None else None,
+                                        st0_present=(st0 is not None),
+                                        sim_step_before=sim_step_before,
+                                        holding_before=holding_before,
+                                        embedded_open=embedded_open,
+                                        embedded_close=embedded_close,
                                     )
-                            except Exception:
-                                pass
+                            except Exception as exc_flip:
+                                if self._is_episode_termination_exc(exc_flip):
+                                    raise
                     if "stretched almost straight now" in exc_low:
                         self.stats["ik_unreachable_hints"] += 1
                         hint = (
@@ -1379,31 +1477,20 @@ class Sys0LiveMotionHook:
                     pass
             if low_wrist_lift_note and hasattr(mv, "notes") and isinstance(mv.notes, list):
                 mv.notes.append(low_wrist_lift_note)
-            # Sync live TCP and motion-end step after ordinary goto (P0-2 B/C)
-            at_end = getattr(mv, "at", None)
-            if at_end is not None and len(at_end) >= 3 and arm in self.engine.dual_arm.channels:
-                ch_e = self.engine.dual_arm.channels[arm]
-                prev_rpy_e = ch_e.actual_tcp[3:6] if len(ch_e.actual_tcp) >= 6 else (0.0, 0.0, 0.0)
-                ch_e.actual_tcp = (
-                    float(at_end[0]),
-                    float(at_end[1]),
-                    float(at_end[2]),
-                    float(prev_rpy_e[0]),
-                    float(prev_rpy_e[1]),
-                    float(prev_rpy_e[2]),
-                )
-            st_after_step = self._extract_step(mv)
-            if st_after_step > 0:
-                self._last_motion_end_step_by_arm[str(arm)] = max(
-                    self._last_motion_end_step_by_arm.get(str(arm), 0), st_after_step
-                )
-            return self._annotate_corridor_guard(
-                arm,
-                mv,
+            return self._finalize_goto_move(
+                raw_dispatch,
+                dispatch_lock,
+                arm=arm,
+                move_obj=mv,
                 target_xyz=p_goal_est,
                 pitch_deg=kw.get("pitch"),
                 yaw_deg=kw.get("yaw"),
                 start_z=float(p_cur_est[2]) if p_cur_est is not None else None,
+                st0_present=(st0 is not None),
+                sim_step_before=sim_step_before,
+                holding_before=holding_before,
+                embedded_open=embedded_open,
+                embedded_close=embedded_close,
             )
 
         p_cur = np.asarray(cur_at, dtype=np.float64)
@@ -1428,6 +1515,8 @@ class Sys0LiveMotionHook:
         ]
         seg_idx = 0
         hotswaps_this_goto = 0
+        seg_holding_after: Optional[bool] = None
+        seg_step_after = 0
         while pending_waypoints:
             seg_pt = pending_waypoints.pop(0)
             is_last_seg = len(pending_waypoints) == 0
@@ -1435,9 +1524,7 @@ class Sys0LiveMotionHook:
             # Send grip only on first segment (open on approach) or last segment (close)
             grip_arg = None
             if orig_grip is not None:
-                is_open_cmd = (isinstance(orig_grip, str) and orig_grip.lower() == "open") or (
-                    isinstance(orig_grip, (int, float)) and float(orig_grip) > 0.5
-                )
+                is_open_cmd, _ = self._classify_grip_cmd(orig_grip)
                 if (is_open_cmd and seg_idx == 0) or ((not is_open_cmd) and is_last_seg):
                     grip_arg = orig_grip
 
@@ -1454,8 +1541,25 @@ class Sys0LiveMotionHook:
             if at_now is not None and len(at_now) >= 3:
                 p_cur = np.asarray([float(at_now[0]), float(at_now[1]), float(at_now[2])], dtype=np.float64)
 
-            # Stop immediately if HexaShell reported blocked/dropped/not reached
-            if bool(getattr(last_move, "blocked", False)) or bool(getattr(last_move, "dropped", False)):
+            if (holding_before is True and not embedded_open) or (grip_arg is not None):
+                try:
+                    with dispatch_lock:
+                        st_seg = raw_dispatch("state", (), {})
+                    self._sync_engine_state(st_seg, arm)
+                    seg_holding_after = self._extract_holding(st_seg, arm)
+                    seg_step_after = max(seg_step_after, self._extract_step(st_seg))
+                except Exception as exc_seg:
+                    if self._is_episode_termination_exc(exc_seg):
+                        raise
+
+            # Stop immediately if HexaShell reported blocked/dropped/slipped-out
+            seg_dropped = self._detect_payload_drop(
+                last_move,
+                holding_before=holding_before,
+                holding_after=seg_holding_after,
+                intentional_release=embedded_open,
+            )
+            if bool(getattr(last_move, "blocked", False)) or seg_dropped:
                 break
 
             # Between segments: poll live pure-RGB monitor for dynamic target shift / sudden obstacle!
@@ -1471,9 +1575,13 @@ class Sys0LiveMotionHook:
                                 p_goal = new_goal
                                 hotswaps_this_goto += 1
                                 self.stats["midmotion_hot_swaps"] += 1
-                                # Codex P0-2 A: mark shift already applied for this goal_rev so pre-commit
-                                # cannot double-apply the same displacement!
-                                self._applied_midmotion_goal_rev_by_arm[str(arm)] = cur_goal_rev
+                                # Codex P0-2 A / P0-3 #3: record (goal_rev, obs_step, xy) so identical shift
+                                # is not double-applied at pre-commit while a genuinely NEW later shift still runs!
+                                self._applied_midmotion_shift_by_arm[str(arm)] = (
+                                    cur_goal_rev,
+                                    int(getattr(receipt, "obs_step", 0) or 0),
+                                    (float(p_goal[0]), float(p_goal[1])),
+                                )
                                 horiz_err = float(math.hypot(float(p_goal[0] - p_cur[0]), float(p_goal[1] - p_cur[1])))
                                 # Wave-7 RoboLive altitude-hold air re-alignment + VoxPoser backward-waypoint pruning
                                 if (
@@ -1522,13 +1630,109 @@ class Sys0LiveMotionHook:
                     pass
             if accumulated_notes and hasattr(last_move, "notes") and isinstance(last_move.notes, list):
                 last_move.notes.extend(accumulated_notes)
-        return self._annotate_corridor_guard(
-            arm,
-            last_move,
+        return self._finalize_goto_move(
+            raw_dispatch,
+            dispatch_lock,
+            arm=arm,
+            move_obj=last_move,
             target_xyz=p_goal,
             pitch_deg=kw.get("pitch"),
             yaw_deg=kw.get("yaw"),
             start_z=float(p_cur_est[2]) if p_cur_est is not None else None,
+            st0_present=(st0 is not None),
+            sim_step_before=sim_step_before,
+            holding_before=holding_before,
+            embedded_open=embedded_open,
+            embedded_close=embedded_close,
+            known_holding_after=seg_holding_after,
+            known_step_after=seg_step_after,
+        )
+
+    def _finalize_goto_move(
+        self,
+        raw_dispatch: Callable[[str, tuple, dict], Any],
+        dispatch_lock: Any,
+        *,
+        arm: str,
+        move_obj: Any,
+        target_xyz: Optional[Sequence[float]],
+        pitch_deg: Optional[float],
+        yaw_deg: Optional[float],
+        start_z: Optional[float],
+        st0_present: bool,
+        sim_step_before: int,
+        holding_before: Optional[bool],
+        embedded_open: bool,
+        embedded_close: bool,
+        known_holding_after: Optional[bool] = None,
+        known_step_after: int = 0,
+    ) -> Any:
+        """Sync live TCP, true absolute sim step, embedded grip rev, and P0-A drop detection after `goto`."""
+        holding_after = known_holding_after
+        sim_step_after = int(known_step_after or 0)
+        at_end = getattr(move_obj, "at", None) if move_obj is not None else None
+        if at_end is not None and len(at_end) >= 3 and arm in self.engine.dual_arm.channels:
+            ch_e = self.engine.dual_arm.channels[arm]
+            prev_rpy_e = ch_e.actual_tcp[3:6] if len(ch_e.actual_tcp) >= 6 else (0.0, 0.0, 0.0)
+            ch_e.actual_tcp = (
+                float(at_end[0]),
+                float(at_end[1]),
+                float(at_end[2]),
+                float(prev_rpy_e[0]),
+                float(prev_rpy_e[1]),
+                float(prev_rpy_e[2]),
+            )
+
+        need_post_state = (
+            holding_after is None
+            and (
+                (holding_before is True and not embedded_open and self.cfg.enable_rekep_drop_invariant_abort)
+                or embedded_open
+                or embedded_close
+            )
+        )
+        if need_post_state:
+            try:
+                with dispatch_lock:
+                    st_after = raw_dispatch("state", (), {})
+                self._sync_engine_state(st_after, arm)
+                holding_after = self._extract_holding(st_after, arm)
+                sim_step_after = max(sim_step_after, self._extract_step(st_after))
+            except Exception as exc:
+                if self._is_episode_termination_exc(exc):
+                    raise
+
+        # P0-2 / P0-3: ALWAYS store TRUE absolute sim step (NEVER bare `Move.steps` duration!).
+        move_dur = int(getattr(move_obj, "steps", 0) or 0) if move_obj is not None else 0
+        abs_end_step = sim_step_after if sim_step_after > 0 else (
+            (sim_step_before + move_dur) if st0_present else 0
+        )
+        if abs_end_step > 0:
+            self._last_motion_end_step_by_arm[str(arm)] = max(
+                self._last_motion_end_step_by_arm.get(str(arm), 0), abs_end_step
+            )
+
+        # P0-3 #2: embedded `goto(..., grip=...)` advances grasp_rev & clears stale retry keys just like `gripper()`.
+        if embedded_open:
+            self._last_pre_open_key_by_arm.pop(arm, None)
+            with self._lock:
+                self._grasp_rev_by_arm[str(arm)] = self._grasp_rev_by_arm.get(str(arm), 0) + 1
+        elif embedded_close:
+            self._last_pre_close_key_by_arm.pop(arm, None)
+            if holding_after is True:
+                with self._lock:
+                    self._grasp_rev_by_arm[str(arm)] = self._grasp_rev_by_arm.get(str(arm), 0) + 1
+
+        return self._annotate_corridor_guard(
+            arm,
+            move_obj,
+            target_xyz=target_xyz,
+            pitch_deg=pitch_deg,
+            yaw_deg=yaw_deg,
+            start_z=start_z,
+            holding_before=holding_before,
+            holding_after=holding_after,
+            intentional_release=embedded_open,
         )
 
     def _make_refused_grip(
@@ -1593,6 +1797,15 @@ class Sys0LiveMotionHook:
     def _is_episode_termination_exc(exc: BaseException) -> bool:
         if isinstance(exc, (StopIteration, SystemExit, KeyboardInterrupt)):
             return True
+        if type(exc).__name__ == "Stop":
+            return True
+        try:
+            from hexashell.kernel.host import Stop as HexaShellStop
+
+            if isinstance(exc, HexaShellStop):
+                return True
+        except Exception:
+            pass
         low = str(exc).lower()
         return any(tok in low for tok in ("episode_over", "episode ended", "step limit", "budget exhausted"))
 
@@ -1611,12 +1824,7 @@ class Sys0LiveMotionHook:
             arm = "single"
             opening = args[0] if len(args) >= 1 else kwargs.get("opening", "close")
 
-        is_close = (isinstance(opening, str) and opening.lower() == "close") or (
-            isinstance(opening, (int, float)) and float(opening) <= 0.05
-        )
-        is_open = (isinstance(opening, str) and opening.lower() == "open") or (
-            isinstance(opening, (int, float)) and float(opening) >= 0.50
-        )
+        is_open, is_close = self._classify_grip_cmd(opening)
 
         # Wave-5 <1ms Cached-Support Release Floor guard (prevents accidental high mid-air release):
         # Strictly passive unless `get_support_surface_z_fn` returns a known local surface Z at (x, y);
@@ -1660,13 +1868,14 @@ class Sys0LiveMotionHook:
                                     holding=True,
                                     opening=0.25,
                                 )
-            except Exception:
-                pass
+            except Exception as exc:
+                if self._is_episode_termination_exc(exc):
+                    raise
 
         # Pre-Close / Pre-Open visual check BEFORE entering commit_lock (Codex P0-2 & P0-3 hardened):
-        # 1) Retry suppression is bound to `(xy, grasp_rev, goal_rev)` — ONLY suppresses a refusal
-        #    for the SAME grasp and target revision (never across targets or new grasps!).
-        # 2) Every receipt is provenance-validated against `(episode, arm, grasp_rev, anchor_id, goal_rev, obs_step)`.
+        # 1) Retry suppression is bound to `(xy, grasp_rev, goal_rev, anchor_id, obs_step)` — ONLY suppresses
+        #    a refusal for the SAME grasp, target revision, and active anchor!
+        # 2) Every receipt is provenance-validated against `(episode, arm, grasp_rev, anchor_id, goal_rev, obs_step, generation)`.
         # 3) Pre-Open NEVER auto-shifts-and-drops (refuse-once + observed_new_xy); Pre-Close chase verifies
         #    BOTH legs (`reached and not blocked`), tracks real consumed steps, and never falls through on failure.
         chase_note = ""
@@ -1676,7 +1885,7 @@ class Sys0LiveMotionHook:
         cur_sim_step = 0
         skip_gate_retry = False
         want_pre_open_gate = False
-        _, _, cur_grasp_rev, _, cur_goal_rev, _ = self.get_binding_tuple(arm)
+        _, _, cur_grasp_rev, cur_anchor, cur_goal_rev, _ = self.get_binding_tuple(arm)
         if is_close or (is_open and self.cfg.enable_pre_open_chase):
             try:
                 with dispatch_lock:
@@ -1691,12 +1900,23 @@ class Sys0LiveMotionHook:
                     key_map = self._last_pre_close_key_by_arm if is_close else self._last_pre_open_key_by_arm
                     prev_key = key_map.get(arm)
                     if prev_key is not None:
-                        px, py, p_grasp, p_goal = prev_key
+                        px, py, p_grasp, p_goal, p_anc, p_obs_step = prev_key
                         d_retry = math.hypot(cur_xy_pre[0] - px, cur_xy_pre[1] - py)
-                        if d_retry <= 0.035 and p_grasp == cur_grasp_rev and p_goal == cur_goal_rev:
+                        if (
+                            d_retry <= 0.035
+                            and p_grasp == cur_grasp_rev
+                            and p_goal == cur_goal_rev
+                            and p_anc == cur_anchor
+                            and cur_sim_step >= p_obs_step
+                        ):
                             skip_gate_retry = True
                             key_map.pop(arm, None)
-                        elif d_retry >= 0.05 or p_grasp != cur_grasp_rev or p_goal != cur_goal_rev:
+                        elif (
+                            d_retry >= 0.05
+                            or p_grasp != cur_grasp_rev
+                            or p_goal != cur_goal_rev
+                            or p_anc != cur_anchor
+                        ):
                             key_map.pop(arm, None)
             except Exception as exc:
                 if self._is_episode_termination_exc(exc):
@@ -1735,7 +1955,14 @@ class Sys0LiveMotionHook:
                 if want_pre_open_gate and action_taken in ("hot_swap", "abort_replan"):
                     self.stats["pre_commit_intercepts"] += 1
                     if cur_xy_pre is not None:
-                        key_map[arm] = (cur_xy_pre[0], cur_xy_pre[1], cur_grasp_rev, cur_goal_rev)
+                        key_map[arm] = (
+                            cur_xy_pre[0],
+                            cur_xy_pre[1],
+                            cur_grasp_rev,
+                            cur_goal_rev,
+                            cur_anchor,
+                            cur_sim_step,
+                        )
                     res_hint = ""
                     if res_goal is not None and len(res_goal) >= 2:
                         res_hint = f" (observed_new_xy=({float(res_goal[0]):.3f}, {float(res_goal[1]):.3f}))"
@@ -1803,7 +2030,7 @@ class Sys0LiveMotionHook:
                             if bool(getattr(mv_leg2, "blocked", False)) or not bool(getattr(mv_leg2, "reached", True)):
                                 raise RuntimeError("chase_leg2_blocked_or_unreached")
                             self.stats["pre_commit_chase_swaps"] += 1
-                            key_map[arm] = (nx, ny, cur_grasp_rev, cur_goal_rev)
+                            key_map[arm] = (nx, ny, cur_grasp_rev, cur_goal_rev, cur_anchor, cur_sim_step)
                             chase_note = (
                                 f"[sys0_pre_commit_chase] shifted {pdist*100:.1f}cm to "
                                 f"({nx:.3f}, {ny:.3f}, {cz:.3f}) before gripper({opening!r})"
@@ -1821,7 +2048,14 @@ class Sys0LiveMotionHook:
                             if self._is_episode_termination_exc(exc2):
                                 raise
                         if cur_xy_pre is not None:
-                            key_map[arm] = (cur_xy_pre[0], cur_xy_pre[1], cur_grasp_rev, cur_goal_rev)
+                            key_map[arm] = (
+                                cur_xy_pre[0],
+                                cur_xy_pre[1],
+                                cur_grasp_rev,
+                                cur_goal_rev,
+                                cur_anchor,
+                                cur_sim_step,
+                            )
                         return self._make_refused_grip(
                             arm=arm,
                             holding=False,
@@ -1837,7 +2071,14 @@ class Sys0LiveMotionHook:
                 elif action_taken == "abort_replan":
                     self.stats["pre_commit_intercepts"] += 1
                     if cur_xy_pre is not None:
-                        key_map[arm] = (cur_xy_pre[0], cur_xy_pre[1], cur_grasp_rev, cur_goal_rev)
+                        key_map[arm] = (
+                            cur_xy_pre[0],
+                            cur_xy_pre[1],
+                            cur_grasp_rev,
+                            cur_goal_rev,
+                            cur_anchor,
+                            cur_sim_step,
+                        )
                     res_hint = ""
                     if res_goal is not None and len(res_goal) >= 2:
                         res_hint = f" (observed_new_xy=({float(res_goal[0]):.3f}, {float(res_goal[1]):.3f}))"
@@ -2117,8 +2358,9 @@ class Sys0LiveMotionHook:
                             )
                         self.stats["k4_recoveries"] += 1
                         return res
-                    except Exception:
-                        pass
+                    except Exception as exc:
+                        if self._is_episode_termination_exc(exc):
+                            raise
 
             # Prepare absolute resolved specs so `by=` is NEVER double-applied after a partial leg (`Bug 10`).
             fb_left = dict(left_spec)
@@ -2168,8 +2410,9 @@ class Sys0LiveMotionHook:
                             )
                         self.stats["k4_stagger_recoveries"] += 1
                         return res_stag
-                    except Exception:
-                        pass
+                    except Exception as exc:
+                        if self._is_episode_termination_exc(exc):
+                            raise
 
             # Fail-safe sequential fallback if K=4 2-leg & BiKC stagger still clash.
             res_l = self._run_arm_spec_sequential(raw_dispatch, dispatch_lock, "left", fb_left)
