@@ -171,6 +171,11 @@ class PrefetchEntry:
     invalidated: bool = False
 
 
+_CAMERA_NAME_TOKENS = frozenset(
+    {"head", "agentview", "agent", "agent_view", "front", "wrist", "left_wrist", "right_wrist", "eye_in_hand", "all", "auto"}
+)
+
+
 class SpeculativePerceptionPrefetcher:
     """Background SAM3 / perception prefetcher aligned with `@duplex-core` contract v0.2."""
 
@@ -187,7 +192,7 @@ class SpeculativePerceptionPrefetcher:
         self._lock = threading.Lock()
         self._entries: Dict[Tuple[str, str, str], PrefetchEntry] = {}
         self._min_valid_frame_id: int = 0
-        self._stats = {"submitted": 0, "hits": 0, "misses": 0, "invalidated": 0}
+        self._stats = {"submitted": 0, "hits": 0, "misses": 0, "invalidated": 0, "rejected_cam_query": 0}
 
     def reset(self) -> None:
         with self._lock:
@@ -222,6 +227,11 @@ class SpeculativePerceptionPrefetcher:
 
     def prefetch_perception(self, req: PrefetchRequest) -> bool:
         """Launch non-blocking background prefetch for `find`/`measure` detected in streaming AST."""
+        q_norm = " ".join(str(req.query or "").strip().lower().split())
+        if not q_norm or q_norm in _CAMERA_NAME_TOKENS:
+            with self._lock:
+                self._stats["rejected_cam_query"] += 1
+            return False
         k = self._key(req.op_kind, req.cam, req.query)
         with self._lock:
             if req.frame_id < self._min_valid_frame_id:

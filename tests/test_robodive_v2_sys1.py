@@ -17,6 +17,7 @@ from robodive_v2.sys1 import (
     FrameEnvelope,
     FrameValidityGate,
     JevVerdict,
+    LiveSimSys1Hook,
     ObjectAgnosticStallGuard,
     PreemptSignal,
     PureRGBMotionMonitor,
@@ -353,3 +354,72 @@ def test_frame_validity_gate_d07_d08_d09_d10_and_motion_preempt():
     # Reject non-pure-RGB provenance
     with pytest.raises(ValueError):
         PreemptSignal(event_id="bad", kind="sudden_obstacle", arm="single", frame_id=1, mono_ts=0.0, generation=1, obstacle_provenance="sim_gt_bbox")
+
+
+def test_live_sim_sys1_hook_end_to_end():
+    from types import SimpleNamespace
+    from robodive_v2.perception import PerceptionConfig, RoboDivePerceptionFacade
+
+    pose_gl = np.eye(4)
+    pose_gl[:3, 3] = [0.0, 0.0, 1.0]
+    cam = Camera("agentview", focal=320.0, pose=pose_gl, width=320, height=240)
+
+    def _scene(tx: int, ty: int) -> np.ndarray:
+        im = np.full((240, 320, 3), 135, dtype=np.uint8)
+        im[:35, :] = (65, 70, 80)
+        im[210:, :] = (90, 85, 75)
+        cv2.rectangle(im, (15, 50), (60, 110), (70, 120, 170), -1)
+        cv2.rectangle(im, (tx - 12, ty - 12), (tx + 12, ty + 12), (220, 40, 40), -1)
+        cv2.circle(im, (tx, ty), 6, (250, 240, 50), -1)
+        return im
+
+    class _MockHost:
+        def __init__(self, img):
+            self.img = img
+            self.tcp_x = 0.0
+            self.depth = False
+
+        def views(self):
+            return {"agentview": SimpleNamespace(image=self.img, camera=cam, robot=np.zeros((240, 320), dtype=bool))}
+
+        def _tcp(self):
+            t = np.eye(4)
+            t[0, 3] = self.tcp_x
+            t[2, 3] = 0.5
+            return t
+
+    facade = RoboDivePerceptionFacade(config=PerceptionConfig(enable_episode_thing_cache=True))
+    emitted = []
+    hook = LiveSimSys1Hook(PureRGBMotionMonitor(move_thresh_m=0.025), facade, on_preempt=emitted.append, benchmark="liberopro2")
+    assert hook.default_head_cam() == "agentview"
+
+    host = _MockHost(_scene(160, 120))
+    thing = SimpleNamespace(id=1, label="red block", found=True, center_xyz=(0.0, 0.0, 0.0), top=0.0, size=(0.05, 0.05, 0.05), on_z=-0.05, err_mm=2.0, views=["agentview", "wrist"], grip_yaw=0.0, round=False)
+    hook.on_after_dispatch("measure", ("red block",), {}, thing, host=host, sim_step=1)
+    assert facade.thing_cache.get("red block") is not None
+
+    # Arm tracking before non-contact goto
+    hook.on_before_dispatch("goto", ((0.0, 0.0, 0.05),), {"contact": False}, host=host, commit_locked=False)
+    assert hook.telemetry_snapshot()["tracks_armed"] == 1
+
+    # D08 blackout frame -> blocked by validity gate, zero PreemptSignal!
+    host.img = np.zeros((240, 320, 3), dtype=np.uint8)
+    rep_d08, sig_d08 = hook.on_after_dispatch("goto", ((0.0, 0.0, 0.05),), {}, None, host=host, sim_step=2)
+    assert rep_d08 is not None and rep_d08.blackout_or_low_var is True and sig_d08 is None
+
+    # D10 frozen frame while TCP moved -> blocked & invalidates ThingCache!
+    host.img = _scene(160, 120)
+    host.tcp_x = 0.05
+    rep_d10, sig_d10 = hook.on_after_dispatch("wait", (1,), {}, None, host=host, sim_step=3)
+    assert rep_d10 is not None and rep_d10.frozen_frame is True and sig_d10 is None
+    assert facade.thing_cache.get("red block") is None
+
+    # Real target shift +20px -> emits pure-RGB PreemptSignal!
+    host.img = _scene(180, 120)
+    rep_mv, sig_mv = hook.on_after_dispatch("goto", ((0.0, 0.0, 0.05),), {}, None, host=host, sim_step=4)
+    assert rep_mv is not None and rep_mv.valid is True
+    assert sig_mv is not None and sig_mv.kind == "target_moved"
+    assert len(emitted) == 1
+    assert hook.telemetry_snapshot()["preempt_emitted"] == 1
+    facade.close()
+
