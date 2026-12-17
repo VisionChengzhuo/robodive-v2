@@ -226,7 +226,7 @@ class Sam3TrackerHTTPClient:
         self,
         base_url: str = DEFAULT_TRACKER_SIDECAR_URL,
         *,
-        timeout_s: float = 0.45,
+        timeout_s: float = 1.50,
         occlusion_score_thresh: float = 0.50,
         min_area_px: int = 25,
         max_area_frac: float = 0.35,
@@ -275,10 +275,17 @@ class Sam3TrackerHTTPClient:
             self._conn = conn
         return self._conn
 
-    def _request_json(self, method: str, path: str, payload: Optional[Dict[str, Any]] = None) -> Tuple[int, Dict[str, Any]]:
+    def _request_json(
+        self,
+        method: str,
+        path: str,
+        payload: Optional[Dict[str, Any]] = None,
+        *,
+        bypass_circuit: bool = False,
+    ) -> Tuple[int, Dict[str, Any]]:
         now = time.monotonic()
         with self._lock:
-            if now < self._circuit_open_until:
+            if not bypass_circuit and now < self._circuit_open_until:
                 raise ConnectionError("tracker_circuit_open")
             body_bytes = json.dumps(payload).encode("utf-8") if payload is not None else b""
             headers = {"Connection": "keep-alive"}
@@ -296,6 +303,7 @@ class Sam3TrackerHTTPClient:
                     status = int(resp.status)
                     data = json.loads(raw.decode("utf-8")) if raw else {}
                     self._consecutive_errors = 0
+                    self._circuit_open_until = 0.0
                     return status, data if isinstance(data, dict) else {}
                 except (http.client.RemoteDisconnected, http.client.CannotSendRequest, BrokenPipeError, ConnectionResetError) as exc:
                     last_exc = exc
@@ -307,9 +315,10 @@ class Sam3TrackerHTTPClient:
                     self._close_conn_locked()
                     break
 
-            self._consecutive_errors += 1
-            if self._consecutive_errors >= self.max_consecutive_errors:
-                self._circuit_open_until = time.monotonic() + self.circuit_cooldown_s
+            if not bypass_circuit:
+                self._consecutive_errors += 1
+                if self._consecutive_errors >= self.max_consecutive_errors:
+                    self._circuit_open_until = time.monotonic() + self.circuit_cooldown_s
             raise ConnectionError(f"tracker_rpc_failed: {type(last_exc).__name__}: {last_exc}")
 
     def _parse_track_response(
@@ -510,7 +519,8 @@ class Sam3TrackerHTTPClient:
                 payload = {"track_id": str(track_id)}
             else:
                 payload = {"all": True}
-            self._request_json("POST", "/track/reset", payload)
+            # Bypass circuit breaker on reset so episode cleanup NEVER leaks remote tracks.
+            self._request_json("POST", "/track/reset", payload, bypass_circuit=True)
         except Exception:
             pass
 
