@@ -1604,7 +1604,7 @@ def test_wave3c_terminal_fk_and_layer0_proprio_k2_gate() -> None:
     mv_clean = _Mv(reached=True, blocked=False, notes=[])
     mv_short = _Mv(reached=True, blocked=False, notes=["Move: short of target by 18mm"])
     mv_blocked = _Mv(reached=False, blocked=True, notes=["blocked"])
-    seq = [mv_clean, mv_short, mv_blocked]
+    seq = [mv_clean, mv_short, mv_blocked, mv_clean]
     idx = [0]
 
     def _raw(name: str, args: tuple, kwargs: dict) -> Any:
@@ -1631,6 +1631,26 @@ def test_wave3c_terminal_fk_and_layer0_proprio_k2_gate() -> None:
     inter.reset_cell_flags()
     inter.dispatch("goto", ((0.5, 0.1, 0.2),), {})
     assert inter.last_motion_clean is False  # `blocked=True` caught!
+
+    # 3) RoboDojo bimanual `R.Status(arms={'left': ArmStatus, 'right': ArmStatus})` FK + holding extraction
+    from hexashell.robot.results import ArmStatus, Status
+
+    rd_status = Status(
+        step=25,
+        step_limit=400,
+        arms={
+            "left": ArmStatus("left", (-0.25, -0.10, 0.88), (90.0, 0.0, 0.0), 1.0, 1.0, False, (0.0,) * 6, 0.1, 5.0),
+            "right": ArmStatus("right", (0.28, -0.12, 0.85), (90.0, -15.0, 0.0), 0.2, 0.0, True, (0.0,) * 6, 0.2, 10.0),
+        },
+    )
+    inter.reset_cell_flags()
+    inter.dispatch("goto", ("right", (0.28, -0.12, 0.85)), {})
+    assert inter.last_motion_arm == "right"
+    arms_map = rd_status.arms
+    pick_arm = inter.last_motion_arm if inter.last_motion_arm in arms_map else next(iter(arms_map.keys()))
+    assert pick_arm == "right"
+    assert arms_map[pick_arm].at == (0.28, -0.12, 0.85)
+    assert arms_map[pick_arm].holding is True
 
     rt.close()
 

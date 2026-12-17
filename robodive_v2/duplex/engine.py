@@ -308,6 +308,7 @@ class DuplexDispatchInterceptor:
         self.saw_post_motion_measure_in_cell: bool = False
         self.last_motion_clean: bool = True
         self.last_frame_valid: bool = True
+        self.last_motion_arm: Optional[str] = None
 
     def reset_cell_flags(self) -> None:
         self.saw_motion_in_cell = False
@@ -316,6 +317,7 @@ class DuplexDispatchInterceptor:
         self.saw_post_motion_measure_in_cell = False
         self.last_motion_clean = True
         self.last_frame_valid = True
+        self.last_motion_arm = None
 
     def dispatch(self, name: str, args: tuple, kwargs: dict) -> Any:
         op = str(name or "").strip().lower()
@@ -395,16 +397,31 @@ class DuplexDispatchInterceptor:
                         with self._dispatch_lock:
                             result = self._raw_dispatch(name, args, kwargs)
             self._frame_counter += 1
+            if op in ("goto", "gripper", "home"):
+                res_arm = getattr(result, "arm", None)
+                if isinstance(res_arm, str) and res_arm.strip().lower() in ("left", "right"):
+                    self.last_motion_arm = res_arm.strip().lower()
+                elif args and isinstance(args[0], str) and args[0].strip().lower() in ("left", "right"):
+                    self.last_motion_arm = args[0].strip().lower()
+                elif isinstance(kwargs.get("arm"), str) and kwargs["arm"].strip().lower() in ("left", "right"):
+                    self.last_motion_arm = kwargs["arm"].strip().lower()
             if op in ("goto", "both", "home") and result is not None:
-                if (
-                    bool(getattr(result, "blocked", False))
-                    or bool(getattr(result, "dropped", False))
-                    or getattr(result, "reached", True) is False
-                    or getattr(result, "ok", True) is False
-                ):
-                    self.last_motion_clean = False
-                else:
-                    notes_r = getattr(result, "notes", None) or ()
+                moves_to_check = [result]
+                if op == "both":
+                    sub_l = getattr(result, "left", None)
+                    sub_r = getattr(result, "right", None)
+                    if sub_l is not None or sub_r is not None:
+                        moves_to_check = [m for m in (sub_l, sub_r) if m is not None]
+                for mv_r in moves_to_check:
+                    if (
+                        bool(getattr(mv_r, "blocked", False))
+                        or bool(getattr(mv_r, "dropped", False))
+                        or getattr(mv_r, "reached", True) is False
+                        or getattr(mv_r, "ok", True) is False
+                    ):
+                        self.last_motion_clean = False
+                        break
+                    notes_r = getattr(mv_r, "notes", None) or ()
                     for n_txt in notes_r:
                         nl = str(n_txt).lower()
                         if "short of target" in nl or "blocked" in nl or "jammed" in nl:
@@ -895,12 +912,42 @@ class DuplexEpisodeRunner:
             "deferred_k2": None,
         }
 
+        interceptor_ref: List[Optional[DuplexDispatchInterceptor]] = [None]
+
         def _get_current_fk() -> Mapping[str, Any]:
             try:
                 with dispatch_lock:
                     st = orig_dispatch("state", (), {})
                 if isinstance(st, Mapping):
                     return st
+                # RoboDojo bimanual `R.Status(arms={'left': ArmStatus(at, angles, holding), ...})`
+                arms_map = getattr(st, "arms", None)
+                if isinstance(arms_map, Mapping) and arms_map:
+                    pref_arm = interceptor_ref[0].last_motion_arm if interceptor_ref[0] is not None else None
+                    pick_arm = pref_arm if (pref_arm and pref_arm in arms_map) else next(iter(arms_map.keys()))
+                    arm_st = arms_map[pick_arm]
+                    at_a = getattr(arm_st, "at", None)
+                    ang_a = getattr(arm_st, "angles", None)
+                    hold_a = getattr(arm_st, "holding", None)
+                    out_rd: Dict[str, Any] = {
+                        "arm": str(pick_arm),
+                        "arms": {
+                            str(k): {
+                                "at": tuple(getattr(v, "at", ())) if getattr(v, "at", None) is not None else (),
+                                "angles": tuple(getattr(v, "angles", ())) if getattr(v, "angles", None) is not None else (),
+                                "holding": getattr(v, "holding", None),
+                            }
+                            for k, v in arms_map.items()
+                        },
+                    }
+                    if at_a is not None:
+                        out_rd["at"] = tuple(at_a)
+                    if ang_a is not None:
+                        out_rd["angles"] = tuple(ang_a)
+                    if hold_a is not None:
+                        out_rd["holding"] = bool(hold_a)
+                    return out_rd
+                # LIBERO single-arm `State(at, angles, holding)`
                 at = getattr(st, "at", None)
                 angles = getattr(st, "angles", None)
                 holding = getattr(st, "holding", None)
@@ -1078,6 +1125,7 @@ class DuplexEpisodeRunner:
             dispatch_lock=dispatch_lock,
             clock=self._clock,
         )
+        interceptor_ref[0] = interceptor
         self.active_session = session
         session.dispatch = interceptor.dispatch
         try:
