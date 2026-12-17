@@ -90,9 +90,9 @@ class PreemptConfig:
     rtc_blend_s: float = 0.14
     # Distance below which a terminal descent enters `commit_lock` (pre-grasp above stays hot-swappable).
     commit_lock_touchdown_m: float = 0.025
-    # D17 grasp-failure backoff window (in 20Hz steps; bounded to avoid stalling entire episode).
+    # D17 grasp-failure backoff window (in 20Hz steps; >=8cm lift clears transient grasp inhibition).
     grasp_fail_backoff_steps: Tuple[int, ...] = (12, 24, 40)
-    grasp_fail_retract_z_m: float = 0.04
+    grasp_fail_retract_z_m: float = 0.08
     # D20 contact-free joint/TCP jump smooth re-anchor thresholds.
     jump_reanchor_min_m: float = 0.020
     jump_reanchor_max_m: float = 0.250

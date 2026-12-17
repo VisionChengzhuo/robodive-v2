@@ -212,10 +212,16 @@ def build_robodojo_sys0_engine(
     from hexashell.motion.rig import ROBODOJO
 
     eff_rig = ROBODOJO if rig is None else rig
-    kin_by_arm = {
-        arm: HexaShellArmChainAdapter(arm_chain(arm, eff_rig), hs_ik)
-        for arm in eff_rig.arms
-    }
+    kin_by_arm = {}
+    for arm in eff_rig.arms:
+        adapter = HexaShellArmChainAdapter(arm_chain(arm, eff_rig), hs_ik)
+        # Wave-7: tighten ARX-X5 measured wrist joint5 physical limit (±1.52 rad) inside Sys0 IK/headroom.
+        if len(adapter.q_min) >= 6:
+            adapter.q_min = adapter.q_min.copy()
+            adapter.q_max = adapter.q_max.copy()
+            adapter.q_min[4] = max(float(adapter.q_min[4]), -1.52)
+            adapter.q_max[4] = min(float(adapter.q_max[4]), 1.52)
+        kin_by_arm[arm] = adapter
     engine = Sys0ControlEngine(
         kin_by_arm,
         initial_q_by_arm,

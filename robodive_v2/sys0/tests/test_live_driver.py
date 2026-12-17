@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 import sys
 import threading
 import unittest
@@ -803,6 +804,277 @@ class TestSys0LiveMotionHook(unittest.TestCase):
         self.assertEqual(len(hook.blocked_inventory._pose_buckets), 0)
         self.assertEqual(hook.stats["blocked_inventory_notes"], 0)
         self.assertEqual(hook.stats["wrist_headroom_notes"], 0)
+
+    def test_wave7_low_wrist_lift_and_short_move_not_executed_bugfix(self) -> None:
+        from hexashell.kernel.host import CallFailed
+
+        eng = build_liberopro2_panda_sys0_engine()
+        calls: List[Tuple[str, tuple, dict]] = []
+        state_at = [(0.55, 0.0, 0.14)]
+        state_ang = [(15.0, 0.0, 0.0)]  # low-altitude side grasp!
+        fail_non_dry = [False]
+
+        @dataclass
+        class _AngState:
+            at: Tuple[float, float, float]
+            angles: Tuple[float, float, float]
+            holding: bool = False
+            step: int = 10
+
+        def raw_dispatch(name: str, args: tuple, kwargs: dict) -> Any:
+            calls.append((name, args, dict(kwargs)))
+            if name == "state":
+                return _AngState(at=state_at[0], angles=state_ang[0], holding=False)
+            if name == "goto":
+                if kwargs.get("dry_run"):
+                    # Only approach-1.5cm retract probe succeeds!
+                    tgt = args[0]
+                    ok = float(tgt[0]) < 0.67
+                    return _MockMove(at=tgt, steps=0, reached=ok)
+                if fail_non_dry[0]:
+                    raise CallFailed("NotExecuted", "target slightly out of reach")
+                tgt = args[0]
+                state_at[0] = tgt
+                return _MockMove(at=tgt, steps=6, reached=True)
+            return None
+
+        hook = Sys0LiveMotionHook(
+            eng,
+            config=LiveMotionHookConfig(benchmark="liberopro2", enable_segmented_preempt=False),
+            on_rgb_frame_cb=lambda payload: (None, None),
+            is_dynamic_motion_detected_fn=lambda: True,
+        )
+        w = hook.wrap_dispatch(raw_dispatch, threading.RLock())
+
+        # 1. Low-altitude (z=0.14) side grasp (pitch=15) -> horizontal move with pitch=90 (|dp|=75>35)
+        # MUST first lift in-place +10cm (to z=0.24) preserving pitch=15, then move to target!
+        mv = w("goto", ((0.68, 0.12, 0.16),), {"pitch": 90, "yaw": 0})
+        goto_calls = [c for c in calls if c[0] == "goto"]
+        self.assertEqual(len(goto_calls), 2)
+        self.assertAlmostEqual(goto_calls[0][1][0][2], 0.24, places=3)
+        self.assertAlmostEqual(goto_calls[0][2]["pitch"], 15.0, places=1)
+        self.assertEqual(hook.stats["low_wrist_clearance_lifts"], 1)
+        self.assertTrue(any("sys0_low_wrist_lift" in n for n in mv.notes))
+
+        # 2. Distal r_xy > 0.74m caps clearance lift at z <= 0.22m!
+        calls.clear()
+        state_at[0] = (0.76, 0.0, 0.16)
+        state_ang[0] = (10.0, 0.0, 0.0)
+        w("goto", ((0.62, 0.10, 0.16),), {"pitch": 90, "yaw": 0})
+        goto_distal = [c for c in calls if c[0] == "goto"]
+        self.assertEqual(len(goto_distal), 2)
+        self.assertAlmostEqual(goto_distal[0][1][0][2], 0.22, places=3)
+
+        # 3. Normal top-down grasp (pitch=88 -> 90, |dp|=2<=35) -> 0 lifts, 0 step tax!
+        calls.clear()
+        state_at[0] = (0.55, 0.0, 0.14)
+        state_ang[0] = (88.0, 0.0, 0.0)
+        w("goto", ((0.65, 0.05, 0.12),), {"pitch": 90, "yaw": 0})
+        self.assertEqual(len([c for c in calls if c[0] == "goto"]), 1)
+        self.assertEqual(hook.stats["low_wrist_clearance_lifts"], 2)
+
+        # 4. #351-2 bugfix: dynamic mode ON + short (<22cm) goto raising NotExecuted MUST NOT bypass
+        # zero-step IK probes (including approach-1.5cm)!
+        fail_non_dry[0] = True
+        state_at[0] = (0.58, 0.0, 0.18)
+        state_ang[0] = (90.0, 0.0, 0.0)
+        with self.assertRaises(CallFailed) as ctx:
+            w("goto", ((0.68, 0.0, 0.18),), {"pitch": 90, "yaw": 0})
+        self.assertIn("approach-1.5cm", ctx.exception.text)
+
+    def test_wave7_empty_yaw_flip_auto_retry_and_thin_object_guard(self) -> None:
+        from hexashell.kernel.host import CallFailed
+
+        eng = build_liberopro2_panda_sys0_engine()
+        state_holder = [{"holding": False, "goal": 1.0, "gripper": 1.0}]
+
+        @dataclass
+        class _ThinState:
+            at: Tuple[float, float, float]
+            holding: bool
+            goal: float
+            gripper: float
+            step: int = 12
+
+        def raw_dispatch(name: str, args: tuple, kwargs: dict) -> Any:
+            if name == "state":
+                s = state_holder[0]
+                return _ThinState(at=(0.55, 0.0, 0.18), holding=s["holding"], goal=s["goal"], gripper=s["gripper"])
+            if name == "goto":
+                yaw = kwargs.get("yaw", 0.0)
+                if yaw is not None and abs(float(yaw) - (-170.0)) < 2.0:
+                    return _MockMove(at=args[0], steps=0 if kwargs.get("dry_run") else 7, reached=True)
+                if kwargs.get("dry_run"):
+                    return _MockMove(at=args[0], steps=0, reached=False)
+                raise CallFailed("NotExecuted", "wrist limit at yaw=10")
+            return None
+
+        hook = Sys0LiveMotionHook(eng, config=LiveMotionHookConfig(benchmark="liberopro2"))
+        w = hook.wrap_dispatch(raw_dispatch, threading.RLock())
+
+        # 1. Empty-hand NotExecuted auto-retries yaw=-170 transparently in SAME turn!
+        mv = w("goto", ((0.62, -0.05, 0.05),), {"pitch": 90, "yaw": 10})
+        self.assertTrue(mv.reached)
+        self.assertEqual(hook.stats["yaw_flip_auto_retries"], 1)
+        self.assertTrue(any("sys0_yaw_flip_retry" in n for n in mv.notes))
+
+        # 2. Thin held object (holding=False, goal=0.0, gripper=0.025) MUST NOT flip yaw±180!
+        state_holder[0] = {"holding": False, "goal": 0.0, "gripper": 0.025}
+        with self.assertRaises(CallFailed) as ctx:
+            w("goto", ((0.62, -0.05, 0.05),), {"pitch": 90, "yaw": 10})
+        self.assertEqual(hook.stats["yaw_flip_auto_retries"], 1)
+        self.assertNotIn("Rz180", ctx.exception.text)
+
+    def test_wave7_on_demand_dynamic_air_realign_and_rekep_drop_abort(self) -> None:
+        eng = build_liberopro2_panda_sys0_engine()
+        dyn_flag = [False]
+        drop_flag = [False]
+        seg_targets: List[Tuple[float, float, float]] = []
+
+        def raw_dispatch(name: str, args: tuple, kwargs: dict) -> Any:
+            if name == "state":
+                return _MockState(at=(0.25, 0.0, 0.24), holding=False)
+            if name == "image":
+                return np.zeros((32, 32, 3), dtype=np.uint8)
+            if name == "goto":
+                tgt = args[0]
+                seg_targets.append(tgt)
+                return _MockMove(at=tgt, steps=8, reached=True, dropped=drop_flag[0])
+            return None
+
+        def on_rgb(_payload: dict) -> Tuple[Any, Any]:
+            return (
+                None,
+                PreemptReceipt(
+                    accepted=True,
+                    deferred_commit_lock=False,
+                    action_taken="hot_swap",
+                    preempt_latency_ms=0.05,
+                    arm="single",
+                    residual_goal=(0.58, 0.08, 0.06, math.pi, 0.0, 0.0),
+                    reason="target_moved",
+                ),
+            )
+
+        hook = Sys0LiveMotionHook(
+            eng,
+            config=LiveMotionHookConfig(benchmark="liberopro2", enable_segmented_preempt=False),
+            on_rgb_frame_cb=on_rgb,
+            is_dynamic_motion_detected_fn=lambda: dyn_flag[0],
+        )
+        w = hook.wrap_dispatch(raw_dispatch, threading.RLock())
+
+        # 1. Static episode (dyn_flag=False): 0 segmented gotos (0 step tax!)
+        w("goto", ((0.55, 0.0, 0.06),), {})
+        self.assertEqual(hook.stats["segmented_gotos"], 0)
+        self.assertEqual(len(seg_targets), 1)
+
+        # 2. Dynamic episode (dyn_flag=True): 1-midpoint hot_swap while elevated -> altitude-hold air re-align!
+        seg_targets.clear()
+        dyn_flag[0] = True
+        mv_dyn = w("goto", ((0.55, 0.0, 0.06),), {})
+        self.assertEqual(hook.stats["segmented_gotos"], 1)
+        self.assertEqual(hook.stats["air_realign_hotswaps"], 1)
+        self.assertTrue(any("altitude-hold air re-align" in n for n in mv_dyn.notes))
+        # Second segment holds elevated Z over new XY (0.58, 0.08) before descending to z=0.06!
+        self.assertGreaterEqual(len(seg_targets), 3)
+        self.assertAlmostEqual(seg_targets[1][0], 0.58, places=3)
+        self.assertAlmostEqual(seg_targets[1][1], 0.08, places=3)
+        self.assertGreater(seg_targets[1][2], 0.10)
+        self.assertAlmostEqual(seg_targets[-1][2], 0.06, places=3)
+
+        # 3. ReKep drop path-invariant immediate cell abort latch!
+        dyn_flag[0] = False
+        drop_flag[0] = True
+        mv_drop = w("goto", ((0.40, 0.0, 0.20),), {})
+        self.assertEqual(hook.stats["rekep_invariant_aborts"], 1)
+        self.assertTrue(any("sys0_invariant_abort" in n for n in mv_drop.notes))
+        self.assertEqual(hook.consume_cell_abort_reason(), "rekep_drop_invariant:single")
+        self.assertIsNone(hook.consume_cell_abort_reason())
+
+    def test_wave7_robodojo_both_target_rpy_and_bikc_stagger(self) -> None:
+        q_init = {
+            "left": np.array([0.0, 0.6, 0.8, -0.6, 0.0, 0.0], dtype=np.float64),
+            "right": np.array([0.0, 0.6, 0.8, -0.6, 0.0, 0.0], dtype=np.float64),
+        }
+        eng = build_robodojo_sys0_engine(q_init)
+        # Verify _spec_target_rpy forwards explicit degrees as radians cleanly
+        rpy = Sys0LiveMotionHook._spec_target_rpy({"pitch": 60.0, "yaw": -90.0}, (0.1, 0.2, 0.3))
+        self.assertAlmostEqual(rpy[0], 0.1, places=5)
+        self.assertAlmostEqual(rpy[1], math.radians(60.0), places=5)
+        self.assertAlmostEqual(rpy[2], math.radians(-90.0), places=5)
+
+        @dataclass
+        class _ArmSt:
+            at: Tuple[float, float, float]
+            joints: Tuple[float, ...]
+            holding: bool = False
+
+        @dataclass
+        class _DualSt:
+            left: _ArmSt
+            right: _ArmSt
+            step: int = 5
+
+        stagger_calls: List[Tuple[str, tuple, dict]] = []
+        staggered_done = [False]
+
+        def raw_dispatch(name: str, args: tuple, kwargs: dict) -> Any:
+            stagger_calls.append((name, args, dict(kwargs)))
+            if name == "state":
+                return _DualSt(
+                    left=_ArmSt(at=(0.20, 0.20, 1.00), joints=tuple(q_init["left"])),
+                    right=_ArmSt(at=(0.20, -0.20, 1.00), joints=tuple(q_init["right"])),
+                )
+            if name == "goto":
+                # Leading arm 35% stagger leg MUST strip `grip`!
+                self.assertNotIn("grip", kwargs)
+                staggered_done[0] = True
+                return _MockMove(at=args[1], steps=4, reached=True)
+            if name == "both":
+                if not staggered_done[0]:
+                    raise RuntimeError("arms would come within 4 cm of each other")
+                return _MockMove(at=(0.40, 0.0, 1.00), steps=10, reached=True)
+            return None
+
+        hook = Sys0LiveMotionHook(eng, config=LiveMotionHookConfig(benchmark="robodojo"))
+        # Force K=4 planner to fail so BiKC 35% stagger path is exercised directly!
+        eng.both = lambda *a, **kw: type("_FailK4", (), {"ok": False})()
+        w = hook.wrap_dispatch(raw_dispatch, threading.RLock())
+
+        # Left arm has longer travel (0.30m vs right 0.10m) -> left advances 35% first, then `both()` succeeds!
+        res = w(
+            "both",
+            (),
+            {
+                "left": {"xyz": (0.50, 0.20, 1.00), "pitch": 60.0, "grip": "close"},
+                "right": {"xyz": (0.30, -0.20, 1.00), "pitch": 60.0},
+            },
+        )
+        self.assertTrue(res.reached)
+        self.assertEqual(hook.stats["k4_stagger_recoveries"], 1)
+        self.assertEqual(hook.stats["k4_sequential_fallbacks"], 0)
+        gotos = [c for c in stagger_calls if c[0] == "goto"]
+        self.assertEqual(len(gotos), 1)
+        self.assertEqual(gotos[0][1][0], "left")
+        self.assertAlmostEqual(gotos[0][1][1][0], 0.20 + 0.35 * 0.30, places=3)
+
+        # Verify #360 fix: RoboDojo soft/thin grasps (holding=False) MUST NOT fire D17 backoff!
+        def rd_grip_dispatch(name: str, args: tuple, kwargs: dict) -> Any:
+            if name == "state":
+                return _DualSt(
+                    left=_ArmSt(at=(0.20, 0.20, 1.00), joints=tuple(q_init["left"])),
+                    right=_ArmSt(at=(0.20, -0.20, 1.00), joints=tuple(q_init["right"])),
+                )
+            if name == "gripper":
+                return _MockGrip(holding=False)
+            return None
+
+        w_rd = hook.wrap_dispatch(rd_grip_dispatch, threading.RLock())
+        for _ in range(4):
+            g_rd = w_rd("gripper", ("left", "close"), {})
+            self.assertFalse(any("d17_backoff" in n for n in g_rd.notes))
+        self.assertEqual(hook.stats["d17_backoffs"], 0)
 
 
 if __name__ == "__main__":

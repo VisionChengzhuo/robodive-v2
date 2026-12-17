@@ -96,6 +96,34 @@ def slerp_rotmat(R_start: np.ndarray, R_end: np.ndarray, s: float) -> np.ndarray
     return rotvec_to_rotmat(t * rv) @ np.asarray(R_start, dtype=np.float64)
 
 
+def prune_backward_waypoints(
+    cur_xyz: Sequence[float],
+    waypoints: Sequence[Sequence[float]],
+    goal_xyz: Optional[Sequence[float]] = None,
+) -> List[Tuple[float, float, float]]:
+    """VoxPoser-style backward-waypoint pruning for hot_swap chases (pure NumPy, 0ms).
+
+    Drops intermediate waypoints whose vector from `cur_xyz` points backward relative to
+    `goal_xyz - cur_xyz` (`dot <= 0`), always retaining the final goal waypoint.
+    """
+    if not waypoints:
+        return []
+    cur = np.asarray(cur_xyz, dtype=np.float64).reshape(3)
+    pts = [np.asarray(w, dtype=np.float64).reshape(3) for w in waypoints]
+    goal = np.asarray(goal_xyz, dtype=np.float64).reshape(3) if goal_xyz is not None else pts[-1]
+    to_goal = goal - cur
+    goal_norm = float(np.linalg.norm(to_goal))
+    if goal_norm < 1e-6:
+        return [(float(goal[0]), float(goal[1]), float(goal[2]))]
+    kept: List[Tuple[float, float, float]] = []
+    for p in pts[:-1]:
+        if float(np.dot(p - cur, to_goal)) > 0.0:
+            kept.append((float(p[0]), float(p[1]), float(p[2])))
+    last = pts[-1]
+    kept.append((float(last[0]), float(last[1]), float(last[2])))
+    return kept
+
+
 def _norm3(v: np.ndarray) -> float:
     return math.sqrt(float(v[0] * v[0] + v[1] * v[1] + v[2] * v[2]))
 
