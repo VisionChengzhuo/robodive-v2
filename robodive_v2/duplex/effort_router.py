@@ -141,6 +141,7 @@ class EffortRoutingContext:
     prev_had_unlocalized_or_rough: bool = False
     measured_thing_count: int = 0
     holding_now: bool = False
+    is_bimanual: bool = False
     low_budget_urgency: bool = False
     verify_finish_escalation: bool = False
     # Optional Wave-7 signals (backward-compatible defaults)
@@ -236,16 +237,17 @@ class AdaptiveEffortRouter:
         *,
         holding_now: bool = False,
         stream_done: bool = True,
+        is_bimanual: bool = False,
     ) -> Tuple[bool, EffortLevel, str]:
         """True-overlap & consecutive-reject K=2 admission gate (active in ALL modes!).
 
         Prevents wasted K=2 proxy floods on short 1.5-2.5s single-arm motions while
         preserving full K=2 overlap on long 6-15s physical motions.
         """
-        # Single-arm `high` ceiling skips mid-stream holding K=2 to avoid split-turn tax;
-        # `xhigh` long-motion trajectories allow mid-stream K=2 (runtime `k2_block_irreversible_release`
-        # + post-stream `invalidate_all()` strictly guard against accidental release).
-        if holding_now and (not stream_done) and self.base_effort == "high":
+        # Single-arm (`not is_bimanual`) skips mid-stream holding K=2 to avoid split-turn tax;
+        # bimanual (`is_bimanual=True`) tool-use trajectories allow mid-stream K=2 (runtime
+        # `k2_block_irreversible_release` + runtime release invalidation strictly guard safety).
+        if holding_now and (not stream_done) and (not is_bimanual):
             with self._lock:
                 self._k2_gate_skips += 1
             return False, self.base_effort, "k2_skip_holding_midstream"
@@ -344,9 +346,9 @@ class AdaptiveEffortRouter:
             return EffortDecision(effort=self.base_effort, reason="recover_unlocalized_or_rough", escalated=True)
         if ctx.measured_thing_count < 2:
             return EffortDecision(effort=self.base_effort, reason="explore_unmeasured_scene", escalated=True)
-        if ctx.holding_now and self.base_effort == "high":
-            # ER-12/ER-17 (#390/#456): lock `high` ceiling during holding for single-arm release
-            # precision; `xhigh` ceiling cruises cleanly at `medium` even while holding a tool.
+        if ctx.holding_now and (not ctx.is_bimanual):
+            # Wave-8c P1-6: decoupled from effort level -> keyed purely on arm capability!
+            # Single-arm precision carry/release locks base_effort; bimanual tool-use cruises cleanly.
             return EffortDecision(effort=self.base_effort, reason="holding_precision_base", escalated=True)
         if ctx.low_budget_urgency:
             return EffortDecision(effort=self.base_effort, reason="late_turn_or_step_urgency", escalated=True)
@@ -404,9 +406,8 @@ class AdaptiveEffortRouter:
                 return self._escalate_v2("recover_hard_unlocalized")
             if ctx.measured_thing_count < 2:
                 return EffortDecision(effort=self.base_effort, reason="explore_unmeasured_scene", escalated=True)
-            if ctx.holding_now and self.base_effort == "high":
-                # ER-12/ER-17 (#390/#456): lock `high` ceiling during holding for single-arm release
-                # precision; `xhigh` ceiling cruises cleanly at `medium` even while holding a tool.
+            if ctx.holding_now and (not ctx.is_bimanual):
+                # Wave-8c P1-6: decoupled from effort level -> keyed purely on arm capability!
                 return EffortDecision(effort=self.base_effort, reason="holding_precision_base", escalated=True)
             if ctx.low_budget_urgency:
                 return EffortDecision(effort=self.base_effort, reason="late_turn_or_step_urgency", escalated=True)

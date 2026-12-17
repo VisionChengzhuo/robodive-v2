@@ -91,7 +91,7 @@ ROBODIVE_V2_PROMPT_W8_FAST = """
 
 This runtime executes top-level Python statements incrementally as you stream them and prefetches perception queries concurrently with streaming:
 
-1. **Move-First on Turn 1 (zero idle first turns)**: Place `robot.measure(...)` calls at the top of the cell so they prefetch while streaming. Check `Thing` validity with `t.found` (never `t.ok`; only `Move` has `.ok`/`.reached` and `Grip` has `.holding`). Whenever the pick target has `t.found` (without `t.warning`) and the destination is also cleanly localized (`dest.found` without `t.warning`), chain `approach -> descend -> gripper close -> if g.holding: lift -> transit above destination` in the SAME concise cell (~6–12 lines). If the destination has `t.warning` (rough localization), grasp and lift cleanly first before verifying the destination. If the destination is `not found`, move empty-handed above the destination region in the SAME Turn-1 cell to localize it with an unobstructed wrist view BEFORE closing the gripper (a held object can occlude the wrist camera).
+1. **Move-First on Turn 1 (zero idle first turns)**: Place `robot.measure(...)` calls at the top of the cell so they prefetch while streaming. Check `Thing` validity with `t.found` (never `t.ok`; only `Move` has `.ok`/`.reached` and `Grip` has `.holding`). Whenever the pick target is cleanly localized (`t.found and not t.warning`) and the destination is also cleanly localized (`dest.found and not dest.warning`), chain `approach -> descend -> gripper close -> if g.holding: lift -> transit above destination` in the SAME concise cell (~6–12 lines). If the destination has `dest.warning` (rough localization), grasp and lift cleanly first before verifying the destination. If the destination is `not found`, move empty-handed above the destination region in the SAME Turn-1 cell to localize it with an unobstructed wrist view BEFORE closing the gripper (a held object can occlude the wrist camera).
 2. **Preserve precision on tight contacts & releases**: For tight/articulated contact alignment, uncertain targets (`not t.found` or `t.warning`), or before an unverified release, use `dry_run=True` to verify reachability and call `robot.look()` before committing. Keep wrist orientation consistent across consecutive moves to conserve step budget.
 3. **Skip redundant confirmation turns & follow motion notes**: Never spend a reply solely to call `robot.look()` or `print(robot.state())` after a clean free-space move (`m.ok` / `g.holding`)—the runtime already appends post-motion state. If a motion returns `BLOCKED`, `short of target`, or `NotExecuted`, read its `notes` and adjust clearance or approach angle rather than repeating the identical move.
 """
@@ -102,7 +102,7 @@ ROBODIVE_V2_PROMPT_W6B_GOLD = """
 
 This runtime executes top-level Python statements incrementally as you stream them and prefetches perception queries concurrently with streaming:
 
-1. **Move-First with unobstructed destination view**: Place `robot.measure(...)` calls near the top of the cell so they prefetch while streaming. Check `Thing` validity with `t.found` (never `t.ok`; only `Move` has `.ok`/`.reached` and `Grip` has `.holding`). Chain `approach -> descend -> gripper close -> if g.holding: lift` (and transit above the destination only when the destination is also cleanly localized: `dest.found` without `t.warning`) in the SAME concise cell (~5–12 lines) when the pick target has `t.found` (without `t.warning`); if the destination has `t.warning`, grasp and lift cleanly first before verifying the destination; if the destination is `not found`, move empty-handed above the destination region to localize it with an unobstructed wrist view BEFORE closing the gripper (a held object can occlude the wrist camera).
+1. **Move-First with unobstructed destination view**: Place `robot.measure(...)` calls near the top of the cell so they prefetch while streaming. Check `Thing` validity with `t.found` (never `t.ok`; only `Move` has `.ok`/`.reached` and `Grip` has `.holding`). Chain `approach -> descend -> gripper close -> if g.holding: lift` (and transit above the destination only when the destination is also cleanly localized: `dest.found and not dest.warning`) in the SAME concise cell (~5–12 lines) when the pick target is cleanly localized (`t.found and not t.warning`); if the destination has `dest.warning`, grasp and lift cleanly first before verifying the destination; if the destination is `not found`, move empty-handed above the destination region to localize it with an unobstructed wrist view BEFORE closing the gripper (a held object can occlude the wrist camera).
 2. **Preserve precision on tight contacts & releases**: For tight/articulated contact alignment, uncertain targets (`not t.found` or `t.warning`), or before an unverified release, use `dry_run=True` to verify reachability and call `robot.look()` before committing. Keep wrist orientation consistent across consecutive moves to conserve step budget.
 3. **Skip redundant confirmation turns & follow motion notes**: Never spend a reply solely to call `robot.look()` or `print(robot.state())` after a clean free-space move (`m.ok` / `g.holding`). If a motion returns `BLOCKED`, `short of target`, or `NotExecuted`, read its `notes` and adjust clearance or approach angle rather than repeating the identical move.
 """
@@ -523,6 +523,7 @@ class DuplexDispatchInterceptor:
         on_async_cruise_enter: Optional[Callable[[str, tuple, dict], None]] = None,
         on_before_dispatch: Optional[Callable[[str, tuple, dict, bool], None]] = None,
         on_after_dispatch: Optional[Callable[[str, tuple, dict, Any, bool], None]] = None,
+        on_runtime_state_mutation: Optional[Callable[[str, str], None]] = None,
         sys0_manages_gripper_commit_lock: bool = False,
         dispatch_lock: Optional[threading.RLock] = None,
         clock: Optional[Callable[[], float]] = None,
@@ -539,6 +540,7 @@ class DuplexDispatchInterceptor:
         self._on_async_cruise_enter = on_async_cruise_enter
         self._on_before_dispatch = on_before_dispatch
         self._on_after_dispatch = on_after_dispatch
+        self._on_runtime_state_mutation = on_runtime_state_mutation
         self._sys0_manages_gripper_commit_lock = bool(sys0_manages_gripper_commit_lock)
         self._dispatch_lock = dispatch_lock or threading.RLock()
         self._clock = clock
@@ -560,8 +562,18 @@ class DuplexDispatchInterceptor:
         # slower dual-arm physics/rendering (~25 s/m) without benchmark hardcoding!
         self.wall_s_per_m_ema: float = 0.0
         # Wave-7b Bug 3 (#379): runtime irreversible release guard for K=2 speculative standby cells
-        # (catches hidden helper-function `gripper('open')` calls defined in earlier REPL turns!).
+        # (catches hidden helper-function `gripper('open')` / `goto(..., grip=...)` / `both(grip=...)` calls!).
         self.k2_block_irreversible_release: bool = False
+        # Wave-8c Codex P0-1: per-arm runtime grasp/release/home/contact revision counters & cell flags
+        # (immune to user-defined helper functions like `grip(R, 'open')` that hide from static AST!).
+        self.grasp_rev_by_arm: Dict[str, int] = {}
+        self.release_rev_by_arm: Dict[str, int] = {}
+        self.home_rev: int = 0
+        self.contact_rev: int = 0
+        self.saw_runtime_release_in_cell: bool = False
+        self.saw_runtime_close_in_cell: bool = False
+        self.saw_runtime_home_in_cell: bool = False
+        self.saw_runtime_contact_in_cell: bool = False
 
     def reset_cell_flags(self) -> None:
         self.saw_motion_in_cell = False
@@ -576,6 +588,62 @@ class DuplexDispatchInterceptor:
         self.last_motion_arm = None
         self.motion_goto_count = 0
         self.motion_in_flight = False
+        self.saw_runtime_release_in_cell = False
+        self.saw_runtime_close_in_cell = False
+        self.saw_runtime_home_in_cell = False
+        self.saw_runtime_contact_in_cell = False
+
+    @staticmethod
+    def _classify_runtime_grip_ops(op: str, args: tuple, kwargs: dict) -> Tuple[bool, bool, str]:
+        """Normalize gripper open/close across ALL motion APIs (`gripper`, `both`, AND `goto(..., grip=...)`)."""
+        has_open = False
+        has_close = False
+        arm = "single"
+
+        def _check_val(val: Any) -> None:
+            nonlocal has_open, has_close
+            if isinstance(val, str):
+                s = val.strip().lower()
+                if s == "open":
+                    has_open = True
+                elif s == "close":
+                    has_close = True
+            elif isinstance(val, (int, float)) and not isinstance(val, bool):
+                if float(val) > 0.1:
+                    has_open = True
+                else:
+                    has_close = True
+
+        if op == "gripper":
+            for a in args:
+                if isinstance(a, str) and a.strip().lower() in ("left", "right"):
+                    arm = a.strip().lower()
+                else:
+                    _check_val(a)
+            if isinstance(kwargs.get("arm"), str) and kwargs["arm"].strip().lower() in ("left", "right"):
+                arm = kwargs["arm"].strip().lower()
+            for kw_k in ("action", "cmd", "state", "width", "grip"):
+                if kw_k in kwargs:
+                    _check_val(kwargs.get(kw_k))
+        elif op == "goto":
+            if len(args) >= 1 and isinstance(args[0], str) and args[0].strip().lower() in ("left", "right"):
+                arm = args[0].strip().lower()
+            elif isinstance(kwargs.get("arm"), str) and kwargs["arm"].strip().lower() in ("left", "right"):
+                arm = kwargs["arm"].strip().lower()
+            for kw_k in ("grip", "gripper", "opening"):
+                if kw_k in kwargs and kwargs.get(kw_k) is not None:
+                    _check_val(kwargs.get(kw_k))
+        elif op == "both":
+            arm = "bimanual"
+            for idx_a, arm_k in enumerate(("left", "right")):
+                sp = kwargs.get(arm_k) if arm_k in kwargs else (args[idx_a] if len(args) > idx_a else None)
+                if isinstance(sp, Mapping):
+                    for kw_k in ("grip", "gripper", "opening"):
+                        if kw_k in sp and sp.get(kw_k) is not None:
+                            _check_val(sp.get(kw_k))
+                            if arm == "bimanual":
+                                arm = arm_k
+        return has_open, has_close, arm
 
     def dispatch(self, name: str, args: tuple, kwargs: dict) -> Any:
         op = str(name or "").strip().lower()
@@ -635,36 +703,44 @@ class DuplexDispatchInterceptor:
 
         # Motion calls
         if op in ("goto", "gripper", "home", "wait", "arc", "both"):
-            # Wave-7b Bug 3 (#379): runtime hard-block against irreversible release inside ANY
-            # K=2 speculative standby cell (even if wrapped inside an earlier-turn helper function!).
-            if self.k2_block_irreversible_release:
-                is_open_release = False
-                if op == "gripper":
-                    for a in args:
-                        if isinstance(a, str) and a.strip().lower() == "open":
-                            is_open_release = True
-                        elif isinstance(a, (int, float)) and not isinstance(a, bool) and float(a) > 0.1:
-                            is_open_release = True
-                    for kw_k in ("action", "cmd", "state", "width", "grip"):
-                        kv = kwargs.get(kw_k)
-                        if isinstance(kv, str) and kv.strip().lower() == "open":
-                            is_open_release = True
-                        elif isinstance(kv, (int, float)) and not isinstance(kv, bool) and float(kv) > 0.1:
-                            is_open_release = True
-                elif op == "both":
-                    for arm_k in ("left", "right"):
-                        sp = kwargs.get(arm_k)
-                        if isinstance(sp, Mapping):
-                            gv = sp.get("grip")
-                            if isinstance(gv, str) and gv.strip().lower() == "open":
-                                is_open_release = True
-                            elif isinstance(gv, (int, float)) and not isinstance(gv, bool) and float(gv) > 0.1:
-                                is_open_release = True
-                if is_open_release:
-                    raise RuntimeError(
-                        "K=2 speculative standby blocked at runtime from executing irreversible "
-                        "gripper open/release; replan with a fresh visual observation."
-                    )
+            # Wave-7b Bug 3 + Wave-8c Codex P0-1: runtime hard-block against irreversible release
+            # across ALL motion APIs (`gripper`, `both`, AND `goto(..., grip=...)`, including helpers!).
+            rt_open, rt_close, rt_arm = self._classify_runtime_grip_ops(op, args, kwargs)
+            rt_contact = bool(kwargs.get("contact", False)) or (
+                op == "both"
+                and any(
+                    isinstance(kwargs.get(ak) if ak in kwargs else (args[i] if len(args) > i else None), Mapping)
+                    and bool((kwargs.get(ak) if ak in kwargs else args[i]).get("contact", False))
+                    for i, ak in enumerate(("left", "right"))
+                )
+            )
+            if self.k2_block_irreversible_release and rt_open:
+                raise RuntimeError(
+                    "K=2 speculative standby blocked at runtime from executing irreversible "
+                    "gripper open/release; replan with a fresh visual observation."
+                )
+            # Track runtime foreground state mutations (immune to helper functions like `grip(R, 'open')`)
+            # and immediately invalidate any speculative K=2 standby before dispatch!
+            if rt_open:
+                self.saw_runtime_release_in_cell = True
+                self.release_rev_by_arm[rt_arm] = self.release_rev_by_arm.get(rt_arm, 0) + 1
+                if self._on_runtime_state_mutation is not None:
+                    self._on_runtime_state_mutation("release", rt_arm)
+            if rt_close:
+                self.saw_runtime_close_in_cell = True
+                self.grasp_rev_by_arm[rt_arm] = self.grasp_rev_by_arm.get(rt_arm, 0) + 1
+                if self._on_runtime_state_mutation is not None:
+                    self._on_runtime_state_mutation("close", rt_arm)
+            if op == "home":
+                self.saw_runtime_home_in_cell = True
+                self.home_rev += 1
+                if self._on_runtime_state_mutation is not None:
+                    self._on_runtime_state_mutation("home", "all")
+            if rt_contact:
+                self.saw_runtime_contact_in_cell = True
+                self.contact_rev += 1
+                if self._on_runtime_state_mutation is not None:
+                    self._on_runtime_state_mutation("contact", rt_arm)
             self.saw_motion_in_cell = True
             if op in ("goto", "both"):
                 self.motion_goto_count += 1
@@ -1490,11 +1566,33 @@ class DuplexEpisodeRunner:
                 or count_non_dry_run_gotos(code_txt) > 1
             ):
                 term_fk["approx_compound"] = True
+            # Wave-8c Codex P0-1: never spawn K=2 after any runtime release/close/home/contact in this cell
+            if (
+                interceptor.saw_runtime_release_in_cell
+                or interceptor.saw_runtime_close_in_cell
+                or interceptor.saw_runtime_home_in_cell
+                or interceptor.saw_runtime_contact_in_cell
+            ):
+                return
             # Wave-7 (#343 bug fix): compute HONEST remaining physical motion estimate without
             # upward clamping to `k2_min_remaining_s` so short 1.5-2.5s hops are properly gated!
             cur_fk_now = _get_current_fk()
             holding_now_k2 = bool(cur_fk_now.get("holding", False))
+            # Preserve per-arm & top-level holding snapshot in `term_fk` so DoubleBuffer validates
+            # ALL arms' holding state at commit time (even on approx_compound plans)!
+            if "holding" in cur_fk_now and "holding" not in term_fk:
+                term_fk["holding"] = bool(cur_fk_now["holding"])
+            if isinstance(cur_fk_now.get("arms"), Mapping):
+                term_arms = dict(term_fk.get("arms") or {}) if isinstance(term_fk.get("arms"), Mapping) else {}
+                for ak_h, av_h in cur_fk_now["arms"].items():
+                    if isinstance(av_h, Mapping) and "holding" in av_h:
+                        sub_h = dict(term_arms.get(ak_h) or {})
+                        sub_h.setdefault("holding", bool(av_h["holding"]))
+                        term_arms[ak_h] = sub_h
+                if term_arms:
+                    term_fk["arms"] = term_arms
             est_rem_s = float(kwargs.get("_est_duration_s", 0.0) or 0.0)
+            is_bimanual_now = isinstance(cur_fk_now.get("arms"), Mapping) and len(cur_fk_now["arms"]) >= 2
             if est_rem_s <= 0.0:
                 cur_at = cur_fk_now.get("at")
                 s_xyz = (
@@ -1503,7 +1601,7 @@ class DuplexEpisodeRunner:
                     else None
                 )
                 trav = estimate_cell_goto_travel_m(code_txt, s_xyz)
-                if trav is None and s_xyz is not None:
+                if trav is None and s_xyz is not None and not is_bimanual_now:
                     pa_k2 = pred_fk.get("at")
                     if isinstance(pa_k2, (list, tuple)) and len(pa_k2) >= 3:
                         try:
@@ -1517,7 +1615,6 @@ class DuplexEpisodeRunner:
                 # ER-11 (#380): use online observed `wall_s_per_m_ema` (falls back to pure hardware
                 # capability prior: ~25 s/m when `two_hands` bimanual vs ~7.1 s/m single-arm)
                 # instead of hardcoded LIBERO `0.14 m/s` that killed 100% of RoboDojo K=2 launches!
-                is_bimanual_now = isinstance(cur_fk_now.get("arms"), Mapping) and len(cur_fk_now["arms"]) >= 2
                 eff_spm = (
                     interceptor.wall_s_per_m_ema
                     if interceptor.wall_s_per_m_ema > 0.0
@@ -1531,6 +1628,7 @@ class DuplexEpisodeRunner:
                     est_rem_s,
                     holding_now=holding_now_k2,
                     stream_done=bool(inflight_ctx.get("stream_done", True)),
+                    is_bimanual=is_bimanual_now,
                 )
                 if not k2_ok:
                     return
@@ -1723,116 +1821,23 @@ class DuplexEpisodeRunner:
             _launch_k2_if_clear("cell_start_motion", (), {"_est_duration_s": est_dur_cs}, term_fk)
 
         def _on_async_cruise(name: str, args: tuple, kwargs: dict) -> None:
-            if (
-                not self.cfg.enable_k2_double_buffer
-                or ep.conv is None
-                or int(inflight_ctx.get("consecutive_k2_swaps", 0)) >= 1
-            ):
+            # Wave-8c Codex P1-1: wrap K=2 speculation estimator in try/except so estimator faults
+            # ONLY suppress speculation and NEVER block or crash real physical robot dispatch!
+            try:
+                self._on_async_cruise_inner(
+                    name,
+                    args,
+                    kwargs,
+                    ep=ep,
+                    inflight_ctx=inflight_ctx,
+                    interceptor=interceptor,
+                    get_current_fk=_get_current_fk,
+                    k2_blocked_by_code=_k2_blocked_by_code,
+                    is_non_idempotent_contact_impulse=_is_non_idempotent_contact_impulse,
+                    launch_k2_if_clear=_launch_k2_if_clear,
+                )
+            except Exception:
                 return
-            pred_fk = self._estimate_target_fk(name, args, kwargs)
-            if not pred_fk:
-                return
-            code_txt = str(inflight_ctx.get("code") or "")
-            if _k2_blocked_by_code(code_txt):
-                return
-            # Risk R1 fix (#213): if an earlier single-goto launched K=2 with a stale pose (> k2_fk_pos_tol_m),
-            # supersede it — EXCEPT when the active K=2 is already an early-launched `approx_compound`
-            # (e.g., launched on `descend` of a `descend -> close -> lift` cell), which we KEEP running
-            # so it overlaps the ENTIRE compound motion (3–5s) instead of restarting late on `lift`!
-            if self.double_buffer.has_standby_or_inflight:
-                prev_fk = self.double_buffer.inflight_predicted_fk()
-                if isinstance(prev_fk, Mapping) and prev_fk.get("approx_compound"):
-                    return
-                prev_at = prev_fk.get("at") if isinstance(prev_fk, Mapping) else None
-                new_at = pred_fk.get("at")
-                if (
-                    isinstance(prev_at, (list, tuple))
-                    and len(prev_at) >= 3
-                    and isinstance(new_at, (list, tuple))
-                    and len(new_at) >= 3
-                ):
-                    drift = (
-                        (float(prev_at[0]) - float(new_at[0])) ** 2
-                        + (float(prev_at[1]) - float(new_at[1])) ** 2
-                        + (float(prev_at[2]) - float(new_at[2])) ** 2
-                    ) ** 0.5
-                    if drift > self.cfg.k2_fk_pos_tol_m:
-                        self.double_buffer.invalidate_standby("superseded_by_later_goto")
-                    else:
-                        return
-                else:
-                    return
-            # Wave-6 (ER-5 #266 fix): launch K=2 IMMEDIATELY when goto starts even if SSE stream
-            # is still finishing (rather than deferring until after a 1.5s goto completes with 0.00s
-            # overlap!). When `stream_done` arrives, if trailing code turns out to contain
-            # `gripper('open')` or post-motion `measure`/`find`, we immediately call `invalidate_all()`.
-            # Skip tiny `<14cm` non-grasp hops, non-idempotent contact impulses, and holding `<35cm`.
-            has_grip_close = "gripper(" in code_txt and ("'close'" in code_txt or '"close"' in code_txt)
-            cur_fk = _get_current_fk()
-            holding_now = bool(cur_fk.get("holding", False))
-            cur_at = cur_fk.get("at")
-            start_xyz = (
-                (float(cur_at[0]), float(cur_at[1]), float(cur_at[2]))
-                if isinstance(cur_at, (list, tuple)) and len(cur_at) >= 3
-                else None
-            )
-            travel_m = estimate_cell_goto_travel_m(code_txt, start_xyz)
-            if travel_m is None and start_xyz is not None and isinstance(pred_fk.get("at"), (list, tuple)) and len(pred_fk["at"]) >= 3:
-                pa = pred_fk["at"]
-                travel_m = (
-                    (float(pa[0]) - start_xyz[0]) ** 2
-                    + (float(pa[1]) - start_xyz[1]) ** 2
-                    + (float(pa[2]) - start_xyz[2]) ** 2
-                ) ** 0.5
-            if travel_m is None and str(name or "").strip().lower() == "both":
-                # Runtime distance for variable-based bimanual `both(left=..., right=...)` (`xyz` or `by`)
-                arms_cur = cur_fk.get("arms") if isinstance(cur_fk.get("arms"), Mapping) else {}
-                best_d = 0.0
-                for ak in ("left", "right"):
-                    sp = kwargs.get(ak)
-                    if not isinstance(sp, Mapping):
-                        continue
-                    by_v = sp.get("by") or sp.get("hand_by")
-                    if isinstance(by_v, (list, tuple)) and len(by_v) >= 3:
-                        try:
-                            best_d = max(best_d, (float(by_v[0]) ** 2 + float(by_v[1]) ** 2 + float(by_v[2]) ** 2) ** 0.5)
-                        except Exception:
-                            pass
-                    xyz_v = sp.get("xyz")
-                    arm_at = (arms_cur.get(ak) or {}).get("at") if isinstance(arms_cur.get(ak), Mapping) else None
-                    if isinstance(xyz_v, (list, tuple)) and len(xyz_v) >= 3 and isinstance(arm_at, (list, tuple)) and len(arm_at) >= 3:
-                        try:
-                            best_d = max(
-                                best_d,
-                                (
-                                    (float(xyz_v[0]) - float(arm_at[0])) ** 2
-                                    + (float(xyz_v[1]) - float(arm_at[1])) ** 2
-                                    + (float(xyz_v[2]) - float(arm_at[2])) ** 2
-                                )
-                                ** 0.5,
-                            )
-                        except Exception:
-                            pass
-                if best_d > 0.0:
-                    travel_m = best_d
-            is_bimanual_ac = isinstance(cur_fk.get("arms"), Mapping) and len(cur_fk["arms"]) >= 2
-            if _is_non_idempotent_contact_impulse(kwargs, cur_fk, pred_fk, travel_m):
-                return
-            if holding_now and not has_grip_close and not is_bimanual_ac:
-                if travel_m is None or travel_m < 0.35:
-                    return
-            if not has_grip_close and code_has_post_motion_barrier(code_txt):
-                if travel_m is not None and travel_m < 0.14:
-                    return
-            eff_spm_ac = (
-                interceptor.wall_s_per_m_ema
-                if interceptor.wall_s_per_m_ema > 0.0
-                else (25.0 if is_bimanual_ac else (1.0 / 0.14))
-            )
-            k2_kwargs = dict(kwargs)
-            if travel_m is not None and travel_m > 0.0 and "_est_duration_s" not in k2_kwargs:
-                k2_kwargs["_est_duration_s"] = float(travel_m) * float(eff_spm_ac)
-            _launch_k2_if_clear(name, args, k2_kwargs, pred_fk)
 
         inflight_ctx["launch_k2_if_clear"] = _launch_k2_if_clear
         inflight_ctx["maybe_launch_cell_start_k2"] = _maybe_launch_cell_start_k2
@@ -1917,6 +1922,9 @@ class DuplexEpisodeRunner:
             on_async_cruise_enter=_on_async_cruise,
             on_before_dispatch=_on_before_disp,
             on_after_dispatch=_on_after_disp,
+            on_runtime_state_mutation=lambda kind, _arm: self.double_buffer.invalidate_all(
+                f"foreground_runtime_{kind}"
+            ),
             sys0_manages_gripper_commit_lock=sys0_manages_gripper_lock,
             dispatch_lock=dispatch_lock,
             clock=self._clock,
@@ -2093,6 +2101,146 @@ class DuplexEpisodeRunner:
             old_gw.close()
         except Exception:
             pass
+
+    @staticmethod
+    def _vec3_safe(v: Any) -> Optional[Tuple[float, float, float]]:
+        """Safely convert any 3-element list/tuple/ndarray to float 3-tuple (never evaluates ndarray truthiness)."""
+        if v is None or isinstance(v, (str, bytes, Mapping)):
+            return None
+        try:
+            if len(v) >= 3:
+                return (float(v[0]), float(v[1]), float(v[2]))
+        except Exception:
+            return None
+        return None
+
+    def _on_async_cruise_inner(
+        self,
+        name: str,
+        args: tuple,
+        kwargs: dict,
+        *,
+        ep: Any,
+        inflight_ctx: Dict[str, Any],
+        interceptor: DuplexDispatchInterceptor,
+        get_current_fk: Callable[[], Mapping[str, Any]],
+        k2_blocked_by_code: Callable[[str], bool],
+        is_non_idempotent_contact_impulse: Callable[..., bool],
+        launch_k2_if_clear: Callable[[str, tuple, dict, Mapping[str, Any]], None],
+    ) -> None:
+        if (
+            not self.cfg.enable_k2_double_buffer
+            or ep.conv is None
+            or int(inflight_ctx.get("consecutive_k2_swaps", 0)) >= 1
+            or interceptor.saw_runtime_release_in_cell
+            or interceptor.saw_runtime_close_in_cell
+            or interceptor.saw_runtime_home_in_cell
+            or interceptor.saw_runtime_contact_in_cell
+        ):
+            return
+        pred_fk = self._estimate_target_fk(name, args, kwargs)
+        if not pred_fk:
+            return
+        code_txt = str(inflight_ctx.get("code") or "")
+        if k2_blocked_by_code(code_txt):
+            return
+        if self.double_buffer.has_standby_or_inflight:
+            prev_fk = self.double_buffer.inflight_predicted_fk()
+            if isinstance(prev_fk, Mapping) and prev_fk.get("approx_compound"):
+                return
+            prev_at = self._vec3_safe(prev_fk.get("at") if isinstance(prev_fk, Mapping) else None)
+            new_at = self._vec3_safe(pred_fk.get("at"))
+            if prev_at is not None and new_at is not None:
+                drift = (
+                    (prev_at[0] - new_at[0]) ** 2
+                    + (prev_at[1] - new_at[1]) ** 2
+                    + (prev_at[2] - new_at[2]) ** 2
+                ) ** 0.5
+                if drift > self.cfg.k2_fk_pos_tol_m:
+                    self.double_buffer.invalidate_standby("superseded_by_later_goto")
+                else:
+                    return
+            else:
+                return
+
+        has_grip_close = (
+            "gripper(" in code_txt and ("'close'" in code_txt or '"close"' in code_txt)
+        ) or bool(interceptor.saw_runtime_close_in_cell)
+        cur_fk = get_current_fk()
+        holding_now = bool(cur_fk.get("holding", False))
+        arms_cur = cur_fk.get("arms") if isinstance(cur_fk.get("arms"), Mapping) else {}
+        is_bimanual_ac = len(arms_cur) >= 2
+        op_low = str(name or "").strip().lower()
+
+        # Wave-8c Codex P1-1: compute matching per-arm travel FIRST (zero cross-arm left-vs-right mixing,
+        # safe for np.ndarray via `is not None` and `_vec3_safe`)!
+        travel_m: Optional[float] = None
+        if op_low == "both":
+            best_d = 0.0
+            for idx_a, ak in enumerate(("left", "right")):
+                sp = kwargs.get(ak) if ak in kwargs else (args[idx_a] if len(args) > idx_a else None)
+                if not isinstance(sp, Mapping):
+                    continue
+                by_raw = sp.get("by") if sp.get("by") is not None else sp.get("hand_by")
+                by_v = self._vec3_safe(by_raw)
+                if by_v is not None:
+                    best_d = max(best_d, (by_v[0] ** 2 + by_v[1] ** 2 + by_v[2] ** 2) ** 0.5)
+                xyz_v = self._vec3_safe(sp.get("xyz"))
+                arm_entry = arms_cur.get(ak)
+                arm_at = self._vec3_safe(arm_entry.get("at") if isinstance(arm_entry, Mapping) else None)
+                if xyz_v is not None and arm_at is not None:
+                    best_d = max(
+                        best_d,
+                        (
+                            (xyz_v[0] - arm_at[0]) ** 2
+                            + (xyz_v[1] - arm_at[1]) ** 2
+                            + (xyz_v[2] - arm_at[2]) ** 2
+                        )
+                        ** 0.5,
+                    )
+            if best_d > 0.0:
+                travel_m = best_d
+        elif is_bimanual_ac and op_low == "goto":
+            tgt_arm = str(pred_fk.get("arm") or "").strip().lower()
+            arm_entry = arms_cur.get(tgt_arm) if tgt_arm in arms_cur else None
+            arm_at = self._vec3_safe(arm_entry.get("at") if isinstance(arm_entry, Mapping) else None)
+            pa = self._vec3_safe(pred_fk.get("at"))
+            if arm_at is not None and pa is not None:
+                travel_m = ((pa[0] - arm_at[0]) ** 2 + (pa[1] - arm_at[1]) ** 2 + (pa[2] - arm_at[2]) ** 2) ** 0.5
+            else:
+                by_raw = kwargs.get("by") if kwargs.get("by") is not None else kwargs.get("hand_by")
+                by_v = self._vec3_safe(by_raw)
+                if by_v is not None:
+                    travel_m = (by_v[0] ** 2 + by_v[1] ** 2 + by_v[2] ** 2) ** 0.5
+        else:
+            start_xyz = self._vec3_safe(cur_fk.get("at"))
+            travel_m = estimate_cell_goto_travel_m(code_txt, start_xyz)
+            if travel_m is None and start_xyz is not None:
+                pa = self._vec3_safe(pred_fk.get("at"))
+                if pa is not None:
+                    travel_m = (
+                        (pa[0] - start_xyz[0]) ** 2
+                        + (pa[1] - start_xyz[1]) ** 2
+                        + (pa[2] - start_xyz[2]) ** 2
+                    ) ** 0.5
+
+        if is_non_idempotent_contact_impulse(kwargs, cur_fk, pred_fk, travel_m):
+            return
+        if holding_now and not has_grip_close and not is_bimanual_ac:
+            if travel_m is None or travel_m < 0.35:
+                return
+        if not has_grip_close and code_has_post_motion_barrier(code_txt):
+            if travel_m is not None and travel_m < 0.14:
+                return
+        eff_spm_ac = (
+            interceptor.wall_s_per_m_ema
+            if interceptor.wall_s_per_m_ema > 0.0
+            else (25.0 if is_bimanual_ac else (1.0 / 0.14))
+        )
+        k2_kwargs = dict(kwargs)
+        if travel_m is not None and travel_m > 0.0 and "_est_duration_s" not in k2_kwargs:
+            k2_kwargs["_est_duration_s"] = float(travel_m) * float(eff_spm_ac)
+        launch_k2_if_clear(name, args, k2_kwargs, pred_fk)
 
     @staticmethod
     def _estimate_target_fk(name: str, args: tuple, kwargs: dict) -> Dict[str, Any]:
@@ -2580,6 +2728,10 @@ class DuplexEpisodeRunner:
                             prev_had_unlocalized_or_rough=prev_had_unlocalized_or_rough,
                             measured_thing_count=_measured_thing_count_now(),
                             holding_now=bool(cur_fk_pre.get("holding", False)),
+                            is_bimanual=bool(
+                                getattr(s, "two_hands", False)
+                                or (isinstance(cur_fk_pre.get("arms"), Mapping) and len(cur_fk_pre["arms"]) >= 2)
+                            ),
                             low_budget_urgency=low_budget_urg,
                             verify_finish_escalation=verify_finish_pending,
                             prev_code_len=prev_code_len,
@@ -2960,8 +3112,12 @@ class DuplexEpisodeRunner:
                     and not disturbance_seen_in_turn[0]
                 ):
                     cell_code = str(inflight_ctx.get("code") or "")
-                    has_grip_open = code_has_irreversible_release(cell_code)
-                    has_grip_close = "gripper(" in cell_code and ("'close'" in cell_code or '"close"' in cell_code)
+                    has_grip_open = code_has_irreversible_release(cell_code) or bool(
+                        interceptor.saw_runtime_release_in_cell
+                    )
+                    has_grip_close = (
+                        "gripper(" in cell_code and ("'close'" in cell_code or '"close"' in cell_code)
+                    ) or bool(interceptor.saw_runtime_close_in_cell)
                     holding_now = bool(cur_fk_now["holding"]) if "holding" in cur_fk_now else None
                     v_mode = (
                         "placement_verify"
@@ -3009,8 +3165,12 @@ class DuplexEpisodeRunner:
                     # - Type D (`motion_verify`): requires clean motion (`reached`, `!blocked`, `!dropped`) + valid RGB + no scene change.
                     proprio_ok = False
                     proprio_reason = "ok"
-                    if has_grip_open:
+                    if has_grip_open or interceptor.saw_runtime_release_in_cell:
                         proprio_reason = "placement_requires_fresh_look"
+                    elif interceptor.saw_runtime_home_in_cell:
+                        proprio_reason = "foreground_home_requires_fresh_look"
+                    elif interceptor.saw_runtime_contact_in_cell:
+                        proprio_reason = "foreground_contact_requires_fresh_look"
                     elif not interceptor.last_motion_clean:
                         proprio_reason = "motion_not_clean_blocked_or_short"
                     elif not interceptor.last_frame_valid:

@@ -265,8 +265,23 @@ class IntegratedConfig:
                 "prompt_profile": self.prompt_profile if self.mode == "robodive_v2" else "off",
                 "effort_routing_mode": self.effort_routing_mode if self.mode == "robodive_v2" else "fixed",
                 "effort_late_turn_frac": float(self.effort_late_turn_frac),
-                "checkpoint_mask_tracker": bool(self.enable_checkpoint_mask_tracker and self.mode == "robodive_v2"),
-                "carry_receptacle_tracking": bool(self.enable_carry_receptacle_tracking and self.mode == "robodive_v2"),
+                "checkpoint_mask_tracker": bool(
+                    self.enable_checkpoint_mask_tracker
+                    and self.mode == "robodive_v2"
+                    and bool(self.checkpoint_tracker_url)
+                ),
+                "carry_receptacle_tracking": bool(
+                    self.enable_carry_receptacle_tracking
+                    and self.enable_checkpoint_mask_tracker
+                    and self.mode == "robodive_v2"
+                    and bool(self.checkpoint_tracker_url)
+                ),
+                "pre_open_chase": bool(
+                    self.enable_carry_receptacle_tracking
+                    and self.enable_checkpoint_mask_tracker
+                    and self.mode == "robodive_v2"
+                    and bool(self.checkpoint_tracker_url)
+                ),
                 "prompt_cache_key": bool(self.enable_prompt_cache_key),
                 "preserve_reasoning_output": bool(self.preserve_reasoning_output),
                 "sys1_jev_verify": self.enable_sys1_jev_verify,
@@ -650,7 +665,15 @@ class RoboDiveV2Runtime:
         self.sys0_bridge = Sys0ToDuplexBridge(self.sys0_engine)
 
         self._last_live_receipt: Optional[DuplexPreemptReceipt] = None
-        self._pending_pre_commit_receipt: Optional[Tuple[DuplexPreemptReceipt, float]] = None
+        self._pending_pre_commit_receipt: Optional[Tuple[DuplexPreemptReceipt, float, str, Optional[str]]] = None
+        if config.mode == "robodive_v2" and (
+            config.enable_checkpoint_mask_tracker or config.enable_carry_receptacle_tracking
+        ):
+            if not config.checkpoint_tracker_url:
+                raise ValueError(
+                    "Inconsistent tracker configuration: --enable-checkpoint-tracker / "
+                    "--enable-carry-receptacle-tracking require --checkpoint-tracker-url"
+                )
         self._ckpt_tracker: Any = None
         if config.mode == "robodive_v2" and config.enable_checkpoint_mask_tracker and config.checkpoint_tracker_url:
             from .sys1.checkpoint_tracker import Sam3TrackerHTTPClient
@@ -715,17 +738,26 @@ class RoboDiveV2Runtime:
         )
 
     def _consume_pending_live_receipt(self) -> Optional[DuplexPreemptReceipt]:
-        """Pop any fresh post-goto `PreemptReceipt` for immediate Pre-Close/Pre-Open JIT chase or gate."""
-        # Clear any stale pre-commit receipt if arm is already holding an object (never chase on release!)
+        """Pop any fresh post-goto `PreemptReceipt` bound to the current active track (never crosses targets)."""
         if not self.live_sys1_hook.has_active_track():
             self._pending_pre_commit_receipt = None
         item = self._pending_pre_commit_receipt
         self._pending_pre_commit_receipt = None
         if item is None:
             return None
-        rec, ts = item
+        rec, ts, _rec_arm, rec_anchor = item
         if (time.monotonic() - ts) > 5.0:
             return None
+        # Wave-8c Codex P0-2: ensure receipt matches the currently active track's anchor_id!
+        if rec_anchor is not None:
+            cur_anchor = None
+            tgt = getattr(self.motion_monitor, "_target", None)
+            if tgt is not None:
+                cur_anchor = getattr(tgt, "anchor_id", None)
+            ckpt_meta = getattr(self.live_sys1_hook, "_ckpt_track_meta", None)
+            ckpt_anchor = ckpt_meta.get("anchor_id") if isinstance(ckpt_meta, Mapping) else None
+            if cur_anchor not in (None, rec_anchor) and ckpt_anchor not in (None, rec_anchor):
+                return None
         return rec
 
     def _sync_sys0_post_goto_tcp(self, arm: str) -> None:
@@ -781,11 +813,12 @@ class RoboDiveV2Runtime:
             eff_disp = planar_disp
             eff_new_target = None
 
-        # When invoked right after a completed `goto` (outside `sim_motion`), sync Sys0 target TCP
-        # to the arm's live FK so `residual_goal = cur_tcp + delta_xyz_m` is exact for Pre-Close JIT chase!
+        # When invoked outside active segmented motion (`not in_motion`), sync Sys0 target TCP
+        # to the arm's live FK (ordinary non-segmented gotos already sync in `Sys0LiveMotionHook` b416674).
+        arm_str = str(preempt_sig.arm or "single")
         in_motion = bool(self.runner.tracker.is_in_motion)
         if not in_motion:
-            self._sync_sys0_post_goto_tcp(str(preempt_sig.arm or "single"))
+            self._sync_sys0_post_goto_tcp(arm_str)
 
         event = DisturbanceEvent(
             event_id=int(getattr(preempt_sig, "frame_id", 0)),
@@ -808,7 +841,7 @@ class RoboDiveV2Runtime:
         if receipt.accepted:
             self.perception.on_motion_or_disturbance(event.frame_id + 1, anchor_id=event.anchor_id)
             if not in_motion:
-                self._pending_pre_commit_receipt = (receipt, time.monotonic())
+                self._pending_pre_commit_receipt = (receipt, time.monotonic(), arm_str, event.anchor_id)
         return receipt
 
     def _on_sys0_rgb_frame(self, payload: Mapping[str, Any]) -> Tuple[Any, Optional[DuplexPreemptReceipt]]:
@@ -973,6 +1006,11 @@ class RoboDiveV2Runtime:
             self._persist_integrated_metadata(self.runner.last_record_dir)
             return breakdown
         finally:
+            # Wave-8c Codex P1-3: explicitly acknowledge per-episode sidecar prefix reset on teardown!
+            try:
+                self.live_sys1_hook.reset_episode()
+            except Exception:
+                pass
             self.close()
 
     def _persist_integrated_metadata(self, episode_dir: Optional[Path]) -> None:

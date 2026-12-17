@@ -101,6 +101,24 @@ def _extract_pos_rot(fk: Mapping[str, Any]) -> Tuple[Optional[Tuple[float, float
     return pos, rot
 
 
+def _holding_state_matches(predicted_fk: Mapping[str, Any], actual_fk: Mapping[str, Any]) -> Tuple[bool, str]:
+    """Verify gripper holding state matches across ALL reported arms (even for approx_compound plans)."""
+    act_arms = actual_fk.get("arms") if isinstance(actual_fk.get("arms"), Mapping) else None
+    pred_arms = predicted_fk.get("arms") if isinstance(predicted_fk.get("arms"), Mapping) else None
+    if act_arms and pred_arms:
+        for arm_name, p_sub in pred_arms.items():
+            if arm_name in act_arms and isinstance(p_sub, Mapping) and isinstance(act_arms[arm_name], Mapping):
+                ph = p_sub.get("holding")
+                ah = act_arms[arm_name].get("holding")
+                if ph is not None and ah is not None and bool(ph) != bool(ah):
+                    return False, f"holding_state_changed:{arm_name}({bool(ph)}->{bool(ah)})"
+    ph_top = predicted_fk.get("holding")
+    ah_top = actual_fk.get("holding")
+    if ph_top is not None and ah_top is not None and bool(ph_top) != bool(ah_top):
+        return False, f"holding_state_changed({bool(ph_top)}->{bool(ah_top)})"
+    return True, "ok"
+
+
 def _fk_within_tolerance(
     predicted_fk: Mapping[str, Any],
     actual_fk: Mapping[str, Any],
@@ -108,6 +126,9 @@ def _fk_within_tolerance(
     pos_tol_m: float,
     rot_tol_deg: float,
 ) -> Tuple[bool, str]:
+    h_ok, h_why = _holding_state_matches(predicted_fk, actual_fk)
+    if not h_ok:
+        return False, h_why
     # Bimanual matching-arm validation (fixes Risk R2: prevents comparing right-arm target vs left-arm actual!)
     act_arms = actual_fk.get("arms") if isinstance(actual_fk.get("arms"), Mapping) else None
     pred_arms = predicted_fk.get("arms") if isinstance(predicted_fk.get("arms"), Mapping) else None
@@ -380,7 +401,7 @@ class DoubleBufferCoordinator:
         has_disturbance: bool = False,
         has_settle_barrier: bool = False,
         arrival_consistency_ok: bool = False,
-        timeout_s: float = 120.0,
+        timeout_s: float = 12.0,
     ) -> SwapDecision:
         """Validate standby `Cell[t+1]` at `Cell[t]` completion, billing any unhidden wait tail."""
         # Fast-fail invalidation before waiting on any in-flight future!
@@ -463,6 +484,16 @@ class DoubleBufferCoordinator:
             return SwapDecision(
                 accepted=False, reason="k2_irreversible_release_blocked", tail_wait_s=tail_wait_s
             )
+
+        # Wave-8c P0-1: ALWAYS validate holding state across ALL arms even on approx_compound plans!
+        h_ok, h_reason = _holding_state_matches(cand.predicted_start_fk, actual_fk)
+        if not h_ok:
+            self.tracker.record_background_cloud_span(
+                cand.plan_started_mono, cand.plan_ready_mono, committed=False
+            )
+            self.tracker.record_k2_discard()
+            self.safety.bump_generation()
+            return SwapDecision(accepted=False, reason=h_reason, tail_wait_s=tail_wait_s)
 
         skip_approx_fk = bool(arrival_consistency_ok and cand.predicted_start_fk.get("approx_compound"))
         if not skip_approx_fk:

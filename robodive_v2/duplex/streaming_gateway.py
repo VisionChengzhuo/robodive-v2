@@ -475,6 +475,20 @@ class StreamingGatewayAdapter:
                     pass
                 ctx.__exit__(None, None, None)
                 ctx_exited = True
+                err_low = err_txt.lower()
+                if (
+                    response.status_code == 413
+                    or "request_body_too_large" in err_low
+                    or "请求体过大" in err_txt
+                ):
+                    # Wave-8c P0-5: raise typed 413 immediately instead of repeating the identical
+                    # oversized payload via fallback_gateway!
+                    from hexashell.runtime.llm import GatewayError
+
+                    raise GatewayError(
+                        f"the gateway refused the request: {response.status_code} {err_txt}",
+                        "refused",
+                    )
                 if (
                     response.status_code == 400
                     and hasattr(self.gateway, "strip_corrupted_reasoning_from_error")
@@ -508,6 +522,10 @@ class StreamingGatewayAdapter:
                 if mono_now(self._clock) >= deadline:
                     break
         except Exception as exc:
+            from hexashell.runtime.llm import GatewayError
+
+            if isinstance(exc, GatewayError):
+                raise
             if assembler.first_tool_delta_s is None:
                 if not ctx_exited and not bg_draining:
                     try:

@@ -767,10 +767,10 @@ def test_wave6b_adaptive_effort_router_and_dual_protocol_override() -> None:
     assert r_safe.select_effort(EffortRoutingContext(turn_index=1, measured_thing_count=2, verify_finish_escalation=True)).effort == "xhigh"
 
     # Clean localized turns downshift to medium and trigger periodic full-effort check after interval;
-    # ER-12/ER-17 (#390/#456): `high` ceiling locks `holding_now=True` to base_effort, while `xhigh`
-    # ceiling cruises cleanly at `medium` even while holding a tool!
-    assert r_safe_h.select_effort(EffortRoutingContext(turn_index=2, measured_thing_count=2, holding_now=True)).effort == "high"
-    assert r_safe.select_effort(EffortRoutingContext(turn_index=2, measured_thing_count=2, holding_now=True)).effort == "medium"
+    # Wave-8c P1-6: holding lock decoupled to arm capability (`not is_bimanual`) rather than effort tier!
+    assert r_safe_h.select_effort(EffortRoutingContext(turn_index=2, measured_thing_count=2, holding_now=True, is_bimanual=False)).effort == "high"
+    assert r_safe.select_effort(EffortRoutingContext(turn_index=2, measured_thing_count=2, holding_now=True, is_bimanual=False)).effort == "xhigh"
+    assert r_safe.select_effort(EffortRoutingContext(turn_index=2, measured_thing_count=2, holding_now=True, is_bimanual=True)).effort == "medium"
     clean_ctx = EffortRoutingContext(turn_index=2, measured_thing_count=2, holding_now=False)
     for _ in range(3):
         dec = r_safe.select_effort(clean_ctx)
@@ -1127,10 +1127,10 @@ def test_wave8_phase2_opt_in_ablation_switches() -> None:
     # 1) Merged sys0@e369dd0 keeps overhead_blocked OFF and reactive-only pull ramp <= 350 steps
     assert rt_p2.live_sys0_hook.cfg.enable_overhead_blocked_guard is False
     assert rt_p2.live_sys0_hook.cfg.compliant_pull_reactive_only_step_limit == 350
-    # 2) Both w6b_gold and w8_fast guard against chaining straight to destination when `dest` has `t.warning`
+    # 2) Both w6b_gold and w8_fast explicitly guard `dest.found and not dest.warning` (Codex P1-6)
     from robodive_v2.duplex.engine import DuplexEpisodeRunner, ROBODIVE_V2_PROMPT_W6B_GOLD
-    assert "without `t.warning`" in ROBODIVE_V2_PROMPT_W6B_GOLD
-    assert "without `t.warning`" in ROBODIVE_V2_PROMPT_W8_FAST
+    assert "dest.found and not dest.warning" in ROBODIVE_V2_PROMPT_W6B_GOLD
+    assert "dest.found and not dest.warning" in ROBODIVE_V2_PROMPT_W8_FAST
     # 3) Reactive HTTP 413 recovery: ZERO premature trimming on normal turns (bytes_max stays 10 MiB),
     #    and when 413 actually fires, trims relative to live_counts()[1] so oldest unpinned images drop cleanly!
     class _ByteConv:
@@ -1151,16 +1151,20 @@ def test_wave8_phase2_opt_in_ablation_switches() -> None:
     assert dropped == 4
     assert ep_413.conv.bytes_max == int(2_100_000 * 0.75)
     assert ep_413.conv._live_bytes < 1_500_000
-    # 4) xhigh allows holding-phase medium & midstream K=2 while high still locks holding_precision_base
+    # 4) Arm-capability decoupled holding unlock (Codex P1-6): is_bimanual=True unlocks medium + midstream K=2;
+    #    is_bimanual=False locks holding_precision_base regardless of base_effort!
     from robodive_v2.duplex.effort_router import AdaptiveEffortRouter, EffortRoutingContext, OnlineLatencyWindow
     lw8 = OnlineLatencyWindow(maxlen=8)
     for _ in range(3):
         lw8.observe("xhigh", 13.0)
         lw8.observe("medium", 5.5)
     r_xh = AdaptiveEffortRouter(mode="adaptive_v2_safe", base_effort="xhigh", latency_window=lw8)
-    assert r_xh.select_effort(EffortRoutingContext(turn_index=2, measured_thing_count=2, holding_now=True)).effort == "medium"
-    ok_xh_k2, eff_xh_k2, _ = r_xh.should_spawn_k2(12.0, holding_now=True, stream_done=False)
+    assert r_xh.select_effort(EffortRoutingContext(turn_index=2, measured_thing_count=2, holding_now=True, is_bimanual=False)).effort == "xhigh"
+    assert r_xh.select_effort(EffortRoutingContext(turn_index=2, measured_thing_count=2, holding_now=True, is_bimanual=True)).effort == "medium"
+    ok_xh_k2, eff_xh_k2, _ = r_xh.should_spawn_k2(12.0, holding_now=True, stream_done=False, is_bimanual=True)
     assert ok_xh_k2 and eff_xh_k2 == "medium"
+    ok_1arm_k2, _, why_1arm_k2 = r_xh.should_spawn_k2(12.0, holding_now=True, stream_done=False, is_bimanual=False)
+    assert not ok_1arm_k2 and why_1arm_k2 == "k2_skip_holding_midstream"
 
     # Wave-8b Fix-A (#482/#483): PureVarSnapshotTracker + read-only variable/vector K=2 op resolution
     # (strictly fail-closed on unknown vars / arbitrary function calls!)
@@ -1189,14 +1193,178 @@ def test_wave8_phase2_opt_in_ablation_switches() -> None:
 
     # Wave-8b Fix-B (#482/#483): xhigh long-episode backoff_stage decays after 2 clean cruise turns
     # and raises permanent lock threshold to 6 (does NOT lock after 3 sporadic bumps!).
-    clean_xh = EffortRoutingContext(turn_index=3, measured_thing_count=2, holding_now=True)
-    bump_xh = EffortRoutingContext(turn_index=4, measured_thing_count=2, prev_hard_anomaly=True)
+    clean_xh = EffortRoutingContext(turn_index=3, measured_thing_count=2, holding_now=True, is_bimanual=True)
+    bump_xh = EffortRoutingContext(turn_index=4, measured_thing_count=2, prev_hard_anomaly=True, is_bimanual=True)
     for _ in range(4):
         assert r_xh.select_effort(bump_xh).effort == "xhigh"
         # Wait out cooldown + re-enter cruise + 2 clean cruise turns to decay backoff_stage!
         for _ in range(8):
             r_xh.select_effort(clean_xh)
     assert r_xh.select_effort(clean_xh).effort == "medium"
+
+
+def test_wave8c_codex_p0_store_laptop_numpy_413_and_tracker_config() -> None:
+    """Verify ALL Wave-8c Codex P0/P1 fixes (#497):
+    1) P0-1 (`store_laptop` negative regression): foreground helper `gripper('right','open')` + `home()`
+       immediately invalidates standby (`foreground_runtime_release`), `approx_compound` rejects holding
+       state change (`right:True->False`), AND `k2_block_irreversible_release` blocks `goto(..., grip='open')`!
+    2) P1-1: `robot.both(left=dict(by=np.array([0.12, 0., 0.])))` never crashes on ndarray truthiness and
+       computes matching per-arm travel without cross-arm mixing.
+    3) P0-5: `StreamingGatewayAdapter` raises typed 413 immediately without repeating request in fallback.
+    4) P1-3: `RoboDiveV2Runtime` rejects inconsistent tracker switches without `--checkpoint-tracker-url`.
+    """
+    import numpy as np
+    import pytest
+    from robodive_v2.duplex.contracts import DryRunReport
+    from robodive_v2.duplex.double_buffer import DoubleBufferCoordinator, StandbyCandidate
+    from robodive_v2.duplex.engine import DuplexDispatchInterceptor, DuplexEpisodeRunner
+    from robodive_v2.duplex.latency_tracker import LatencyBreakdownTracker
+    from robodive_v2.duplex.safety_boundary import SafetyBoundaryController
+    from robodive_v2.duplex.streaming_gateway import StreamingGatewayAdapter, StreamingReply
+    from robodive_v2.integrated import IntegratedConfig, RoboDiveV2Runtime
+
+    # 1) P0-1: store_laptop helper-release invalidation + approx_compound holding check + goto(grip='open') block
+    cfg = DuplexConfig(mode="robodive_v2")
+    safety = SafetyBoundaryController(cfg)
+    tracker = LatencyBreakdownTracker(mode="robodive_v2")
+    tracker.start_episode()
+    db = DoubleBufferCoordinator(cfg, safety, tracker)
+    try:
+        muts: List[Tuple[str, str]] = []
+        ic = DuplexDispatchInterceptor(
+            lambda n, a, kw: "ok",
+            config=cfg,
+            safety=safety,
+            tracker=tracker,
+            on_runtime_state_mutation=lambda k, arm: (muts.append((k, arm)), db.invalidate_all(f"foreground_runtime_{k}")),
+        )
+        # Runtime block on embedded `goto('right', ..., grip='open')` during K=2!
+        ic.k2_block_irreversible_release = True
+        with pytest.raises(RuntimeError, match="irreversible"):
+            ic.dispatch("goto", ("right", (0.20, -0.10, 0.91)), {"grip": "open"})
+        with pytest.raises(RuntimeError, match="irreversible"):
+            ic.dispatch("goto", ("right", (0.20, -0.10, 0.91)), {"grip": 0.9})
+        ic.k2_block_irreversible_release = False
+
+        # Replicate store_laptop sequence: standby was planned while right arm held object #1,
+        # then foreground helper executes `gripper('right', 'open')` + `home()`.
+        rep = StreamingReply(text="", calls=[], finish_reason="tool_calls", usage={})
+        db._standby = StandbyCandidate(
+            generation=safety.generation,
+            code="robot.goto('right', (0.253, -0.177, 0.85))",
+            reply=rep,
+            dry_run=DryRunReport(ok=True, est_duration_s=2.0, predicted_end_fk={}, provenance="pure_rgb_fk"),
+            plan_started_mono=1.0,
+            plan_ready_mono=2.0,
+            predicted_start_fk={
+                "approx_compound": True,
+                "holding": True,
+                "arms": {"left": {"holding": False}, "right": {"holding": True}},
+            },
+        )
+        # Foreground helper calls open + home -> standby MUST be invalidated immediately!
+        ic.dispatch("gripper", ("right", "open"), {})
+        ic.dispatch("home", (), {})
+        assert ic.saw_runtime_release_in_cell is True and ic.saw_runtime_home_in_cell is True
+        assert ("release", "right") in muts and ("home", "all") in muts
+        assert db.has_standby_or_inflight is False
+
+        # Even if a standby somehow survived, approx_compound MUST STILL reject holding state change!
+        db._standby = StandbyCandidate(
+            generation=safety.generation,
+            code="robot.goto('right', (0.253, -0.177, 0.85))",
+            reply=rep,
+            dry_run=DryRunReport(ok=True, est_duration_s=2.0, predicted_end_fk={}, provenance="pure_rgb_fk"),
+            plan_started_mono=3.0,
+            plan_ready_mono=4.0,
+            predicted_start_fk={
+                "approx_compound": True,
+                "holding": True,
+                "arms": {"left": {"holding": False}, "right": {"holding": True}},
+            },
+        )
+        dec = db.await_and_validate_swap(
+            {"holding": False, "arms": {"left": {"holding": False}, "right": {"holding": False}}},
+            cell_ok=True,
+            arrival_consistency_ok=True,
+        )
+        assert dec.accepted is False and "holding_state_changed" in dec.reason
+    finally:
+        db.close()
+
+    # 2) P1-1: NumPy array in `both(left=dict(by=np.array(...)))` computes matching-arm distance cleanly
+    runner = DuplexEpisodeRunner(cfg)
+    try:
+        captured: List[Dict[str, Any]] = []
+        ic2 = DuplexDispatchInterceptor(lambda n, a, kw: "ok", config=cfg, safety=runner.safety, tracker=runner.tracker)
+        runner._on_async_cruise_inner(
+            "both",
+            (),
+            {"left": {"by": np.array([0.12, 0.0, 0.0])}},
+            ep=type("Ep", (), {"conv": object()})(),
+            inflight_ctx={"code": "robot.both(left=dict(by=v))", "consecutive_k2_swaps": 0},
+            interceptor=ic2,
+            get_current_fk=lambda: {
+                "holding": False,
+                "arms": {"left": {"at": (-0.25, 0.0, 0.85)}, "right": {"at": (0.25, 0.0, 0.85)}},
+            },
+            k2_blocked_by_code=lambda _c: False,
+            is_non_idempotent_contact_impulse=lambda *_a: False,
+            launch_k2_if_clear=lambda _n, _a, kw, _fk: captured.append(kw),
+        )
+        assert len(captured) == 1
+        # 0.12m * 25.0 s/m = 3.0s (NOT 0.50m cross-arm!)
+        assert abs(float(captured[0]["_est_duration_s"]) - 3.0) < 1e-6
+    finally:
+        runner.double_buffer.close()
+
+    # 3) P0-5: StreamingGatewayAdapter raises typed 413 immediately WITHOUT calling fallback_gateway.ask()
+    from hexashell.runtime.llm import GatewayError
+    fallback_called = [0]
+
+    class _Resp413:
+        status_code = 413
+        headers = {"content-type": "application/json"}
+        def read(self) -> bytes:
+            return b'{"error":{"code":"request_body_too_large"}}'
+
+    class _Ctx413:
+        def __enter__(self):
+            return _Resp413()
+        def __exit__(self, *a):
+            return False
+
+    class _FakeGw413:
+        url = "http://127.0.0.1:9/v1/chat/completions"
+        stream = True
+        reasoning_effort = "high"
+        request_timeout_s = 30.0
+        class _http:
+            @staticmethod
+            def stream(*a, **kw):
+                return _Ctx413()
+        def body(self, msgs, tools, tc=None):
+            return {"model": "gpt-6.2-astra", "messages": msgs}
+        def ask(self, *a, **kw):
+            fallback_called[0] += 1
+            raise AssertionError("fallback ask() MUST NOT be called on HTTP 413!")
+
+    ad = StreamingGatewayAdapter(_FakeGw413(), config=cfg)
+    with pytest.raises(GatewayError, match="413"):
+        ad.ask_streaming([], [], deadline=time.monotonic() + 5.0)
+    assert fallback_called[0] == 0
+
+    # 4) P1-3: RoboDiveV2Runtime rejects tracker switch without URL
+    with pytest.raises(ValueError, match="checkpoint-tracker-url"):
+        RoboDiveV2Runtime(
+            IntegratedConfig(
+                benchmark="liberopro2",
+                mode="robodive_v2",
+                enable_checkpoint_mask_tracker=True,
+                checkpoint_tracker_url=None,
+            )
+        )
+
 
 
 
