@@ -257,6 +257,23 @@ def code_has_partial_irreversible_release(code: str) -> bool:
     return _PARTIAL_IRREVERSIBLE_RELEASE_RE.search(code) is not None
 
 
+def count_non_dry_run_gotos(code: str) -> int:
+    """Count non-dry-run `robot.goto(...)` / `robot.both(...)` calls in `code` (0 on parse failure)."""
+    if not code or not code.strip():
+        return 0
+    try:
+        tree = ast.parse(code, "<k2_goto_cnt>", "exec")
+    except SyntaxError:
+        return 0
+    cnt = 0
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Call):
+            rname = _extract_robot_call_name(node)
+            if rname in ("goto", "both") and not _is_dry_run_true(node):
+                cnt += 1
+    return cnt
+
+
 def code_has_leading_look_without_motion(code: str) -> bool:
     """Return True as soon as partial streaming code calls `robot.look()` with NO prior motion/action call.
 

@@ -63,6 +63,7 @@ from .stream_ast import (
     code_has_partial_irreversible_release,
     code_has_post_motion_barrier,
     code_has_post_motion_measure_or_find,
+    count_non_dry_run_gotos,
     encode_point_query,
     estimate_cell_goto_travel_m,
     estimate_cell_terminal_fk,
@@ -81,25 +82,24 @@ ROBODIVE_V2_PROMPT_ARM_A = """
 
 This runtime executes top-level Python statements incrementally as you stream them and prefetches perception queries concurrently with streaming. Use these general execution practices to reduce unnecessary round-trips while preserving precision:
 
-1. **Avoid zero-action observation-only turns**: When localizing targets, place `robot.measure(...)` calls near the top of the cell so the runtime prefetches them concurrently while streaming, then immediately execute the first safe approach `robot.goto(...)` in the same cell using those Python variables (guarded by `if target and target.ok:`) instead of ending the turn just to print coordinates.
-2. **Write compound multi-step cells with proprioceptive guards**: Once target coordinates are measured in Python variables, chain deterministic sub-sequences in one cell rather than splitting each short hop into a separate reply:
-   - Combine approach, descend, gripper close, `holding` check, lift, and transit above the next destination in one cell (`if m.ok: ...; g = robot.gripper(...); if g.holding: ...`).
-   - Prefer concise semicolon- or newline-separated top-level statements so earlier statements dispatch while later statements are still streaming.
-   - Always check return flags (`ok`, `reached`, `holding`) before advancing to the next stage; if a check fails, stop early and call `robot.look()` to inspect and recover cleanly.
-3. **Call `robot.look()` intentionally, not reflexively**: Attach fresh images when visual verification is genuinely needed (e.g., before an unverified contact or release, after an unexpected failure or `not holding`, or when a target has not yet been localized). Skip redundant `look()`-only confirmation turns after clean, proprioceptively verified intermediate moves.
-4. **Runtime motion safeguards**: Pre-close target-shift checks and repeated corridor-obstruction advisories run automatically inside the motion layer; if a motion returns blocked or short of target, read its `notes` and adjust your path instead of repeating the identical segment.
+1. **Avoid zero-action turns when targets are clearly localized**: Place `robot.measure(...)` calls near the top of the cell so the runtime prefetches them concurrently while streaming. Check `Thing` validity with `t.found and not t.warning and len(t.views) >= 2` (never access `t.ok` — `Thing` has `.found`, `.warning`, `.views`, `.center`, `.top`; only `Move` has `.ok`/`.reached` and `Grip` has `.holding`). Whenever targets return clean multi-view measurements, immediately execute the first safe approach `robot.goto(...)` in the same cell using those variables instead of ending the turn just to print coordinates.
+2. **Guard uncertain or constrained contacts before descending**: If any target has `not t.found`, a `t.warning` (e.g., single-view rough estimate or partial occlusion), or requires tight/articulated contact alignment, do NOT blindly chain a long descend-and-close sequence—move to a clear pre-contact vantage and call `robot.look()` to verify 3D alignment before descending into contact.
+3. **Write compound multi-step cells with proprioceptive guards**: Once target and destination coordinates are cleanly measured in Python variables, chain deterministic free-space sub-sequences in one cell (`m = robot.goto(...); if m.ok: ...; g = robot.gripper(...); if g.holding: ...`) combining approach, descend, gripper close, `holding` check, lift, and transit above the next destination. Prefer concise semicolon- or newline-separated top-level statements; if any motion fails (`not m.ok`), stops short/blocked, or `not g.holding`, stop the chain immediately and call `robot.look()` to inspect and recover cleanly.
+4. **Call `robot.look()` intentionally and conserve step budget**: Attach fresh images before an unverified precision contact or release, after an unexpected failure or `not holding`, or when localizing a single-view/occluded target. Skip redundant `look()`-only confirmation turns after clean, proprioceptively verified free-space moves. Keep approach orientation consistent across consecutive moves to avoid costly unnecessary wrist flips.
+5. **Runtime motion safeguards**: Pre-close target-shift checks and repeated corridor-obstruction advisories run automatically inside the motion layer; if a motion returns `BLOCKED` or `short of target`, read its `notes` and adjust clearance or approach angle rather than repeating the identical segment.
 """
 
 ROBODIVE_V2_PROMPT_ARM_B = """
 
-# Full-Duplex Streaming Execution Runtime (Compound Cell Policy)
+# Full-Duplex Streaming Execution Runtime (Fast Compound Cell Policy)
 
-This runtime executes top-level Python statements incrementally as you stream them and prefetches perception queries concurrently with streaming. Every extra model reply adds several seconds of cloud latency, so pack complete, safely guarded sub-tasks into each cell:
+This runtime executes top-level Python statements incrementally as you stream them and prefetches perception queries concurrently with streaming. Every extra model reply adds several seconds of cloud latency, so pack complete, safely guarded sub-tasks into each cell whenever geometry is cleanly verified:
 
-1. **Always act on Turn 1 (zero measure-only turns)**: Put all initial `robot.measure(...)` calls at the very top of your first cell so they prefetch concurrently while streaming, then IMMEDIATELY branch on their returned coordinates in the SAME cell to execute your first full `approach -> descend -> gripper close -> if g.holding: lift -> transit above destination` sequence. Do NOT end Turn 1 after only calling `measure()` or `print()`!
-2. **Chain full pick-lift-transit phases into a single guarded cell**: Whenever target and destination coordinates are stored in Python variables, execute the entire deterministic pick-and-carry phase in one cell using proprioceptive checks (`if m.ok: ...; g = robot.gripper(...); if g.holding: ...`). Only pause for `robot.look()` right before an unverified precision contact/release or immediately upon a failed check (`not m.ok` / `not g.holding`).
-3. **Eliminate redundant intermediate confirmation turns**: Never spend a reply solely to call `robot.look()` or `print(robot.state())` after a clean move, and never split a single approach+grasp or lift+transit into separate turns when coordinates are already known. Prefer concise top-level statements (`;` or newlines) so earlier statements begin executing while later ones finish streaming.
-4. **Runtime motion safeguards**: Pre-close target-shift checks and repeated corridor-obstruction advisories run automatically in the motion layer; if a motion returns blocked or short of target, inspect its `notes` and replan the path rather than retrying the identical segment.
+1. **Act on Turn 1 whenever targets are cleanly localized**: Put all initial `robot.measure(...)` calls at the very top of your first cell so they prefetch concurrently while streaming. Always guard `Thing` results with `t.found and not t.warning and len(t.views) >= 2` (never use `t.ok` — `Thing` has `.found`, `.warning`, `.views`, `.center`, `.top`; only `Move` has `.ok`/`.reached` and `Grip` has `.holding`). When the needed targets pass that clean multi-view check, IMMEDIATELY chain `approach -> descend -> gripper close -> if g.holding: lift -> transit above destination` in the SAME cell instead of ending Turn 1 after `measure()`/`print()`.
+2. **Never rush uncertain or constrained contacts**: If any target has `not t.found`, a `t.warning` (single-view rough estimate or partial occlusion), or requires tight/articulated contact alignment, stop after moving to a clear inspection vantage and call `robot.look()` to confirm exact 3D alignment before descending into contact.
+3. **Chain full pick-lift-transit phases into a single guarded cell**: Whenever target and destination coordinates are stored cleanly in Python variables, execute the entire deterministic pick-and-carry phase in one cell guarded by proprioceptive checks (`if m.ok: ...; g = robot.gripper(...); if g.holding: ...`), pausing for `robot.look()` only right before an unverified precision contact/release or upon any failed check (`not m.ok` / `not g.holding`).
+4. **Eliminate redundant turns and unnecessary wrist flips**: Never spend a reply solely to call `robot.look()` or `print(robot.state())` after a clean move, keep approach orientation consistent to conserve step budget, and prefer concise top-level statements (`;` or newlines) so earlier statements execute while later ones stream.
+5. **Runtime motion safeguards**: Pre-close target-shift checks and repeated corridor-obstruction advisories run automatically in the motion layer; if a motion returns `BLOCKED` or `short of target`, inspect its `notes` and adjust clearance or approach geometry rather than retrying the identical segment.
 """
 
 ROBODIVE_V2_TWO_HANDS_API_NOTE = """
@@ -127,7 +127,7 @@ def build_robodive_v2_harness_addendum(
     if prof == "off":
         return ""
     parts: List[str] = []
-    if prof in ("arm_b", "arm_c"):
+    if prof in ("arm_b", "arm_c", "w4b_fast"):
         parts.append(ROBODIVE_V2_PROMPT_ARM_B)
     else:
         parts.append(ROBODIVE_V2_PROMPT_ARM_A)
@@ -180,6 +180,7 @@ def build_k2_standby_messages_snapshot(
     inflight_code: str,
     motion_name: str,
     pred_fk: Mapping[str, Any],
+    partial_stdout: str = "",
 ) -> List[Dict[str, Any]]:
     """Build a 100% OpenAI-legal deep-copied snapshot for K=2 standby planning.
 
@@ -193,7 +194,12 @@ def build_k2_standby_messages_snapshot(
       K=2 standby sees the exact motion currently executing.
     """
     snap: List[Dict[str, Any]] = copy.deepcopy(list(base_wire))
+    out_snip = str(partial_stdout or "").strip()
+    if len(out_snip) > 1200:
+        out_snip = out_snip[-1200:]
+    out_prefix = f"Completed pre-motion output from this cell:\n{out_snip}\n" if out_snip else ""
     placeholder = (
+        f"{out_prefix}"
         f"[In-flight async_cruise motion {motion_name} -> predicted terminal pose {dict(pred_fk)}; "
         "assuming this cell completes cleanly (reached target and holding securely if grasping), "
         "write the next executable Python cell directly using your known measured 3D coordinates "
@@ -381,6 +387,7 @@ class DuplexDispatchInterceptor:
         self.last_motion_clean: bool = True
         self.last_frame_valid: bool = True
         self.last_motion_arm: Optional[str] = None
+        self.motion_goto_count: int = 0
 
     def reset_cell_flags(self) -> None:
         self.saw_motion_in_cell = False
@@ -391,6 +398,7 @@ class DuplexDispatchInterceptor:
         self.last_motion_clean = True
         self.last_frame_valid = True
         self.last_motion_arm = None
+        self.motion_goto_count = 0
 
     def dispatch(self, name: str, args: tuple, kwargs: dict) -> Any:
         op = str(name or "").strip().lower()
@@ -451,6 +459,8 @@ class DuplexDispatchInterceptor:
         # Motion calls
         if op in ("goto", "gripper", "home", "wait", "arc", "both"):
             self.saw_motion_in_cell = True
+            if op in ("goto", "both"):
+                self.motion_goto_count += 1
             commit_locked = tier == "commit_lock"
             if op == "gripper" and self._sys0_manages_gripper_commit_lock:
                 # Sys0LiveMotionHook runs its Pre-Close/Pre-Open pure-RGB check BEFORE
@@ -616,6 +626,11 @@ class StreamedCellExecutor:
         self._all_calls: List[Dict[str, Any]] = []
         self._prefetch_seq: int = 0
         self._worker_thread: Optional[threading.Thread] = None
+
+    @property
+    def current_output(self) -> str:
+        """Snapshot of stdout produced so far by already-completed statements in this cell."""
+        return "".join(list(self._outputs))
 
     def start(self) -> None:
         if not self.cfg.enable_stream_ast_dispatch:
@@ -995,6 +1010,7 @@ class DuplexEpisodeRunner:
             "stream_done": True,
             "deferred_k2": None,
             "consecutive_k2_swaps": 0,
+            "get_partial_stdout": lambda: "",
         }
 
         interceptor_ref: List[Optional[DuplexDispatchInterceptor]] = [None]
@@ -1088,12 +1104,15 @@ class DuplexEpisodeRunner:
             term_fk = estimate_cell_terminal_fk(code_txt, dict(pred_fk))
             est_rem_s = max(self.cfg.k2_min_remaining_s, float(kwargs.get("_est_duration_s", 2.0)))
             # Build 100% OpenAI-legal deep-copied snapshot (never mutates live ep.conv!)
+            get_out_fn = inflight_ctx.get("get_partial_stdout")
+            partial_out = str(get_out_fn() or "") if callable(get_out_fn) else ""
             snap_msgs = build_k2_standby_messages_snapshot(
                 ep.conv.wire(),
                 inflight_call_id=str(inflight_ctx.get("call_id") or f"call_k2_t{ep.turns + 1}"),
                 inflight_code=code_txt or f"# in-flight {name}",
                 motion_name=name,
                 pred_fk=term_fk,
+                partial_stdout=partial_out,
             )
 
             def _standby_planner(
@@ -1197,9 +1216,13 @@ class DuplexEpisodeRunner:
                 if isinstance(cur_at, (list, tuple)) and len(cur_at) >= 3
                 else None
             )
-            term_fk = estimate_cell_terminal_fk(code_txt, cur_fk)
-            if not term_fk or "at" not in term_fk:
+            # Only launch at cell-start if AST actually extracted a concrete literal terminal pose;
+            # variable-based compound cells (`go(dest)`) defer to `_on_async_cruise` on the final
+            # `goto` so `pred_fk` receives the exact Python-evaluated target pose (eliminating FK drift!).
+            literal_term_fk = estimate_cell_terminal_fk(code_txt, {})
+            if not literal_term_fk or "at" not in literal_term_fk:
                 return
+            term_fk = estimate_cell_terminal_fk(code_txt, cur_fk)
             # Avoid negative-EV K=2 on tiny `<12cm` non-holding pre-grasp adjustment hops
             holding_now = bool(cur_fk.get("holding", False))
             if not has_grip_close and not holding_now and code_has_post_motion_barrier(code_txt):
@@ -1223,6 +1246,12 @@ class DuplexEpisodeRunner:
                 # Defer K=2 until the rest of this cell's code finishes streaming (typically <0.3s)
                 # so trailing `; robot.look(...)` / `measure(...)` suppresses wasted cloud launches!
                 inflight_ctx["deferred_k2"] = (name, args, kwargs, pred_fk)
+                return
+            # For variable-based multi-goto compound cells (`m = go(p1); ...; go(p2)`), wait for
+            # the final `goto` so `pred_fk` is the exact Python-evaluated terminal pose (0 FK drift!).
+            literal_fk = estimate_cell_terminal_fk(code_txt, {})
+            total_gotos = count_non_dry_run_gotos(code_txt)
+            if (not literal_fk or "at" not in literal_fk) and total_gotos > 1 and interceptor.motion_goto_count < total_gotos:
                 return
             # Skip tiny `<12cm` non-holding pre-grasp adjustment hops when cell ends with `look()`
             has_grip_close = "gripper(" in code_txt and ("'close'" in code_txt or '"close"' in code_txt)
@@ -1400,9 +1429,7 @@ class DuplexEpisodeRunner:
         from .responses_gateway import ResponsesApiGateway
 
         old_gw = ep.gateway
-        use_cache_key = bool(self.cfg.enable_prompt_cache_key) or (
-            self.cfg.mode == "robodive_v2" and str(self.cfg.prompt_profile).strip().lower() == "arm_c"
-        )
+        use_cache_key = bool(self.cfg.enable_prompt_cache_key)
         cache_key = f"robodive-{uuid.uuid4().hex[:20]}" if use_cache_key else None
         ep.gateway = ResponsesApiGateway.from_hexashell_gateway(
             old_gw, log=ep.rec.event, prompt_cache_key=cache_key
@@ -1515,6 +1542,7 @@ class DuplexEpisodeRunner:
                 inflight_ctx["stream_done"] = True
                 inflight_ctx["deferred_k2"] = None
                 inflight_ctx["call_id"] = calls[0]["id"] if calls else f"call_k2_t{ep.turns}"
+                inflight_ctx["get_partial_stdout"] = lambda: ""
                 ep.conv.assistant(reply.text, calls, reply.raw_message.get("_blocks"))
                 ep._count(reply)
                 ep.rec.event(
@@ -1573,6 +1601,7 @@ class DuplexEpisodeRunner:
                             )
                             ex.start()
                             exec_by_idx[call_idx] = ex
+                            inflight_ctx["get_partial_stdout"] = lambda _ex=ex: _ex.current_output
                     ex.on_arg_delta(arg_delta)
                     inflight_ctx["code"] = ex.json_extractor.full_code
                     if ex.json_extractor.finished:
@@ -1740,18 +1769,18 @@ class DuplexEpisodeRunner:
                 ep.end = "finish"
                 return
             if self.double_buffer.has_standby_or_inflight and not ep.session.over:
-                # Hard fail-closed floor (V-W4-1): NEVER commit a K=2 standby if this turn executed
-                # zero physical motion OR ran any `measure`/`find` whose 3D output K=2 never saw!
+                # Hard fail-closed floor (V-W4-1 + Wave-4b): NEVER commit a K=2 standby if this turn
+                # executed zero physical motion OR ran any post-motion `measure`/`find` whose 3D
+                # output K=2 never saw (pre-motion `measure()` output IS forwarded via `partial_stdout`).
                 effective_barrier = (
                     interceptor.saw_post_motion_barrier_in_cell
                     or (not interceptor.saw_motion_in_cell)
-                    or interceptor.saw_any_measure_or_find_in_cell
+                    or interceptor.saw_post_motion_measure_in_cell
                 )
                 cur_fk_now = get_current_fk()
                 if (
                     effective_barrier
                     and interceptor.saw_motion_in_cell
-                    and not interceptor.saw_any_measure_or_find_in_cell
                     and not interceptor.saw_post_motion_measure_in_cell
                     and not turn_had_error
                     and not turn_note_changed

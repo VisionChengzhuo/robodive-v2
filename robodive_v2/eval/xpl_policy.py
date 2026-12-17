@@ -62,8 +62,8 @@ def build_robodojo_integrated_config(cfg: Mapping[str, Any] | None = None) -> In
     two_hands_raw = _env_or_cfg(raw, "two_hands", None)
     two_hands_val: bool | None = None if two_hands_raw is None else _as_bool(two_hands_raw, True)
 
-    prompt_profile = str(_env_or_cfg(raw, "prompt_profile", "arm_a")).strip().lower()
-    if prompt_profile not in ("off", "arm_a", "arm_b", "arm_c"):
+    prompt_profile = str(_env_or_cfg(raw, "prompt_profile", "w4b_safe")).strip().lower()
+    if prompt_profile not in ("off", "arm_a", "arm_b", "arm_c", "w4b_safe", "w4b_fast"):
         raise ValueError(f"Invalid ROBODIVE_PROMPT_PROFILE={prompt_profile!r}")
     enable_compound = _as_bool(_env_or_cfg(raw, "enable_compound_cell_prompt", True), True) and (
         prompt_profile != "off"

@@ -173,8 +173,7 @@ class IntegratedConfig:
             enable_commit_lock_barrier=is_v2 and self.enable_commit_lock_barrier,
             enable_compound_cell_prompt=is_v2 and self.enable_compound_cell_prompt,
             prompt_profile=self.prompt_profile if is_v2 else "off",
-            enable_prompt_cache_key=bool(self.enable_prompt_cache_key)
-            or (is_v2 and str(self.prompt_profile).strip().lower() == "arm_c"),
+            enable_prompt_cache_key=bool(self.enable_prompt_cache_key),
             pinned_model=self.pinned_model,
             pinned_reasoning_effort=eff,
             allow_effort_downgrade=self.dev_proxy_only,
@@ -249,8 +248,7 @@ class IntegratedConfig:
                 "commit_lock_barrier": self.enable_commit_lock_barrier,
                 "compound_cell_prompt": self.enable_compound_cell_prompt,
                 "prompt_profile": self.prompt_profile if self.mode == "robodive_v2" else "off",
-                "prompt_cache_key": bool(self.enable_prompt_cache_key)
-                or (self.mode == "robodive_v2" and str(self.prompt_profile).strip().lower() == "arm_c"),
+                "prompt_cache_key": bool(self.enable_prompt_cache_key),
                 "sys1_jev_verify": self.enable_sys1_jev_verify,
                 "sys1_motion_monitor": self.enable_sys1_motion_monitor,
                 "t3j_triangulation": self.enable_t3j_triangulation,
@@ -995,8 +993,8 @@ def build_arg_parser() -> argparse.ArgumentParser:
     ap.add_argument("--disable-compound-prompt", action="store_true")
     ap.add_argument(
         "--prompt-profile",
-        default="arm_a",
-        choices=("off", "arm_a", "arm_b", "arm_c"),
+        default="w4b_safe",
+        choices=("off", "arm_a", "arm_b", "arm_c", "w4b_safe", "w4b_fast"),
         help="Static RoboDive v2 streaming execution harness profile (ignored in sync_baseline)",
     )
     ap.add_argument("--enable-prompt-cache-key", action="store_true")

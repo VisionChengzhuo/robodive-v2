@@ -423,11 +423,15 @@ def test_wave4b_k2_irreversible_release_ban_and_prompt_profiles(tmp_path: Path) 
 
     assert build_robodive_v2_harness_addendum(prompt_profile="off", enable_compound_cell_prompt=True, two_hands=True) == ""
     assert build_robodive_v2_harness_addendum(prompt_profile="arm_a", enable_compound_cell_prompt=False, two_hands=True) == ""
-    a_single = build_robodive_v2_harness_addendum(prompt_profile="arm_a", enable_compound_cell_prompt=True, two_hands=False)
-    b_dual = build_robodive_v2_harness_addendum(prompt_profile="arm_b", enable_compound_cell_prompt=True, two_hands=True)
+    a_single = build_robodive_v2_harness_addendum(prompt_profile="w4b_safe", enable_compound_cell_prompt=True, two_hands=False)
+    b_dual = build_robodive_v2_harness_addendum(prompt_profile="w4b_fast", enable_compound_cell_prompt=True, two_hands=True)
     assert "robot.both(" not in a_single
     assert "robot.both(" in b_dual
     assert "Turn 1" in b_dual
+    # Regression for #200 Bug #1: never teach hallucinated `target.ok`; teach real `Thing.found/.warning/.views`!
+    assert "target.ok" not in a_single and "target.ok" not in b_dual
+    assert "t.found and not t.warning and len(t.views) >= 2" in a_single
+    assert "t.found and not t.warning and len(t.views) >= 2" in b_dual
 
     # 4) sync_baseline NEVER mutates system prompt; robodive_v2 appends statically once
     class _FakeConv:
@@ -450,16 +454,16 @@ def test_wave4b_k2_irreversible_release_ban_and_prompt_profiles(tmp_path: Path) 
             self.session = type("Sess", (), {"proxy": "both_proxy" if two_hands else "proxy"})()
 
     ep_sync = _FakeEp(tmp_path, two_hands=True)
-    DuplexEpisodeRunner(DuplexConfig(mode="sync_baseline", prompt_profile="arm_b"))._maybe_append_streaming_harness_note(ep_sync)
+    DuplexEpisodeRunner(DuplexConfig(mode="sync_baseline", prompt_profile="w4b_fast"))._maybe_append_streaming_harness_note(ep_sync)
     assert ep_sync.conv.messages[0]["content"] == "BASE_SYS"
 
     ep_v2 = _FakeEp(tmp_path, two_hands=True)
-    DuplexEpisodeRunner(DuplexConfig(mode="robodive_v2", prompt_profile="arm_b"))._maybe_append_streaming_harness_note(ep_v2)
+    DuplexEpisodeRunner(DuplexConfig(mode="robodive_v2", prompt_profile="w4b_fast"))._maybe_append_streaming_harness_note(ep_v2)
     assert ep_v2.conv.messages[0]["content"].startswith("BASE_SYS")
     assert "robot.both(" in ep_v2.conv.messages[0]["content"]
     assert any(e.get("kind") == "robodive_v2_harness_note" for e in ep_v2.rec.events)
 
-    # 5) ResponsesApiGateway optional per-episode prompt_cache_key (Arm C) + CLI flags
+    # 5) ResponsesApiGateway optional prompt_cache_key (OFF by default, only when explicitly enabled) + K=2 partial stdout
     gw_no_key = ResponsesApiGateway("https://example.invalid/v1", "k", "gpt-6.2-astra")
     gw_with_key = ResponsesApiGateway("https://example.invalid/v1", "k", "gpt-6.2-astra", prompt_cache_key="robodive-ep-123")
     try:
@@ -471,14 +475,28 @@ def test_wave4b_k2_irreversible_release_ban_and_prompt_profiles(tmp_path: Path) 
         gw_no_key.close()
         gw_with_key.close()
 
-    ns = build_arg_parser().parse_args(
-        ["--bench", "liberopro2", "--task", "t", "--seed", "1", "--out", "/tmp/o", "--prompt-profile", "arm_c"]
-    )
-    assert ns.prompt_profile == "arm_c"
+    from robodive_v2.duplex.engine import build_k2_standby_messages_snapshot
+    from robodive_v2.duplex.stream_ast import count_non_dry_run_gotos
     from robodive_v2.integrated import config_from_args
 
-    ic_c = config_from_args(ns)
-    dc_c = ic_c.to_duplex_config()
-    assert dc_c.prompt_profile == "arm_c" and dc_c.enable_prompt_cache_key is True
+    assert count_non_dry_run_gotos("robot.goto((0,0,0), dry_run=True); robot.goto(p1); robot.goto(p2)") == 2
+    snap = build_k2_standby_messages_snapshot(
+        [{"role": "system", "content": "s"}, {"role": "user", "content": "u"}],
+        inflight_call_id="c1",
+        inflight_code="a=robot.measure('x'); print(a); robot.goto(a.center)",
+        motion_name="goto",
+        pred_fk={"at": (0.5, 0.2, 0.1)},
+        partial_stdout="Thing#1 center (0.500, 0.200, 0.030)",
+    )
+    assert "Thing#1 center (0.500, 0.200, 0.030)" in snap[-1]["content"]
+
+    ns_safe = build_arg_parser().parse_args(
+        ["--bench", "liberopro2", "--task", "t", "--seed", "1", "--out", "/tmp/o", "--prompt-profile", "w4b_safe"]
+    )
+    ns_fast = build_arg_parser().parse_args(
+        ["--bench", "liberopro2", "--task", "t", "--seed", "1", "--out", "/tmp/o", "--prompt-profile", "w4b_fast"]
+    )
+    assert config_from_args(ns_safe).to_duplex_config().enable_prompt_cache_key is False
+    assert config_from_args(ns_fast).to_duplex_config().prompt_profile == "w4b_fast"
 
 

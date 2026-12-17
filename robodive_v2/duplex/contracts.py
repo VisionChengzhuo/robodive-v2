@@ -33,7 +33,7 @@ from typing import (
 # Modes, Safety Tiers & Provenance Guards
 # ---------------------------------------------------------------------------
 ExecutionMode = Literal["sync_baseline", "robodive_v2"]
-PromptProfile = Literal["off", "arm_a", "arm_b", "arm_c"]
+PromptProfile = Literal["off", "arm_a", "arm_b", "arm_c", "w4b_safe", "w4b_fast"]
 SimClockMode = Literal["official_stepped", "realtime_hold_still_20hz"]
 StreamCancelMode = Literal["logical_drain", "hard_close"]
 ApiProtocol = Literal["chat_completions", "responses"]
