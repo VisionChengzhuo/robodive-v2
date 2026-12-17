@@ -746,6 +746,9 @@ class RoboDiveV2Runtime:
             # non-stationary target motion or Smith-predictor lag_steps > 0!
             is_dynamic_motion_detected_fn=self.live_sys1_hook.is_scene_nonstationary,
         )
+        # Wave-10 Codex #4 P0-C: wire immutable capture-time 7-tuple binding provider into Sys1 live hook
+        if hasattr(self.live_sys1_hook, "set_binding_provider"):
+            self.live_sys1_hook.set_binding_provider(self.live_sys0_hook.get_binding_tuple)
 
         self.runner = DuplexEpisodeRunner(
             self.duplex_cfg,
@@ -780,11 +783,22 @@ class RoboDiveV2Runtime:
         anchor_id: Optional[str],
         obs_step: int,
         generation: int,
+        capture_binding: Optional[Tuple[Any, ...]] = None,
     ) -> DuplexPreemptReceipt:
         """Bind full immutable provenance `(episode_uid, arm, grasp_rev, anchor_id, goal_rev, obs_step, generation)`."""
-        ep_uid, b_arm, b_grasp_rev, b_anchor, b_goal_rev, b_obs_step = self.live_sys0_hook.get_binding_tuple(
-            arm, obs_step
-        )
+        if isinstance(capture_binding, (tuple, list)) and len(capture_binding) >= 7:
+            ep_uid = str(capture_binding[0] or "")
+            b_arm = str(capture_binding[1] or arm or "single")
+            b_grasp_rev = int(capture_binding[2])
+            b_anchor = str(capture_binding[3] or "")
+            b_goal_rev = int(capture_binding[4])
+            b_obs_step = int(capture_binding[5])
+            eff_gen = int(capture_binding[6])
+        else:
+            ep_uid, b_arm, b_grasp_rev, b_anchor, b_goal_rev, b_obs_step = self.live_sys0_hook.get_binding_tuple(
+                arm, obs_step
+            )
+            eff_gen = int(generation)
         eff_anchor = str(anchor_id or b_anchor or receipt.anchor_id or "").strip()
         return dc_replace(
             receipt,
@@ -794,7 +808,7 @@ class RoboDiveV2Runtime:
             anchor_id=eff_anchor,
             goal_rev=int(b_goal_rev),
             obs_step=int(b_obs_step),
-            generation=int(generation),
+            generation=eff_gen,
         )
 
     def _consume_pending_live_receipt(self, arm: Optional[str] = None) -> Optional[DuplexPreemptReceipt]:
@@ -929,11 +943,21 @@ class RoboDiveV2Runtime:
             obs_step = sess_step
         else:
             obs_step = 0
-        ep_uid, b_arm, b_grasp_rev, b_anchor, b_goal_rev, b_obs_step = self.live_sys0_hook.get_binding_tuple(
-            arm_str, obs_step
-        )
+        cap_binding = getattr(preempt_sig, "capture_binding", None)
+        if isinstance(cap_binding, (tuple, list)) and len(cap_binding) >= 7:
+            ep_uid = str(cap_binding[0] or "")
+            b_arm = str(cap_binding[1] or arm_str or "single")
+            b_grasp_rev = int(cap_binding[2])
+            b_anchor = str(cap_binding[3] or "")
+            b_goal_rev = int(cap_binding[4])
+            b_obs_step = int(cap_binding[5])
+            obs_gen = int(cap_binding[6])
+        else:
+            ep_uid, b_arm, b_grasp_rev, b_anchor, b_goal_rev, b_obs_step = self.live_sys0_hook.get_binding_tuple(
+                arm_str, obs_step
+            )
+            obs_gen = int(getattr(preempt_sig, "generation", self.runner.safety.generation))
         eff_anchor = str(preempt_sig.anchor_id or b_anchor or "").strip() or None
-        obs_gen = int(getattr(preempt_sig, "generation", self.runner.safety.generation))
         event = DisturbanceEvent(
             event_id=int(getattr(preempt_sig, "frame_id", 0)),
             generation=obs_gen,
@@ -961,6 +985,7 @@ class RoboDiveV2Runtime:
             anchor_id=eff_anchor,
             obs_step=b_obs_step,
             generation=obs_gen,
+            capture_binding=tuple(cap_binding) if isinstance(cap_binding, (tuple, list)) and len(cap_binding) >= 7 else None,
         )
         self._last_live_receipt = receipt
         if receipt.accepted:
@@ -1104,13 +1129,24 @@ class RoboDiveV2Runtime:
 
         eff_new_target = None if preempt_sig.delta_xyz_m is not None else preempt_sig.new_target_xyz
         arm_p = str(preempt_sig.arm or "single")
-        ep_uid, b_arm, b_grasp_rev, b_anchor, b_goal_rev, b_obs_step = self.live_sys0_hook.get_binding_tuple(
-            arm_p, int(snapshot.sim_step)
-        )
+        cap_p = getattr(preempt_sig, "capture_binding", None)
+        if isinstance(cap_p, (tuple, list)) and len(cap_p) >= 7:
+            ep_uid = str(cap_p[0] or "")
+            b_arm = str(cap_p[1] or arm_p or "single")
+            b_grasp_rev = int(cap_p[2])
+            b_anchor = str(cap_p[3] or "")
+            b_goal_rev = int(cap_p[4])
+            b_obs_step = int(cap_p[5])
+            p_gen = int(cap_p[6])
+        else:
+            ep_uid, b_arm, b_grasp_rev, b_anchor, b_goal_rev, b_obs_step = self.live_sys0_hook.get_binding_tuple(
+                arm_p, int(snapshot.sim_step)
+            )
+            p_gen = int(preempt_sig.generation)
         eff_anchor = str(preempt_sig.anchor_id or b_anchor or "").strip() or None
         event = DisturbanceEvent(
             event_id=int(snapshot.frame_id),
-            generation=int(preempt_sig.generation),
+            generation=p_gen,
             frame_id=int(preempt_sig.frame_id),
             mono_ts=float(preempt_sig.mono_ts),
             kind=preempt_sig.kind,  # type: ignore[arg-type]
@@ -1134,7 +1170,8 @@ class RoboDiveV2Runtime:
             arm=b_arm,
             anchor_id=eff_anchor,
             obs_step=b_obs_step,
-            generation=self.runner.safety.generation,
+            generation=p_gen,
+            capture_binding=tuple(cap_p) if isinstance(cap_p, (tuple, list)) and len(cap_p) >= 7 else None,
         )
         if receipt.accepted:
             self.perception.on_motion_or_disturbance(snapshot.frame_id + 1, anchor_id=event.anchor_id)

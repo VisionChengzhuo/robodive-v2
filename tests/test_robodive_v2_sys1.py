@@ -1819,6 +1819,263 @@ def test_wave8_live_hook_checkpoint_tracker_carry_receptacle_and_async_silent_fi
     v_sf.close()
 
 
+def test_wave10_codex4_p0e_p0c_p13_and_dynamic_root_cause2():
+    """Verify Codex #4 P0-E, P0-C, P1-3, and Dynamic Root Cause #2 surgical fixes."""
+    from dataclasses import FrozenInstanceError
+    import http.client
+    import threading
+    from types import SimpleNamespace
+    from robodive_v2.sys1 import (
+        LocalCallableCheckpointTracker,
+        Sam3TrackerHTTPClient,
+        extract_non_robot_centroid,
+        mask_to_rle,
+        rle_to_mask,
+    )
+    from robodive_v2.sys1.sam3_tracker_sidecar import (
+        create_tracker_http_server,
+        validate_tracker_mask_for_memory,
+    )
+
+    # 1. P0-E: Strict malformed RLE rejection (no silent truncation, zero-pad, or bool dims/runs)
+    for bad_rle in (
+        {"h": 10, "w": 10},  # missing counts
+        {"h": 0, "w": 10, "counts": []},  # non-positive dim
+        {"h": True, "w": 10, "counts": [10]},  # bool dim
+        {"h": 4, "w": 4, "counts": [10]},  # underflow (10 != 16)
+        {"h": 4, "w": 4, "counts": [10, 10]},  # overflow (20 > 16)
+        {"h": 4, "w": 4, "counts": [8, -2, 10]},  # negative run
+        {"h": 4, "w": 4, "counts": [True, 15]},  # bool run
+        {"h": 4, "w": 4, "counts": "16"},  # non-list counts
+    ):
+        try:
+            rle_to_mask(bad_rle)  # type: ignore[arg-type]
+            raise AssertionError(f"Expected ValueError for malformed RLE {bad_rle!r}")
+        except ValueError:
+            pass
+
+    # 2. P0-E: Unified pre-memory mask/area/score/robot-overlap validator (fail-closed!)
+    m_ok = np.zeros((100, 100), dtype=bool)
+    m_ok[30:50, 30:50] = True  # 400 px
+    rm_ok = np.zeros((100, 100), dtype=bool)
+    rm_bad_shape = np.zeros((50, 50), dtype=bool)
+    rm_occ = np.zeros((100, 100), dtype=bool)
+    rm_occ[30:50, 30:45] = True  # 75% overlap
+    m_huge = np.ones((100, 100), dtype=bool)
+    m_tiny = np.zeros((100, 100), dtype=bool)
+    m_tiny[0:2, 0:2] = True
+
+    assert validate_tracker_mask_for_memory(m_ok, h=100, w=100, obj_logit=1.0, robot_mask=rm_ok) == (True, "ok")
+    assert validate_tracker_mask_for_memory(m_ok, h=100, w=100, obj_logit=1.0, robot_mask=None) == (False, "missing_robot_mask")
+    assert validate_tracker_mask_for_memory(m_ok, h=100, w=100, obj_logit=1.0, robot_mask=rm_bad_shape) == (False, "invalid_robot_mask_shape")
+    assert validate_tracker_mask_for_memory(m_ok, h=100, w=100, obj_logit=1.0, robot_mask=rm_occ) == (False, "robot_occluded")
+    assert validate_tracker_mask_for_memory(m_huge, h=100, w=100, obj_logit=1.0, robot_mask=rm_ok) == (False, "mask_too_large")
+    assert validate_tracker_mask_for_memory(m_tiny, h=100, w=100, obj_logit=1.0, robot_mask=rm_ok) == (False, "mask_too_small")
+    assert validate_tracker_mask_for_memory(m_ok, h=100, w=100, obj_logit=-0.5, robot_mask=rm_ok) == (False, "low_object_score")
+    # Client-side extract_non_robot_centroid also fails closed on wrong-shaped robot_mask!
+    c_bad, _, _, _, r_bad = extract_non_robot_centroid(m_ok, rm_bad_shape)
+    assert c_bad is None and r_bad == "invalid_robot_mask_shape"
+
+    # 3. P0-E + P1-3: HTTP /health exposes git_sha, malformed RLE returns HTTP 400,
+    #    stateful POST /track/step NEVER replays on transport disconnect, and reset_track returns bool ack!
+    class _SpyEngine:
+        def __init__(self):
+            self.step_calls = 0
+            self.reset_ok = True
+            self.return_bad_rle = False
+
+        def init_track(self, track_id, rgb, **kw):
+            mk = np.zeros(rgb.shape[:2], dtype=bool)
+            mk[10:30, 10:30] = True
+            return {"ok": True, "track_id": track_id, "frame_idx": 0, "object_score": 0.95, "iou_score": 0.9, "mask_rle": mask_to_rle(mk)}
+
+        def step_track(self, track_id, rgb, **kw):
+            self.step_calls += 1
+            if self.return_bad_rle:
+                return {"ok": True, "track_id": track_id, "frame_idx": 1, "object_score": 0.95, "iou_score": 0.9, "mask_rle": {"h": 4, "w": 4, "counts": [3]}}
+            mk = np.zeros(rgb.shape[:2], dtype=bool)
+            mk[10:30, 10:30] = True
+            return {"ok": True, "track_id": track_id, "frame_idx": 1, "object_score": 0.95, "iou_score": 0.9, "mask_rle": mask_to_rle(mk)}
+
+        def reset_track(self, track_id=None, *, prefix=None):
+            return {"ok": self.reset_ok, "cleared": 1 if self.reset_ok else 0}
+
+        def health(self):
+            return {"ok": True, "gpu_name": "SpyGPU", "active_tracks": 0}
+
+    spy = _SpyEngine()
+    srv = create_tracker_http_server(spy, host="127.0.0.1", port=0)
+    port = srv.server_address[1]
+    th = threading.Thread(target=srv.serve_forever, daemon=True)
+    th.start()
+    try:
+        client = Sam3TrackerHTTPClient(f"http://127.0.0.1:{port}", timeout_s=1.0)
+        h_resp = client.health()
+        assert h_resp["ok"] is True and isinstance(h_resp.get("git_sha"), str) and len(h_resp["git_sha"]) >= 4
+
+        # Malformed RLE sent to server returns HTTP 400 (not 500 or silent decode)
+        from robodive_v2.sys1.checkpoint_tracker import _encode_rgb_b64
+        rgb = _textured_rgb(120, 160, seed=31)
+        st400, d400 = client._request_json(
+            "POST",
+            "/track/init",
+            {"track_id": "bad", "image_b64": _encode_rgb_b64(rgb), "robot_mask_rle": {"h": 4, "w": 4, "counts": [1]}},
+            bypass_circuit=True,
+        )
+        assert st400 == 400 and d400.get("ok") is False
+        st400_empty, _ = client._request_json(
+            "POST",
+            "/track/init",
+            {"track_id": "bad", "image_b64": ""},
+            bypass_circuit=True,
+        )
+        assert st400_empty == 400
+
+        # Malformed RLE returned from server is safely rejected client-side (ok=False, malformed_mask_rle)
+        spy.return_bad_rle = True
+        obs_bad_rle = client.step_track("t1", rgb, robot_mask=np.zeros((120, 160), dtype=bool))
+        assert obs_bad_rle.ok is False and obs_bad_rle.reason == "malformed_mask_rle"
+        spy.return_bad_rle = False
+
+        # P1-3: reset_track returns verified bool acknowledgment
+        assert client.reset_track("t1") is True
+        spy.reset_ok = False
+        assert client.reset_track("t1") is False
+        spy.reset_ok = True
+
+        # P1-3: Stateful POST /track/step MUST NOT retry on RemoteDisconnected
+        attempts = {"n": 0}
+        class _DropConn:
+            sock = None
+            def request(self, *a, **kw):
+                attempts["n"] += 1
+            def getresponse(self):
+                raise http.client.RemoteDisconnected("peer closed mid-step")
+            def close(self):
+                pass
+        client._conn = _DropConn()  # type: ignore[assignment]
+        obs_drop = client.step_track("t1", rgb, robot_mask=np.zeros((120, 160), dtype=bool))
+        assert obs_drop.ok is False and attempts["n"] == 1
+        client.close()
+    finally:
+        srv.shutdown()
+        srv.server_close()
+
+    # 4. P0-E + P0-C + Dynamic Root Cause #2 inside LiveSimSys1Hook
+    pose_gl = np.eye(4)
+    pose_gl[:3, 3] = [0.0, 0.0, 1.0]
+    cam = Camera("agentview", focal=320.0, pose=pose_gl, width=320, height=240)
+    im_base = _textured_rgb(240, 320, seed=41)
+    p_obj = tuple(float(v) for v in cam.on_plane([(80.0, 120.0)], 0.0)[0])
+    p_rec = tuple(float(v) for v in cam.on_plane([(190.0, 120.0)], 0.0)[0])
+
+    class _Host:
+        def __init__(self, img, step=1):
+            self.img = img
+            self.rmask = np.zeros((240, 320), dtype=bool)
+            self.tcp = (p_obj[0], p_obj[1], 0.20)
+            self.step = step
+            self.depth = False
+        def views(self):
+            return {"agentview": SimpleNamespace(image=self.img, camera=cam, robot=self.rmask)}
+        def _tcp(self):
+            t = np.eye(4)
+            t[:3, 3] = self.tcp
+            return t
+
+    step_calls = {"n": 0, "cx": 80}
+    def _mk_c(cx, cy=120, rad=14):
+        mk = np.zeros((240, 320), dtype=bool)
+        yy, xx = np.ogrid[:240, :320]
+        mk[((xx - cx) ** 2 + (yy - cy) ** 2) <= rad ** 2] = True
+        return mk
+    tracker = LocalCallableCheckpointTracker(
+        lambda tid, rgb, init_uv=None, **kw: (_mk_c(int(round(init_uv[0])) if init_uv else 80), 0.96, 0.95),
+        lambda tid, rgb, **kw: (step_calls.__setitem__("n", step_calls["n"] + 1) or _mk_c(step_calls["cx"]), 0.94, 0.93),
+        lambda tid: None,
+    )
+    host = _Host(im_base, step=5)
+    hook = LiveSimSys1Hook(
+        PureRGBMotionMonitor(),
+        None,
+        checkpoint_tracker=tracker,
+        enable_checkpoint_mask_tracker=True,
+        enable_carry_receptacle_tracking=True,
+        enable_receptacle_occupancy_check=True,
+        binding_provider=lambda arm, obs_step: ("ep_custom_42", arm, 3, "thing_1_obj", 7, obs_step),
+    )
+    hook.on_after_dispatch("measure", ("obj",), {}, SimpleNamespace(id=1, label="obj", found=True, center_xyz=p_obj, top=0.05, views=["agentview"], notes=[]), host=host, sim_step=1)
+    hook.on_after_dispatch("measure", ("plate",), {}, SimpleNamespace(id=2, label="plate", found=True, center_xyz=p_rec, top=0.02, views=["agentview"], notes=[]), host=host, sim_step=2)
+    hook.on_before_dispatch("goto", ((p_obj[0], p_obj[1], 0.12),), {}, host=host, sim_step=5)
+    assert hook.telemetry_snapshot()["ckpt_tracker_inits"] == 1
+
+    # P0-E: Non-increasing or unknown (<=0) sim_step MUST be skipped BEFORE calling step_track()!
+    meta_snap = dict(hook._ckpt_track_meta)
+    for bad_fid, bad_step in ((999, 0), (999, -1), (999, 5), (meta_snap["init_frame_id"], 10)):
+        obs_skip, sig_skip = hook._evaluate_checkpoint_track_frame(
+            meta_snap, rgb=im_base, camera=cam, robot_mask=host.rmask,
+            action_dispatched=True, frame_id=bad_fid, sim_step=bad_step, mono_ts=1.0, generation=1,
+        )
+        assert obs_skip is None and sig_skip is None
+    assert step_calls["n"] == 0 and hook.telemetry_snapshot()["ckpt_tracker_stale_skipped"] == 4
+
+    # Dynamic #680-1 + P0-C: Genuine moved goto emits PreemptSignal with immutable 7-tuple AND appends [sys1_target_drift]!
+    step_calls["cx"] = 220
+    im_moved = im_base.copy()
+    cv2.circle(im_moved, (220, 120), 14, (230, 50, 40), -1)
+    host.img = im_moved
+    host.step = 15
+    mv_res = SimpleNamespace(ok=True, notes=[])
+    _, sig_mv = hook.on_after_dispatch("goto", ((p_obj[0], p_obj[1], 0.12),), {}, mv_res, host=host, sim_step=15, generation=4)
+    assert sig_mv is not None and sig_mv.kind == "target_moved"
+    assert sig_mv.capture_binding == ("ep_custom_42", "single", 3, "thing_1_obj", 7, 15, 4)
+    assert sig_mv.sim_step == 15
+    try:
+        sig_mv.obs_step = 999  # type: ignore[misc]
+        raise AssertionError("PreemptSignal must be frozen/immutable")
+    except FrozenInstanceError:
+        pass
+    assert any("[sys1_target_drift]" in n for n in mv_res.notes)
+    assert hook.telemetry_snapshot()["target_drift_notes"] == 1
+
+    # P0-C: Refused grip MUST NOT clear or rebind tracker/holding state!
+    host.tcp = (p_obj[0], p_obj[1], 0.04)
+    hook.on_after_dispatch("gripper", ("close",), {}, SimpleNamespace(holding=True), host=host, sim_step=16)
+    assert hook._is_holding is True and hook._grasped_anchor_id == "thing_1_obj"
+    hook.on_before_dispatch("goto", ((p_rec[0], p_rec[1], 0.14),), {}, host=host, sim_step=17)
+    saved_meta = hook._ckpt_track_meta
+    assert saved_meta is not None and saved_meta["phase"] == "carry_receptacle"
+    hook.on_after_dispatch("gripper", ("open",), {}, SimpleNamespace(holding=False, refused=True, notes=["[sys0_pre_commit_gate] refused"]), host=host, sim_step=18)
+    assert hook._is_holding is True and hook._grasped_anchor_id == "thing_1_obj" and hook._ckpt_track_meta is saved_meta
+
+    # Dynamic #2 opt-in pre-occlusion RGB occupancy check: new obstacle in placement zone while TCP > 75px away!
+    im_occ_zone = im_moved.copy()
+    cv2.rectangle(im_occ_zone, (172, 102), (208, 138), (20, 240, 20), -1)  # dramatic new object at init_uv=(190,120)
+    host.img = im_occ_zone
+    host.tcp = (p_obj[0], p_obj[1], 0.20)  # > 100px away from (190,120)
+    step_calls["cx"] = 190  # receptacle itself did NOT translate!
+    mv_occ = SimpleNamespace(ok=True, holding=True, notes=[])
+    hook.on_after_dispatch("goto", ((p_rec[0], p_rec[1], 0.14),), {}, mv_occ, host=host, sim_step=25, generation=5)
+    assert any("[sys1_target_occupied]" in n for n in mv_occ.notes)
+    assert hook.telemetry_snapshot()["receptacle_occupancy_notes"] == 1
+
+    # P0-C: Embedded `goto(..., grip=True)` (bool True = open) reconciles System-1 holding phase to False!
+    mv_emb_open = SimpleNamespace(ok=True, notes=[])
+    hook.on_after_dispatch("goto", ((p_rec[0], p_rec[1], 0.12),), {"grip": True}, mv_emb_open, host=host, sim_step=28, generation=5)
+    assert hook._is_holding is False and hook._ckpt_track_meta is None
+
+    # Dynamic #680-3: Read-only D07 miscalibrated-camera reminder on measure()
+    th_clean = SimpleNamespace(id=3, label="cup", found=True, center_xyz=p_obj, top=0.05, views=["agentview"], notes=[])
+    hook.on_after_dispatch("measure", ("cup",), {}, th_clean, host=host, sim_step=29)
+    assert len(th_clean.notes) == 0
+    hook._miscalibrated_cams.add("agentview")
+    th_miscal = SimpleNamespace(id=3, label="cup", found=True, center_xyz=p_obj, top=0.05, views=["agentview"], notes=[])
+    hook.on_after_dispatch("measure", ("cup",), {}, th_miscal, host=host, sim_step=30)
+    assert any("[sys1_sensor_gate]" in n and "agentview" in n for n in th_miscal.notes)
+    assert hook.telemetry_snapshot()["measure_miscal_notes"] == 1
+
+
+
 
 
 

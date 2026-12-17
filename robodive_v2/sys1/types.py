@@ -156,6 +156,28 @@ class PreemptSignal:
     obstacle_aabb_world: Tuple[Tuple[float, float, float], Tuple[float, float, float]] | None = None
     obstacle_provenance: str = "pure_rgb_triangulation"
     confidence: float = 1.0
+    # Immutable capture-time 7-tuple provenance:
+    # `(episode_uid, arm, grasp_rev, anchor_id, goal_rev, obs_step, generation)`.
+    episode_uid: str = ""
+    grasp_rev: int = 0
+    goal_rev: int = 0
+    obs_step: int = -1
+
+    @property
+    def sim_step(self) -> int:
+        return int(self.obs_step)
+
+    @property
+    def capture_binding(self) -> Tuple[str, str, int, str, int, int, int]:
+        return (
+            str(self.episode_uid),
+            str(self.arm),
+            int(self.grasp_rev),
+            str(self.anchor_id or ""),
+            int(self.goal_rev),
+            int(self.obs_step),
+            int(self.generation),
+        )
 
     def __post_init__(self) -> None:
         if self.obstacle_provenance not in ALLOWED_PURE_RGB_PROVENANCE:

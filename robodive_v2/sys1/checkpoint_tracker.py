@@ -70,6 +70,8 @@ class CheckpointTrackerBackend(Protocol):
         init_mask: Optional[np.ndarray] = None,
         robot_mask: Optional[np.ndarray] = None,
         image_id: Optional[str] = None,
+        frame_id: Optional[int] = None,
+        sim_step: Optional[int] = None,
     ) -> MaskTrackObservation:
         ...
 
@@ -80,10 +82,12 @@ class CheckpointTrackerBackend(Protocol):
         *,
         robot_mask: Optional[np.ndarray] = None,
         image_id: Optional[str] = None,
+        frame_id: Optional[int] = None,
+        sim_step: Optional[int] = None,
     ) -> MaskTrackObservation:
         ...
 
-    def reset_track(self, track_id: Optional[str] = None) -> None:
+    def reset_track(self, track_id: Optional[str] = None) -> bool:
         ...
 
     def health(self) -> Dict[str, Any]:
@@ -114,26 +118,45 @@ def mask_to_rle(mask: np.ndarray) -> Dict[str, Any]:
     return {"h": h, "w": w, "counts": lengths}
 
 
+def _require_strict_int(val: Any, name: str) -> int:
+    if isinstance(val, bool) or not isinstance(val, (int, np.integer)):
+        raise ValueError(f"Invalid RLE {name}: expected int, got {type(val).__name__}")
+    return int(val)
+
+
 def rle_to_mask(rle: Mapping[str, Any]) -> np.ndarray:
-    """Decode compact row-major run-length encoding back to a `(h, w)` boolean NumPy array."""
-    h = int(rle["h"])
-    w = int(rle["w"])
-    counts = rle.get("counts") or []
+    """Decode compact row-major run-length encoding back to a `(h, w)` boolean NumPy array.
+
+    Strictly rejects malformed RLE payloads (non-int/bool dims or runs, non-positive dims,
+    missing/non-list counts, negative runs, underflow or overflow coverage != h * w).
+    """
+    if not isinstance(rle, Mapping):
+        raise ValueError(f"Expected RLE mapping, got {type(rle).__name__}")
+    if "h" not in rle or "w" not in rle or "counts" not in rle:
+        raise ValueError("RLE payload missing required keys ('h', 'w', 'counts')")
+    h = _require_strict_int(rle["h"], "h")
+    w = _require_strict_int(rle["w"], "w")
+    if h <= 0 or w <= 0:
+        raise ValueError(f"Invalid RLE dimensions: h={h}, w={w}")
+    counts = rle["counts"]
+    if not isinstance(counts, (list, tuple)):
+        raise ValueError(f"Invalid RLE counts: expected list/tuple, got {type(counts).__name__}")
     total = h * w
     out = np.zeros(total, dtype=bool)
     pos = 0
     val = False
     for run in counts:
-        c = int(run)
+        c = _require_strict_int(run, "run")
         if c < 0:
             raise ValueError(f"Invalid negative RLE run length: {c}")
-        end = min(total, pos + c)
-        if val and end > pos:
-            out[pos:end] = True
-        pos = end
+        if pos + c > total:
+            raise ValueError(f"RLE overflow: pos={pos} + run={c} > total={total}")
+        if val and c > 0:
+            out[pos:pos + c] = True
+        pos += c
         val = not val
-        if pos >= total:
-            break
+    if pos != total:
+        raise ValueError(f"RLE coverage mismatch: decoded {pos} pixels != expected {total}")
     return out.reshape(h, w)
 
 
@@ -170,11 +193,12 @@ def extract_non_robot_centroid(
     rob_overlap = 0.0
     if robot_mask is not None:
         rm = np.asarray(robot_mask, dtype=bool)
-        if rm.shape == (h, w):
-            rob_overlap = float(np.count_nonzero(m & rm)) / float(max(1, raw_area))
-            if rob_overlap > float(max_robot_overlap):
-                return None, None, 0, rob_overlap, "robot_occluded"
-            clean = m & ~rm
+        if rm.ndim != 2 or rm.shape != (h, w):
+            return None, None, 0, 1.0, "invalid_robot_mask_shape"
+        rob_overlap = float(np.count_nonzero(m & rm)) / float(max(1, raw_area))
+        if rob_overlap > float(max_robot_overlap):
+            return None, None, 0, rob_overlap, "robot_occluded"
+        clean = m & ~rm
 
     ys, xs = np.nonzero(clean)
     clean_area = int(xs.size)
@@ -282,8 +306,17 @@ class Sam3TrackerHTTPClient:
         payload: Optional[Dict[str, Any]] = None,
         *,
         bypass_circuit: bool = False,
+        allow_retry: Optional[bool] = None,
     ) -> Tuple[int, Dict[str, Any]]:
         now = time.monotonic()
+        # Codex P1-3: NEVER blindly replay stateful POST mutations (`/track/init`, `/track/step`)
+        # after an ambiguous transport disconnect; allow keep-alive retry only for idempotent calls.
+        eff_allow_retry = (
+            bool(allow_retry)
+            if allow_retry is not None
+            else (str(method).upper() == "GET" or str(path) == "/track/reset")
+        )
+        max_attempts = 2 if eff_allow_retry else 1
         with self._lock:
             if not bypass_circuit and now < self._circuit_open_until:
                 raise ConnectionError("tracker_circuit_open")
@@ -294,7 +327,7 @@ class Sam3TrackerHTTPClient:
                 headers["Content-Length"] = str(len(body_bytes))
 
             last_exc: Optional[Exception] = None
-            for attempt in range(2):
+            for attempt in range(max_attempts):
                 try:
                     conn = self._ensure_conn_locked()
                     conn.request(method, path, body=body_bytes if payload is not None else None, headers=headers)
@@ -315,7 +348,7 @@ class Sam3TrackerHTTPClient:
                 except (http.client.RemoteDisconnected, http.client.CannotSendRequest, BrokenPipeError, ConnectionResetError) as exc:
                     last_exc = exc
                     self._close_conn_locked()
-                    if attempt == 0:
+                    if attempt + 1 < max_attempts:
                         continue
                 except Exception as exc:
                     last_exc = exc
@@ -335,6 +368,7 @@ class Sam3TrackerHTTPClient:
         *,
         robot_mask: Optional[np.ndarray],
         latency_ms: float,
+        expected_hw: Optional[Tuple[int, int]] = None,
     ) -> MaskTrackObservation:
         if not bool(data.get("ok", False)):
             return MaskTrackObservation(
@@ -372,8 +406,31 @@ class Sam3TrackerHTTPClient:
             )
 
         mask_rle = data.get("mask_rle")
-        if isinstance(mask_rle, Mapping):
-            mask = rle_to_mask(mask_rle)
+        if mask_rle is not None:
+            try:
+                mask = rle_to_mask(mask_rle)
+            except Exception:
+                return MaskTrackObservation(
+                    track_id=track_id,
+                    frame_idx=frame_idx,
+                    ok=False,
+                    latency_ms=round(latency_ms, 2),
+                    encode_ms=round(encode_ms, 2),
+                    track_step_ms=round(step_ms, 2),
+                    backend="sam3_tracker_http",
+                    reason="malformed_mask_rle",
+                )
+            if expected_hw is not None and mask.shape != expected_hw:
+                return MaskTrackObservation(
+                    track_id=track_id,
+                    frame_idx=frame_idx,
+                    ok=False,
+                    latency_ms=round(latency_ms, 2),
+                    encode_ms=round(encode_ms, 2),
+                    track_step_ms=round(step_ms, 2),
+                    backend="sam3_tracker_http",
+                    reason="mask_shape_mismatch",
+                )
             centroid_uv, bbox_xyxy, area_px, rob_ov, reason = extract_non_robot_centroid(
                 mask,
                 robot_mask,
@@ -398,6 +455,19 @@ class Sam3TrackerHTTPClient:
                 track_step_ms=round(step_ms, 2),
                 backend="sam3_tracker_http",
                 reason=reason,
+            )
+
+        # Fail closed when robot_mask check was requested but server omitted mask_rle.
+        if robot_mask is not None:
+            return MaskTrackObservation(
+                track_id=track_id,
+                frame_idx=frame_idx,
+                ok=False,
+                latency_ms=round(latency_ms, 2),
+                encode_ms=round(encode_ms, 2),
+                track_step_ms=round(step_ms, 2),
+                backend="sam3_tracker_http",
+                reason="missing_mask_rle_for_robot_check",
             )
 
         # Fallback when server returns summary centroid without RLE (only safe if no robot_mask needed)
@@ -439,9 +509,12 @@ class Sam3TrackerHTTPClient:
         init_mask: Optional[np.ndarray] = None,
         robot_mask: Optional[np.ndarray] = None,
         image_id: Optional[str] = None,
+        frame_id: Optional[int] = None,
+        sim_step: Optional[int] = None,
     ) -> MaskTrackObservation:
         t0 = time.perf_counter()
         try:
+            rgb_hw = (int(rgb.shape[0]), int(rgb.shape[1])) if getattr(rgb, "ndim", 0) >= 2 else None
             payload: Dict[str, Any] = {
                 "track_id": str(track_id),
                 "image_b64": _encode_rgb_b64(rgb, jpeg_quality=self.jpeg_quality),
@@ -449,10 +522,14 @@ class Sam3TrackerHTTPClient:
             }
             if robot_mask is not None:
                 # Send compact FK RobotPixels RLE so server gates conditioning memory writes
-                # BEFORE committing arm-occluded init masks (Codex #2 P0-4).
+                # BEFORE committing arm-occluded init masks (Codex #2/#4 P0-E).
                 payload["robot_mask_rle"] = mask_to_rle(robot_mask)
             if image_id:
                 payload["image_id"] = str(image_id)
+            if frame_id is not None:
+                payload["frame_id"] = int(frame_id)
+            if sim_step is not None:
+                payload["sim_step"] = int(sim_step)
             if init_mask is not None:
                 payload["mask_rle"] = mask_to_rle(init_mask)
             if init_uv is not None:
@@ -470,7 +547,9 @@ class Sam3TrackerHTTPClient:
                     backend="sam3_tracker_http",
                     reason=f"http_{status}:{data.get('error', '')}",
                 )
-            return self._parse_track_response(str(track_id), data, robot_mask=robot_mask, latency_ms=dt_ms)
+            return self._parse_track_response(
+                str(track_id), data, robot_mask=robot_mask, latency_ms=dt_ms, expected_hw=rgb_hw
+            )
         except Exception as exc:
             dt_ms = (time.perf_counter() - t0) * 1000.0
             return MaskTrackObservation(
@@ -489,9 +568,12 @@ class Sam3TrackerHTTPClient:
         *,
         robot_mask: Optional[np.ndarray] = None,
         image_id: Optional[str] = None,
+        frame_id: Optional[int] = None,
+        sim_step: Optional[int] = None,
     ) -> MaskTrackObservation:
         t0 = time.perf_counter()
         try:
+            rgb_hw = (int(rgb.shape[0]), int(rgb.shape[1])) if getattr(rgb, "ndim", 0) >= 2 else None
             payload: Dict[str, Any] = {
                 "track_id": str(track_id),
                 "image_b64": _encode_rgb_b64(rgb, jpeg_quality=self.jpeg_quality),
@@ -499,10 +581,14 @@ class Sam3TrackerHTTPClient:
             }
             if robot_mask is not None:
                 # Send compact FK RobotPixels RLE so server gates memory-bank writes BEFORE
-                # committing arm-occluded masks into `non_cond_frame_outputs` (Codex P0-4).
+                # committing arm-occluded masks into `non_cond_frame_outputs` (Codex P0-E).
                 payload["robot_mask_rle"] = mask_to_rle(robot_mask)
             if image_id:
                 payload["image_id"] = str(image_id)
+            if frame_id is not None:
+                payload["frame_id"] = int(frame_id)
+            if sim_step is not None:
+                payload["sim_step"] = int(sim_step)
             status, data = self._request_json("POST", "/track/step", payload)
             dt_ms = (time.perf_counter() - t0) * 1000.0
             if status != 200:
@@ -514,7 +600,9 @@ class Sam3TrackerHTTPClient:
                     backend="sam3_tracker_http",
                     reason=f"http_{status}:{data.get('error', '')}",
                 )
-            return self._parse_track_response(str(track_id), data, robot_mask=robot_mask, latency_ms=dt_ms)
+            return self._parse_track_response(
+                str(track_id), data, robot_mask=robot_mask, latency_ms=dt_ms, expected_hw=rgb_hw
+            )
         except Exception as exc:
             dt_ms = (time.perf_counter() - t0) * 1000.0
             return MaskTrackObservation(
@@ -526,7 +614,7 @@ class Sam3TrackerHTTPClient:
                 reason=str(exc)[:120],
             )
 
-    def reset_track(self, track_id: Optional[str] = None, *, prefix: Optional[str] = None) -> None:
+    def reset_track(self, track_id: Optional[str] = None, *, prefix: Optional[str] = None) -> bool:
         try:
             if prefix:
                 payload: Dict[str, Any] = {"prefix": str(prefix)}
@@ -534,10 +622,12 @@ class Sam3TrackerHTTPClient:
                 payload = {"track_id": str(track_id)}
             else:
                 payload = {"all": True}
-            # Bypass circuit breaker on reset so episode cleanup NEVER leaks remote tracks.
-            self._request_json("POST", "/track/reset", payload, bypass_circuit=True)
+            # Bypass circuit breaker on reset so episode cleanup NEVER leaks remote tracks,
+            # and verify HTTP 200 + `ok: True` acknowledgment (Codex P1-3).
+            status, data = self._request_json("POST", "/track/reset", payload, bypass_circuit=True)
+            return bool(status == 200 and bool(data.get("ok", False)))
         except Exception:
-            pass
+            return False
 
     def health(self) -> Dict[str, Any]:
         try:
@@ -629,8 +719,11 @@ class LocalCallableCheckpointTracker:
         init_mask: Optional[np.ndarray] = None,
         robot_mask: Optional[np.ndarray] = None,
         image_id: Optional[str] = None,
+        frame_id: Optional[int] = None,
+        sim_step: Optional[int] = None,
     ) -> MaskTrackObservation:
         t0 = time.perf_counter()
+        _ = frame_id, sim_step
         mask, obj_score, iou_score = self._init_fn(
             track_id, rgb, init_uv=init_uv, init_bbox_xyxy=init_bbox_xyxy, init_mask=init_mask, image_id=image_id
         )
@@ -646,8 +739,11 @@ class LocalCallableCheckpointTracker:
         *,
         robot_mask: Optional[np.ndarray] = None,
         image_id: Optional[str] = None,
+        frame_id: Optional[int] = None,
+        sim_step: Optional[int] = None,
     ) -> MaskTrackObservation:
         t0 = time.perf_counter()
+        _ = frame_id, sim_step
         tid = str(track_id)
         fidx = self._frame_counts.get(tid, 0) + 1
         self._frame_counts[tid] = fidx
@@ -656,13 +752,14 @@ class LocalCallableCheckpointTracker:
             tid, fidx, mask, obj_score, iou_score, robot_mask, (time.perf_counter() - t0) * 1000.0
         )
 
-    def reset_track(self, track_id: Optional[str] = None) -> None:
+    def reset_track(self, track_id: Optional[str] = None) -> bool:
         if track_id is None:
             self._frame_counts.clear()
         else:
             self._frame_counts.pop(str(track_id), None)
         if self._reset_fn is not None:
             self._reset_fn(track_id)
+        return True
 
     def health(self) -> Dict[str, Any]:
         return {"ok": True, "backend": "local_callable", "active_tracks": len(self._frame_counts)}

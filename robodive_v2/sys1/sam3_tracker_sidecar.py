@@ -33,11 +33,12 @@ import json
 import os
 from pathlib import Path
 import socket
+import subprocess
 import sys
 import threading
 import time
 import traceback
-from typing import Any, Dict, List, Mapping, Optional, Tuple
+from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple
 
 import cv2
 import numpy as np
@@ -56,6 +57,8 @@ MAX_BODY_BYTES = 32 * 1024 * 1024
 
 def _decode_image_b64(image_b64: str) -> np.ndarray:
     raw = base64.b64decode(image_b64)
+    if not raw:
+        raise ValueError("Empty image_b64 payload")
     arr = np.frombuffer(raw, dtype=np.uint8)
     bgr = cv2.imdecode(arr, cv2.IMREAD_COLOR)
     if bgr is None:
@@ -85,10 +88,75 @@ def _summarize_mask(mask: np.ndarray) -> Tuple[Optional[List[float]], Optional[L
     )
 
 
+def _resolve_repo_git_sha() -> Tuple[str, str]:
+    """Resolve current repository root and short git SHA for `/health` provenance pinning."""
+    repo_root = str(Path(__file__).resolve().parents[2])
+    try:
+        sha = subprocess.check_output(
+            ["git", "-C", repo_root, "rev-parse", "--short=12", "HEAD"],
+            stderr=subprocess.DEVNULL,
+            timeout=2.0,
+        ).decode("utf-8", errors="replace").strip()
+        if sha:
+            return sha, repo_root
+    except Exception:
+        pass
+    return "unknown", repo_root
+
+
+def validate_tracker_mask_for_memory(
+    mask_bool: Optional[np.ndarray],
+    *,
+    h: int,
+    w: int,
+    obj_logit: float,
+    robot_mask: Optional[np.ndarray],
+    min_area_px: int = 25,
+    max_area_frac: float = 0.35,
+    max_robot_overlap: float = 0.35,
+    occlusion_logit_thresh: float = 0.0,
+    require_robot_mask: bool = True,
+) -> Tuple[bool, str]:
+    """Unified pre-memory-write mask/area/score/robot-overlap validator (Codex #4 P0-E).
+
+    Applied identically before BOTH `cond_frame_outputs[0]` (`init_track`) and
+    `non_cond_frame_outputs[fidx]` (`step_track`). Strictly fail-closed when `robot_mask`
+    is missing (when `require_robot_mask=True`) or wrong-shaped.
+    """
+    if mask_bool is None:
+        return False, "empty_mask"
+    m = np.asarray(mask_bool, dtype=bool)
+    if m.ndim != 2 or m.shape != (int(h), int(w)):
+        return False, "invalid_mask_shape"
+    raw_area = int(np.count_nonzero(m))
+    if raw_area < max(1, int(min_area_px)):
+        return False, "mask_too_small"
+    if raw_area > int(float(max_area_frac) * int(h) * int(w)):
+        return False, "mask_too_large"
+    if float(obj_logit) < float(occlusion_logit_thresh):
+        return False, "low_object_score"
+    if robot_mask is None:
+        if require_robot_mask:
+            return False, "missing_robot_mask"
+        return True, "ok"
+    rm = np.asarray(robot_mask, dtype=bool)
+    if rm.ndim != 2 or rm.shape != (int(h), int(w)):
+        return False, "invalid_robot_mask_shape"
+    rob_ov = float(np.count_nonzero(m & rm)) / float(max(1, raw_area))
+    if rob_ov > float(max_robot_overlap):
+        return False, "robot_occluded"
+    clean_area = int(np.count_nonzero(m & ~rm))
+    if clean_area < max(1, int(min_area_px)):
+        return False, "clean_area_too_small"
+    return True, "ok"
+
+
 @dataclass
 class _TrackMemoryState:
     track_id: str
     next_frame_idx: int = 0
+    last_frame_id: Optional[int] = None
+    last_sim_step: Optional[int] = None
     output_dict: Dict[str, Dict[int, Dict[str, Any]]] = field(
         default_factory=lambda: {"cond_frame_outputs": {}, "non_cond_frame_outputs": {}}
     )
@@ -187,6 +255,9 @@ class Sam3TrackerEngine:
         self.tracker.eval()
         self.image_size = int(getattr(self.tracker, "image_size", 1008))
         self.gpu_name = str(torch.cuda.get_device_name(0))
+        self.git_sha, self.repo_root = _resolve_repo_git_sha()
+        self.min_area_px = 25
+        self.max_area_frac = 0.35
 
         self._lock = threading.Lock()
         self._trunk_cache: OrderedDict[str, Tuple[List[Any], int, int]] = OrderedDict()
@@ -291,17 +362,30 @@ class Sam3TrackerEngine:
         init_mask: Optional[np.ndarray] = None,
         robot_mask: Optional[np.ndarray] = None,
         image_id: Optional[str] = None,
+        frame_id: Optional[int] = None,
+        sim_step: Optional[int] = None,
         return_mask: bool = True,
     ) -> Dict[str, Any]:
         torch = self._torch
         tid = str(track_id)
         if _is_frame_blackout_or_low_var(rgb):
             return {"ok": False, "track_id": tid, "frame_idx": 0, "error": "invalid_blackout_frame"}
+        h_in, w_in = int(rgb.shape[0]), int(rgb.shape[1])
+        if robot_mask is None:
+            return {"ok": False, "track_id": tid, "frame_idx": 0, "error": "missing_robot_mask"}
+        rm_in = np.asarray(robot_mask, dtype=bool)
+        if rm_in.ndim != 2 or rm_in.shape != (h_in, w_in):
+            return {"ok": False, "track_id": tid, "frame_idx": 0, "error": "invalid_robot_mask_shape"}
         with self._lock, torch.inference_mode(), self._autocast():
             vision_feats, vision_pos_embeds, feat_sizes, h, w, encode_ms = self._encode_backbone_features(
                 rgb, image_id=image_id
             )
-            st = _TrackMemoryState(track_id=tid, next_frame_idx=0)
+            st = _TrackMemoryState(
+                track_id=tid,
+                next_frame_idx=0,
+                last_frame_id=int(frame_id) if frame_id is not None else None,
+                last_sim_step=int(sim_step) if sim_step is not None else None,
+            )
             point_inputs = None
             mask_inputs = None
 
@@ -361,20 +445,22 @@ class Sam3TrackerEngine:
             obj_score = sigmoid_safe(obj_logit)
             iou_score = float(out["iou_score"].reshape(-1)[0].item()) if "iou_score" in out else 1.0
 
-            # Pre-conditioning-memory occlusion & area gating (Codex #2 P0-4):
-            # reject arm-occluded, empty, oversized, or low-score init masks BEFORE committing
-            # `cond_frame_outputs[0]` to `self._tracks`.
-            raw_area = int(np.count_nonzero(mask_bool))
-            if raw_area < 25 or raw_area > int(0.35 * h * w):
-                return {"ok": False, "track_id": tid, "frame_idx": 0, "error": "invalid_init_mask_area"}
-            if obj_logit < self.occlusion_logit_thresh:
-                return {"ok": False, "track_id": tid, "frame_idx": 0, "error": "init_mask_low_object_score"}
-            if robot_mask is not None and np.asarray(robot_mask).shape == (h, w):
-                rm = np.asarray(robot_mask, dtype=bool)
-                rob_ov = float(np.count_nonzero(mask_bool & rm)) / float(max(1, raw_area))
-                clean_area = int(np.count_nonzero(mask_bool & ~rm))
-                if rob_ov > self.max_robot_overlap_for_mem or clean_area < 25:
-                    return {"ok": False, "track_id": tid, "frame_idx": 0, "error": "init_mask_robot_occluded"}
+            # Unified pre-conditioning-memory mask/area/score/robot-overlap validation (Codex #4 P0-E):
+            # strictly fail-closed BEFORE committing `cond_frame_outputs[0]` to `self._tracks`.
+            ok_mem, mem_reason = validate_tracker_mask_for_memory(
+                mask_bool,
+                h=h,
+                w=w,
+                obj_logit=obj_logit,
+                robot_mask=rm_in,
+                min_area_px=self.min_area_px,
+                max_area_frac=self.max_area_frac,
+                max_robot_overlap=self.max_robot_overlap_for_mem,
+                occlusion_logit_thresh=self.occlusion_logit_thresh,
+                require_robot_mask=True,
+            )
+            if not ok_mem:
+                return {"ok": False, "track_id": tid, "frame_idx": 0, "error": f"init_rejected:{mem_reason}"}
 
             st.output_dict["cond_frame_outputs"][0] = self._compact_mem_entry(out, keep_spatial_mem=True)
             st.next_frame_idx = 1
@@ -395,6 +481,8 @@ class Sam3TrackerEngine:
                 "centroid_uv": centroid_uv,
                 "bbox_xyxy": bbox,
                 "mask_area_px": area,
+                "mem_admitted": True,
+                "mem_reason": "ok",
                 "encode_ms": round(encode_ms, 2),
                 "track_step_ms": round(step_ms, 2),
                 "total_ms": round(encode_ms + step_ms, 2),
@@ -410,18 +498,31 @@ class Sam3TrackerEngine:
         *,
         robot_mask: Optional[np.ndarray] = None,
         image_id: Optional[str] = None,
+        frame_id: Optional[int] = None,
+        sim_step: Optional[int] = None,
         return_mask: bool = True,
     ) -> Dict[str, Any]:
         torch = self._torch
         tid = str(track_id)
         if _is_frame_blackout_or_low_var(rgb):
             return {"ok": False, "track_id": tid, "frame_idx": -1, "error": "invalid_blackout_frame"}
+        h_in, w_in = int(rgb.shape[0]), int(rgb.shape[1])
+        rm_in: Optional[np.ndarray] = None
+        if robot_mask is not None:
+            rm_in = np.asarray(robot_mask, dtype=bool)
+            if rm_in.ndim != 2 or rm_in.shape != (h_in, w_in):
+                return {"ok": False, "track_id": tid, "frame_idx": -1, "error": "invalid_robot_mask_shape"}
         with self._lock, torch.inference_mode(), self._autocast():
             now_ts = time.monotonic()
             self._evict_stale_tracks_locked(now_ts)
             st = self._tracks.get(tid)
             if st is None:
                 return {"ok": False, "track_id": tid, "error": "unknown_track_id"}
+            # Strictly enforce monotonic frame_id & sim_step BEFORE running track_step / memory write.
+            if frame_id is not None and st.last_frame_id is not None and int(frame_id) <= st.last_frame_id:
+                return {"ok": False, "track_id": tid, "frame_idx": -1, "error": "non_monotonic_frame_id"}
+            if sim_step is not None and st.last_sim_step is not None and int(sim_step) <= st.last_sim_step:
+                return {"ok": False, "track_id": tid, "frame_idx": -1, "error": "non_monotonic_sim_step"}
 
             vision_feats, vision_pos_embeds, feat_sizes, h, w, encode_ms = self._encode_backbone_features(
                 rgb, image_id=image_id
@@ -448,21 +549,28 @@ class Sam3TrackerEngine:
             obj_score = sigmoid_safe(obj_logit)
             iou_score = float(out["iou_score"].reshape(-1)[0].item()) if "iou_score" in out else obj_score
             mask_bool = self._decode_pred_mask(out["pred_masks"], h, w)
-            # Pre-memory RobotPixels occlusion gating (Codex P0-4): never pollute
-            # `non_cond_frame_outputs` with arm-occluded or empty masks!
-            rob_occluded_for_mem = False
-            raw_area = int(np.count_nonzero(mask_bool))
-            if raw_area < 25:
-                rob_occluded_for_mem = True
-            elif robot_mask is not None and np.asarray(robot_mask).shape == (h, w):
-                rm = np.asarray(robot_mask, dtype=bool)
-                rob_ov = float(np.count_nonzero(mask_bool & rm)) / float(max(1, raw_area))
-                if rob_ov > self.max_robot_overlap_for_mem:
-                    rob_occluded_for_mem = True
-            if obj_logit >= self.occlusion_logit_thresh and not rob_occluded_for_mem:
+            # Unified pre-memory-write validation (Codex #4 P0-E): identical area/score/robot-overlap
+            # checks as init_track, fail-closed when robot_mask is missing or invalid.
+            ok_mem, mem_reason = validate_tracker_mask_for_memory(
+                mask_bool,
+                h=h,
+                w=w,
+                obj_logit=obj_logit,
+                robot_mask=rm_in,
+                min_area_px=self.min_area_px,
+                max_area_frac=self.max_area_frac,
+                max_robot_overlap=self.max_robot_overlap_for_mem,
+                occlusion_logit_thresh=self.occlusion_logit_thresh,
+                require_robot_mask=True,
+            )
+            if ok_mem:
                 st.output_dict["non_cond_frame_outputs"][fidx] = self._compact_mem_entry(out, keep_spatial_mem=True)
                 self._prune_track_memory(st, fidx)
             st.next_frame_idx = fidx + 1
+            if frame_id is not None:
+                st.last_frame_id = int(frame_id)
+            if sim_step is not None:
+                st.last_sim_step = int(sim_step)
             st.last_ts = time.monotonic()
 
             centroid_uv, bbox, area = _summarize_mask(mask_bool)
@@ -476,6 +584,8 @@ class Sam3TrackerEngine:
                 "centroid_uv": centroid_uv,
                 "bbox_xyxy": bbox,
                 "mask_area_px": area,
+                "mem_admitted": ok_mem,
+                "mem_reason": mem_reason,
                 "encode_ms": round(encode_ms, 2),
                 "track_step_ms": round(step_ms, 2),
                 "total_ms": round(encode_ms + step_ms, 2),
@@ -505,8 +615,15 @@ class Sam3TrackerEngine:
         t0 = time.perf_counter()
         dummy = np.full((size, size, 3), 128, dtype=np.uint8)
         cv2.circle(dummy, (size // 2, size // 2), 24, (210, 60, 40), -1)
-        self.init_track("__warmup__", dummy, point_uv=[float(size // 2), float(size // 2)], return_mask=False)
-        self.step_track("__warmup__", dummy, return_mask=False)
+        zero_rm = np.zeros((size, size), dtype=bool)
+        self.init_track(
+            "__warmup__",
+            dummy,
+            point_uv=[float(size // 2), float(size // 2)],
+            robot_mask=zero_rm,
+            return_mask=False,
+        )
+        self.step_track("__warmup__", dummy, robot_mask=zero_rm, return_mask=False)
         self.reset_track("__warmup__")
         return round((time.perf_counter() - t0) * 1000.0, 1)
 
@@ -516,6 +633,8 @@ class Sam3TrackerEngine:
             self._evict_stale_tracks_locked(time.monotonic())
             return {
                 "ok": True,
+                "git_sha": self.git_sha,
+                "repo_root": self.repo_root,
                 "gpu_name": self.gpu_name,
                 "active_tracks": len(self._tracks),
                 "max_active_tracks": self.max_active_tracks,
@@ -570,7 +689,12 @@ def create_tracker_http_server(
         def do_GET(self) -> None:  # noqa: N802
             path = self.path.split("?", 1)[0]
             if path == "/health":
-                self._send_json(HTTPStatus.OK, engine.health())
+                payload = dict(engine.health())
+                if "git_sha" not in payload:
+                    sha, repo_root = _resolve_repo_git_sha()
+                    payload["git_sha"] = sha
+                    payload.setdefault("repo_root", repo_root)
+                self._send_json(HTTPStatus.OK, payload)
                 return
             self._send_json(HTTPStatus.NOT_FOUND, {"ok": False, "error": f"unknown GET {path}"})
 
@@ -580,8 +704,8 @@ def create_tracker_http_server(
                 body = self._read_json()
                 if path == "/track/init":
                     rgb = _decode_image_b64(str(body["image_b64"]))
-                    init_mask = rle_to_mask(body["mask_rle"]) if isinstance(body.get("mask_rle"), Mapping) else None
-                    rmask = rle_to_mask(body["robot_mask_rle"]) if isinstance(body.get("robot_mask_rle"), Mapping) else None
+                    init_mask = rle_to_mask(body["mask_rle"]) if body.get("mask_rle") is not None else None
+                    rmask = rle_to_mask(body["robot_mask_rle"]) if body.get("robot_mask_rle") is not None else None
                     init_kw: Dict[str, Any] = {
                         "track_id": str(body["track_id"]),
                         "rgb": rgb,
@@ -593,12 +717,16 @@ def create_tracker_http_server(
                     }
                     if rmask is not None:
                         init_kw["robot_mask"] = rmask
+                    if body.get("frame_id") is not None:
+                        init_kw["frame_id"] = int(body["frame_id"])
+                    if body.get("sim_step") is not None:
+                        init_kw["sim_step"] = int(body["sim_step"])
                     resp = engine.init_track(**init_kw)
                     self._send_json(HTTPStatus.OK, resp)
                     return
                 if path == "/track/step":
                     rgb = _decode_image_b64(str(body["image_b64"]))
-                    rmask = rle_to_mask(body["robot_mask_rle"]) if isinstance(body.get("robot_mask_rle"), Mapping) else None
+                    rmask = rle_to_mask(body["robot_mask_rle"]) if body.get("robot_mask_rle") is not None else None
                     step_kw: Dict[str, Any] = {
                         "track_id": str(body["track_id"]),
                         "rgb": rgb,
@@ -607,6 +735,10 @@ def create_tracker_http_server(
                     }
                     if rmask is not None:
                         step_kw["robot_mask"] = rmask
+                    if body.get("frame_id") is not None:
+                        step_kw["frame_id"] = int(body["frame_id"])
+                    if body.get("sim_step") is not None:
+                        step_kw["sim_step"] = int(body["sim_step"])
                     resp = engine.step_track(**step_kw)
                     self._send_json(HTTPStatus.OK, resp)
                     return
@@ -626,6 +758,11 @@ def create_tracker_http_server(
                     self._send_json(HTTPStatus.OK, resp)
                     return
                 self._send_json(HTTPStatus.NOT_FOUND, {"ok": False, "error": f"unknown POST {path}"})
+            except (ValueError, KeyError, json.JSONDecodeError) as exc:
+                self._send_json(
+                    HTTPStatus.BAD_REQUEST,
+                    {"ok": False, "error": f"bad_request:{type(exc).__name__}: {exc}"},
+                )
             except Exception as exc:
                 self._send_json(
                     HTTPStatus.INTERNAL_SERVER_ERROR,
@@ -661,13 +798,14 @@ def run_synthetic_gpu_benchmark(engine: Sam3TrackerEngine, *, n_frames: int = 20
         return img, gt
 
     # Warm-up
+    zero_rm = np.zeros((size, size), dtype=bool)
     w_img, w_gt = _render_frame(160, 260)
-    engine.init_track("warmup", w_img, init_mask=w_gt, return_mask=False)
-    engine.step_track("warmup", w_img, return_mask=False)
+    engine.init_track("warmup", w_img, init_mask=w_gt, robot_mask=zero_rm, return_mask=False)
+    engine.step_track("warmup", w_img, robot_mask=zero_rm, return_mask=False)
     engine.reset_track("warmup")
 
     f0, gt0 = _render_frame(140, 260)
-    init_res = engine.init_track("bench", f0, init_mask=gt0, image_id="f0", return_mask=True)
+    init_res = engine.init_track("bench", f0, init_mask=gt0, robot_mask=zero_rm, image_id="f0", return_mask=True)
 
     enc_ms_list: List[float] = []
     step_ms_list: List[float] = []
@@ -684,7 +822,7 @@ def run_synthetic_gpu_benchmark(engine: Sam3TrackerEngine, *, n_frames: int = 20
         cy = 260 + int(30 * np.sin(i * 0.4))
         is_occ = 10 <= i <= 12
         img, gt = _render_frame(cx, cy, occluded=is_occ)
-        res = engine.step_track("bench", img, image_id=f"f{i}", return_mask=True)
+        res = engine.step_track("bench", img, robot_mask=zero_rm, image_id=f"f{i}", frame_id=i, sim_step=i, return_mask=True)
         enc_ms_list.append(float(res["encode_ms"]))
         step_ms_list.append(float(res["track_step_ms"]))
         tot_ms_list.append(float(res["total_ms"]))
@@ -703,7 +841,7 @@ def run_synthetic_gpu_benchmark(engine: Sam3TrackerEngine, *, n_frames: int = 20
                 err_px_list.append(float(np.hypot(c_uv[0] - cx, c_uv[1] - cy)))
 
     # Also test TrunkTap cached replay latency on same image_id
-    replay_res = engine.step_track("bench", f0, image_id="f0", return_mask=False)
+    replay_res = engine.step_track("bench", f0, robot_mask=zero_rm, image_id="f0", frame_id=n_frames, sim_step=n_frames, return_mask=False)
     engine.reset_track("bench")
 
     return {

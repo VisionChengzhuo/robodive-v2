@@ -770,6 +770,7 @@ class PureRGBMotionMonitor:
                         occluded=False,
                         obstacle_provenance="pure_rgb_triangulation",
                         confidence=round(min(1.0, max(0.0, float(max_val))), 4),
+                        obs_step=int(envelope.sim_step),
                     )
                     return val_rep, sig
 
@@ -809,6 +810,7 @@ class PureRGBMotionMonitor:
                         obstacle_aabb_world=aabb,
                         obstacle_provenance="pure_rgb_triangulation",
                         confidence=round(min(0.95, 0.5 + 4.0 * area_frac), 4),
+                        obs_step=int(envelope.sim_step),
                     )
                     return val_rep, sig
 
