@@ -976,13 +976,25 @@ def test_wave6_contact_zoom_and_no_effect_and_failure_dedup():
             return t
 
     host = _Host(rgb, tcp_center)
-    hook = LiveSimSys1Hook(PureRGBMotionMonitor(), None, benchmark="liberopro2")
+    hook = LiveSimSys1Hook(PureRGBMotionMonitor(), None, benchmark="liberopro2", max_contact_zooms_per_episode=3)
     assert hook.telemetry_snapshot()["contact_zoom_rendered"] == 0
     z_cam, z_rgb = hook.render_contact_zoom_for_host(host, zoom_factor=2.5, out_size=320)
     assert z_cam == "agentview" and z_rgb is not None and z_rgb.shape == (320, 320, 3)
+    # Duplicate TCP pose (<1.5cm move) is suppressed to avoid visual token bloat
+    z_dup_cam, z_dup_rgb = hook.render_contact_zoom_for_host(host, zoom_factor=2.5, out_size=320)
+    assert z_dup_cam is None and z_dup_rgb is None
+    # Moving >=2cm allows next zoom; per-episode cap stops at 3
+    host.tcp = (tcp_center[0] + 0.03, tcp_center[1], tcp_center[2])
     z_cam2, z_jpg = hook.render_contact_zoom_for_host(host, zoom_factor=2.5, out_size=320, as_jpeg=True)
     assert z_cam2 == "agentview" and isinstance(z_jpg, bytes) and len(z_jpg) > 500
-    assert hook.telemetry_snapshot()["contact_zoom_rendered"] == 2
+    host.tcp = (tcp_center[0] + 0.06, tcp_center[1], tcp_center[2])
+    z_cam3, z_rgb3 = hook.render_contact_zoom_for_host(host, zoom_factor=2.5, out_size=320)
+    assert z_cam3 == "agentview" and z_rgb3 is not None
+    host.tcp = (tcp_center[0] + 0.09, tcp_center[1], tcp_center[2])
+    z_cam4, z_rgb4 = hook.render_contact_zoom_for_host(host, zoom_factor=2.5, out_size=320)
+    assert z_cam4 is None and z_rgb4 is None
+    assert hook.telemetry_snapshot()["contact_zoom_rendered"] == 3
+    host.tcp = tcp_center
 
     # 2. Single-step NO EFFECT factual feedback (0 bytes on progress, ZERO hard veto on step 1)
     guard = ObjectAgnosticStallGuard(max_streak=3)
@@ -998,10 +1010,12 @@ def test_wave6_contact_zoom_and_no_effect_and_failure_dedup():
     v2 = guard.observe(f2)
     assert v2.stalled is False and v2.no_effect is False and v2.no_effect_note == ""
 
-    # LiveSimSys1Hook.check_single_step_no_effect end-to-end
+    # LiveSimSys1Hook.check_single_step_no_effect end-to-end + EffortRouter visual anomaly signal
     hook.capture_cell_before_frame(host, sim_step=10)
     ne1, note1 = hook.check_single_step_no_effect(host)
     assert ne1 is True and "NO EFFECT" in note1
+    assert hook.consume_turn_visual_anomaly() == "no_effect"
+    assert hook.consume_turn_visual_anomaly() == ""
     host.img = rgb_moved
     host.tcp = (tcp_center[0] + 0.05, tcp_center[1], tcp_center[2])
     ne2, note2 = hook.check_single_step_no_effect(host)
