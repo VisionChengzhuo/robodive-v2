@@ -1,0 +1,791 @@
+"""RoboDive v2 Unified End-to-End Integration Entrypoint (`duplex + sys1 + perception + sys0`).
+
+Zero-intrusion glue over upstream `HexaFuture/HexaShell` (touches zero `hexashell/` files):
+- `--mode sync_baseline`: executes upstream HexaShell verbatim with passive transparent
+  latency instrumentation and identical startup protocol guards (`depth=False`, `skills=False`,
+  pinned effort, symmetric `max_turns` & `clock_mode`).
+- `--mode robodive_v2`: activates the full-duplex System-2 / System-1 / Perception / System-0
+  stack with every subsystem independently toggleable for paired A/B ablations:
+  1. System-2 (`robodive_v2.duplex`): incremental AST statement streaming, mid-stream SAM 3
+     prefetch, `K=2` rolling double-buffering, tiered `commit_lock`/`sync_settle_barrier`,
+     conservation-verified latency breakdown, and L0 0-Token Record & Replay streamer.
+  2. System-1 (`robodive_v2.sys1`): async JEV/Doppio verifier (default OFF until A/B positive,
+     zero hard veto) + `PureRGBMotionMonitor` with 4-item `FrameValidityGate` (D07–D11).
+  3. Perception (`robodive_v2.perception`): zero-sim-depth guard + `RoboDivePerceptionFacade`
+     (T3j triangulation, single-episode `EpisodeThingCache`, 1-shot pre-descend refinement).
+  4. System-0 (`robodive_v2.sys0`): `Sys0ControlEngine` (`SmoothHotSwapOTG` sub-ms mid-motion
+     preemption, pure-RGB collision-free splines, dual-arm decoupling & K=4 alignment).
+
+CLI usage (drop-in over `hexashell.benches.run`):
+  python -m robodive_v2.integrated --bench liberopro2 --task libero_spatial_t0_base --seed 152 \\
+      --mode robodive_v2 --clock-mode official_stepped --out results/
+"""
+
+from __future__ import annotations
+
+import argparse
+from concurrent.futures import Future
+from dataclasses import dataclass, field
+import json
+import os
+from pathlib import Path
+import sys
+import time
+from typing import Any, Callable, Dict, List, Literal, Mapping, Optional, Sequence, Tuple
+
+from .duplex.contracts import (
+    BatchCorroborateRequest as DuplexBatchCorroborateRequest,
+    ComplianceError,
+    DisturbanceEvent,
+    DryRunReport as DuplexDryRunReport,
+    DuplexConfig,
+    EpisodeLatencyBreakdown,
+    ExecutionMode,
+    FrameObsSnapshot,
+    JevVerdict as DuplexJevVerdict,
+    PreemptReceipt as DuplexPreemptReceipt,
+    PrefetchRequest as DuplexPrefetchRequest,
+    PrefetchResult as DuplexPrefetchResult,
+    SimClockMode,
+    SubgoalVerifyRequest as DuplexSubgoalVerifyRequest,
+    validate_provenance,
+)
+from .duplex.engine import DuplexEpisodeRunner
+from .duplex.replay_streamer import ReplayMockStreamer, StreamTraceRecorder
+from .perception.adapter import RoboDivePerceptionFacade
+from .perception.config import PerceptionConfig
+from .perception.depth_guard import assert_zero_sim_depth_obs
+from .perception.thing_cache import PrefetchRequest as PercPrefetchRequest
+from .sys0.contracts import (
+    MotionOp,
+    PureRGBCollisionScene,
+    assert_pure_rgb_collision_scene,
+)
+from .sys0.engine import Sys0ControlEngine, Sys0EngineConfig
+from .sys0.spline_planner import AnalyticCartesianArmKinematics
+from .sys1.config import Sys1Config
+from .sys1.motion_monitor import FrameValidityReport, PureRGBMotionMonitor
+from .sys1.types import (
+    ActionCandidate,
+    BatchCorroborateRequest as Sys1BatchCorroborateRequest,
+    FrameEnvelope as Sys1FrameEnvelope,
+    JevVerdict as Sys1JevVerdict,
+    SubgoalVerifyRequest as Sys1SubgoalVerifyRequest,
+    TargetPlanItem,
+)
+from .sys1.verifier import AsyncSys1Verifier
+
+
+# ---------------------------------------------------------------------------
+# Unified Integrated Configuration (Mode Switch + Symmetric Caps + Ablations)
+# ---------------------------------------------------------------------------
+@dataclass(frozen=True)
+class IntegratedConfig:
+    """Single source of truth for paired `sync_baseline` vs `robodive_v2` evaluation."""
+
+    benchmark: Literal["liberopro2", "robodojo"] = "liberopro2"
+    mode: ExecutionMode = "robodive_v2"
+    clock_mode: SimClockMode = "official_stepped"
+
+    # Benchmark-specific effort pin (rev 433: RoboDojo xhigh, LIBERO-Pro 2.0 high/xhigh)
+    reasoning_effort: Optional[str] = None
+    pinned_model: Optional[str] = None
+    max_turns_cap: Optional[int] = None
+    images_max_cap: Optional[int] = None
+    images_low_cap: Optional[int] = None
+
+    # Isolated 20 Hz real-time stress settings (must match identically across baseline & v2)
+    realtime_stress_hz: float = 20.0
+    stress_clock_scale: float = 1.0
+    stress_max_steps: Optional[int] = None
+
+    # Non-official evaluation isolation tags (NEVER mixed into official Astra ledger)
+    dev_proxy_only: bool = False
+    eval_tier_tag: str = ""  # "", "L0_REPLAY_MOCK", "L1_LOCAL_27B_PROXY"
+
+    # L0 0-Token Record & Replay paths
+    record_trace_path: Optional[str] = None
+    replay_trace_path: Optional[str] = None
+    replay_speed_factor: float = 1.0
+
+    # Independent System-2 Duplex ablation switches
+    enable_stream_ast_dispatch: bool = True
+    enable_speculative_prefetch: bool = True
+    enable_k2_double_buffer: bool = True
+    enable_commit_lock_barrier: bool = True
+
+    # Independent System-1 / Perception ablation switches (advanced JEV OFF by default!)
+    enable_sys1_jev_verify: bool = False
+    enable_sys1_motion_monitor: bool = True
+    enable_t3j_triangulation: bool = False
+    enable_episode_thing_cache: bool = True
+    enable_active_look_from: bool = False
+    enable_pre_descend_refine: bool = False
+
+    # Independent System-0 Control ablation switches
+    enable_sys0_midmotion_preempt: bool = True
+    enable_bimanual_k4_alignment: bool = True
+    enable_dual_arm_fault_isolation: bool = True
+    enable_soft_breakaway_lift: bool = True
+
+    def effective_reasoning_effort(self) -> str:
+        default_eff = "high" if self.benchmark == "liberopro2" else "xhigh"
+        eff = (self.reasoning_effort or default_eff).strip().lower()
+        if not self.dev_proxy_only and eff not in ("high", "xhigh"):
+            raise ComplianceError(
+                f"Forbidden reasoning effort {eff!r} for {self.benchmark!r}; only 'high'/'xhigh' allowed"
+            )
+        return eff
+
+    def to_duplex_config(self) -> DuplexConfig:
+        eff = self.effective_reasoning_effort()
+        is_v2 = self.mode == "robodive_v2"
+        return DuplexConfig(
+            mode=self.mode,
+            clock_mode=self.clock_mode,
+            realtime_stress_hz=self.realtime_stress_hz * max(0.05, float(self.stress_clock_scale)),
+            enable_stream_ast_dispatch=is_v2 and self.enable_stream_ast_dispatch,
+            enable_speculative_prefetch=is_v2 and self.enable_speculative_prefetch,
+            enable_k2_double_buffer=is_v2 and self.enable_k2_double_buffer,
+            enable_sys1_jev_verify=is_v2 and self.enable_sys1_jev_verify,
+            enable_sys0_midmotion_preempt=is_v2 and self.enable_sys0_midmotion_preempt,
+            enable_commit_lock_barrier=is_v2 and self.enable_commit_lock_barrier,
+            pinned_model=self.pinned_model,
+            pinned_reasoning_effort=eff,
+            allow_effort_downgrade=self.dev_proxy_only,
+            max_turns_cap=self.max_turns_cap,
+            images_max_cap=self.images_max_cap,
+            images_low_cap=self.images_low_cap,
+            dev_proxy_only=self.dev_proxy_only,
+            eval_tier_tag=self.eval_tier_tag,
+        )
+
+    def to_perception_config(self) -> PerceptionConfig:
+        is_v2 = self.mode == "robodive_v2"
+        return PerceptionConfig(
+            enforce_zero_sim_depth=True,
+            allow_continuous_farfield_ibvs=False,
+            enable_t3j_mask_triangulation=is_v2 and self.enable_t3j_triangulation,
+            enable_episode_thing_cache=is_v2 and self.enable_episode_thing_cache,
+            enable_speculative_prefetch=is_v2 and self.enable_speculative_prefetch,
+            enable_active_look_from=is_v2 and self.enable_active_look_from,
+            enable_pre_descend_refinement=is_v2 and self.enable_pre_descend_refine,
+        )
+
+    def to_sys1_config(self) -> Sys1Config:
+        is_v2 = self.mode == "robodive_v2"
+        jev_on = is_v2 and self.enable_sys1_jev_verify
+        return Sys1Config(
+            backend="jev" if jev_on else "disabled",
+            enable_silent_finish=jev_on,
+            enable_pre_action_corroboration=jev_on,
+            enable_constrained_recheck=jev_on,
+            enable_stall_guard=is_v2,
+            enable_motion_disturbance_monitor=is_v2 and self.enable_sys1_motion_monitor,
+        )
+
+    def to_sys0_config(self) -> Sys0EngineConfig:
+        is_v2 = self.mode == "robodive_v2"
+        step_dt = 0.05 if self.benchmark == "liberopro2" else 0.04
+        stress_hz = (
+            self.realtime_stress_hz * max(0.05, float(self.stress_clock_scale))
+            if self.clock_mode == "realtime_hold_still_20hz"
+            else None
+        )
+        return Sys0EngineConfig(
+            enable_midmotion_preempt=is_v2 and self.enable_sys0_midmotion_preempt,
+            enable_commit_lock_barrier=is_v2 and self.enable_commit_lock_barrier,
+            enable_soft_breakaway_lift=is_v2 and self.enable_soft_breakaway_lift,
+            enable_bimanual_k4_alignment=is_v2 and self.enable_bimanual_k4_alignment,
+            enable_dual_arm_fault_isolation=is_v2 and self.enable_dual_arm_fault_isolation,
+            step_dt_s=step_dt,
+            realtime_hold_still_hz=stress_hz,
+        )
+
+    def metadata_dict(self) -> Dict[str, Any]:
+        return {
+            "benchmark": self.benchmark,
+            "mode": self.mode,
+            "clock_mode": self.clock_mode,
+            "reasoning_effort": self.effective_reasoning_effort(),
+            "max_turns_cap": self.max_turns_cap,
+            "images_max_cap": self.images_max_cap,
+            "stress_clock_scale": self.stress_clock_scale,
+            "stress_max_steps": self.stress_max_steps,
+            "dev_proxy_only": self.dev_proxy_only,
+            "eval_tier_tag": self.eval_tier_tag,
+            "switches": {
+                "stream_ast_dispatch": self.enable_stream_ast_dispatch,
+                "speculative_prefetch": self.enable_speculative_prefetch,
+                "k2_double_buffer": self.enable_k2_double_buffer,
+                "commit_lock_barrier": self.enable_commit_lock_barrier,
+                "sys1_jev_verify": self.enable_sys1_jev_verify,
+                "sys1_motion_monitor": self.enable_sys1_motion_monitor,
+                "t3j_triangulation": self.enable_t3j_triangulation,
+                "episode_thing_cache": self.enable_episode_thing_cache,
+                "active_look_from": self.enable_active_look_from,
+                "pre_descend_refine": self.enable_pre_descend_refine,
+                "sys0_midmotion_preempt": self.enable_sys0_midmotion_preempt,
+                "bimanual_k4_alignment": self.enable_bimanual_k4_alignment,
+            },
+        }
+
+
+# ---------------------------------------------------------------------------
+# Protocol Bridges (`perception`, `sys1`, `sys0` <-> `duplex`)
+# ---------------------------------------------------------------------------
+class PerceptionToDuplexBridge:
+    """Adapts `RoboDivePerceptionFacade` to `Sys1PerceptionProtocol` cleanly."""
+
+    def __init__(self, facade: RoboDivePerceptionFacade) -> None:
+        self.facade = facade
+
+    def prefetch_perception(self, req: DuplexPrefetchRequest) -> Future[DuplexPrefetchResult]:
+        t0 = time.monotonic()
+        perc_req = PercPrefetchRequest(
+            req_id=req.request_id,
+            query=req.query,
+            op_kind=req.op_kind,
+            frame_id=req.frame_id,
+            mono_ts=req.mono_ts,
+            cam=req.cam or "head",
+        )
+        accepted = self.facade.prefetch_perception(perc_req)
+        fut: Future[DuplexPrefetchResult] = Future()
+        fut.set_result(
+            DuplexPrefetchResult(
+                request_id=req.request_id,
+                query=req.query,
+                op_kind=req.op_kind,
+                frame_id=req.frame_id,
+                mono_ts=req.mono_ts,
+                ok=bool(accepted),
+                latency_s=max(0.0, time.monotonic() - t0),
+                provenance="pure_rgb_triangulation",
+            )
+        )
+        return fut
+
+    def consume_prefetched(
+        self,
+        query: str,
+        *,
+        op_kind: Literal["find", "measure"],
+        cam: Optional[str] = None,
+        min_frame_id: int = 0,
+    ) -> Optional[DuplexPrefetchResult]:
+        t0 = time.monotonic()
+        val = self.facade.consume_prefetched(
+            query,
+            min_frame_id=min_frame_id,
+            op_kind=op_kind,
+            cam=cam or "head",
+        )
+        if val is None:
+            return None
+        return DuplexPrefetchResult(
+            request_id=f"hit_{op_kind}_{query}",
+            query=query,
+            op_kind=op_kind,
+            frame_id=max(min_frame_id, 1),
+            mono_ts=time.monotonic(),
+            ok=True,
+            value=val,
+            latency_s=max(0.0, time.monotonic() - t0),
+            provenance="pure_rgb_triangulation",
+        )
+
+    def invalidate_before(self, frame_id: int) -> None:
+        self.facade.on_motion_or_disturbance(int(frame_id))
+
+
+class Sys1VerifierToDuplexBridge:
+    """Adapts `AsyncSys1Verifier` to `Sys1VerifierProtocol` (asymmetric authority, zero hard veto)."""
+
+    def __init__(self, verifier: AsyncSys1Verifier) -> None:
+        self.verifier = verifier
+
+    @staticmethod
+    def _convert_verdict(v: Sys1JevVerdict) -> DuplexJevVerdict:
+        status_map = {
+            "pass": "pass",
+            "abstained": "abstained",
+            "diverge": "diverge",
+            "timeout": "timeout",
+            "invalid": "invalid",
+            "loop_blocked": "loop_blocked",
+        }
+        dir_map = {
+            "silent_finish": "silent_finish",
+            "continue": "continue",
+            "constrained_recheck": "constrained_recheck",
+            "loop_blocked": "loop_blocked",
+        }
+        return DuplexJevVerdict(
+            status=status_map.get(v.status, "abstained"),  # type: ignore[arg-type]
+            directive=dir_map.get(v.directive, "continue"),  # type: ignore[arg-type]
+            confidence=float(v.confidence),
+            generation=int(v.generation),
+            frame_id=int(v.frame_id),
+            latency_s=float(v.latency_s),
+            silent_finish=bool(v.silent_finish),
+            restricted_recheck_candidates=tuple(str(c) for c in v.restricted_recheck_candidates),
+            reason=str(v.reason or ""),
+        )
+
+    def verify_subgoal_async(self, req: DuplexSubgoalVerifyRequest) -> Future[DuplexJevVerdict]:
+        after_env = (
+            Sys1FrameEnvelope(
+                frame_id=req.frame_id,
+                mono_ts=req.mono_ts,
+                sim_step=req.step_id,
+                turn_id=req.turn_id,
+                generation=req.generation,
+                rgb_by_cam=req.rgb_by_cam,
+            )
+            if req.rgb_by_cam
+            else None
+        )
+        sys1_req = Sys1SubgoalVerifyRequest(
+            req_id=f"sg_{req.turn_id}_{req.step_id}_{req.frame_id}",
+            turn_id=req.turn_id,
+            step_id=str(req.step_id),
+            generation=req.generation,
+            frame_id=req.frame_id,
+            mono_ts=req.mono_ts,
+            subgoal=req.subgoal_desc,
+            after_frame=after_env,
+            budget_s=req.budget_s,
+        )
+        inner_fut = self.verifier.verify_subgoal_async(sys1_req)
+        out_fut: Future[DuplexJevVerdict] = Future()
+
+        def _done(f: Future[Sys1JevVerdict]) -> None:
+            try:
+                out_fut.set_result(self._convert_verdict(f.result()))
+            except Exception as exc:
+                out_fut.set_result(
+                    DuplexJevVerdict(
+                        status="invalid",
+                        directive="continue",
+                        confidence=0.0,
+                        generation=req.generation,
+                        frame_id=req.frame_id,
+                        reason=f"bridge_error:{type(exc).__name__}",
+                    )
+                )
+
+        inner_fut.add_done_callback(_done)
+        return out_fut
+
+    def corroborate_plan_batch(self, req: DuplexBatchCorroborateRequest) -> Future[DuplexJevVerdict]:
+        targets = tuple(
+            TargetPlanItem(
+                target_id=str(t.get("target_id") or f"t_{i}"),
+                label=str(t.get("label") or f"target_{i}"),
+                cam=str(t.get("cam") or "head"),
+                pixel_uv=tuple(t.get("uv") or t.get("pixel_uv") or (0.0, 0.0)),  # type: ignore[arg-type]
+                world_xyz=tuple(t["xyz"]) if t.get("xyz") is not None else None,  # type: ignore[arg-type]
+            )
+            for i, t in enumerate(req.plan_targets)
+        )
+        frame_env = Sys1FrameEnvelope(
+            frame_id=req.frame_id,
+            mono_ts=req.mono_ts,
+            sim_step=0,
+            turn_id=req.turn_id,
+            generation=req.generation,
+            rgb_by_cam=req.rgb_by_cam,
+        )
+        sys1_req = Sys1BatchCorroborateRequest(
+            req_id=f"batch_{req.turn_id}_{req.frame_id}",
+            turn_id=req.turn_id,
+            generation=req.generation,
+            frame=frame_env,
+            targets=targets,
+            budget_s=req.budget_s,
+        )
+        inner_fut = self.verifier.corroborate_plan_batch_async(sys1_req)
+        out_fut: Future[DuplexJevVerdict] = Future()
+
+        def _done(f: Future[Sys1JevVerdict]) -> None:
+            try:
+                out_fut.set_result(self._convert_verdict(f.result()))
+            except Exception as exc:
+                out_fut.set_result(
+                    DuplexJevVerdict(
+                        status="invalid",
+                        directive="continue",
+                        confidence=0.0,
+                        generation=req.generation,
+                        frame_id=req.frame_id,
+                        reason=f"bridge_error:{type(exc).__name__}",
+                    )
+                )
+
+        inner_fut.add_done_callback(_done)
+        return out_fut
+
+
+class Sys0ToDuplexBridge:
+    """Adapts `Sys0ControlEngine` to `Sys0MotionProtocol` with fail-closed provenance guards."""
+
+    def __init__(self, engine: Sys0ControlEngine) -> None:
+        self.engine = engine
+
+    def dry_run_cell(
+        self,
+        cell_ops: Sequence[Mapping[str, Any]],
+        predicted_start_fk: Mapping[str, Any],
+        rgb_scene_geom: Mapping[str, Any],
+    ) -> DuplexDryRunReport:
+        if isinstance(rgb_scene_geom, PureRGBCollisionScene):
+            assert_pure_rgb_collision_scene(rgb_scene_geom)
+            scene = rgb_scene_geom
+        else:
+            prov = validate_provenance(str(rgb_scene_geom.get("provenance", "pure_rgb_fk")))
+            scene = PureRGBCollisionScene(
+                table_z_m=float(rgb_scene_geom.get("table_z_m", 0.0)),
+                table_provenance=prov,  # type: ignore[arg-type]
+            )
+
+        ops: List[MotionOp] = []
+        default_arm = next(iter(self.engine.kin_by_arm.keys()), "single")
+        for idx, raw in enumerate(cell_ops):
+            if isinstance(raw, MotionOp):
+                ops.append(raw)
+                continue
+            xyz = raw.get("xyz")
+            by = raw.get("by")
+            if xyz is None and by is None:
+                continue
+            ops.append(
+                MotionOp(
+                    op_kind=str(raw.get("op_kind") or "goto"),  # type: ignore[arg-type]
+                    arm=str(raw.get("arm") or default_arm),
+                    xyz=tuple(float(v) for v in xyz[:3]) if xyz is not None else None,
+                    by=tuple(float(v) for v in by[:3]) if by is not None else None,
+                    contact=bool(raw.get("contact", False)),
+                    gentle=bool(raw.get("gentle", False)),
+                    op_id=f"dry_{idx}",
+                )
+            )
+
+        if not ops:
+            return DuplexDryRunReport(
+                ok=True,
+                est_duration_s=0.0,
+                predicted_end_fk=dict(predicted_start_fk),
+                provenance="pure_rgb_fk",
+            )
+
+        rep = self.engine.dry_run_cell(ops, rgb_scene_geom=scene)
+        end_fk = dict(predicted_start_fk)
+        if rep.predicted_end_fk:
+            end_fk["at"] = tuple(float(v) for v in rep.predicted_end_fk[:3])
+        return DuplexDryRunReport(
+            ok=bool(rep.ok),
+            failed_op_idx=rep.failed_op_idx,
+            reason_code=str(rep.reason_code or ""),
+            reason=str(rep.reason or ""),
+            est_duration_s=float(rep.est_duration_s),
+            predicted_end_fk=end_fk,
+            provenance="pure_rgb_fk",
+        )
+
+    def request_preempt(self, event: DisturbanceEvent) -> DuplexPreemptReceipt:
+        rec = self.engine.request_preempt(event)
+        actual_fk: Dict[str, Any] = {}
+        if rec.actual_fk:
+            actual_fk["at"] = tuple(float(v) for v in rec.actual_fk[:3])
+        return DuplexPreemptReceipt(
+            accepted=bool(rec.accepted),
+            action_taken=rec.action_taken,  # type: ignore[arg-type]
+            deferred_commit_lock=bool(rec.deferred_commit_lock),
+            preempt_latency_ms=float(rec.preempt_latency_ms),
+            actual_fk=actual_fk,
+            fresh_frame_id=int(rec.fresh_frame_id),
+            residual_goal=rec.residual_goal,
+            reason=str(rec.reason or ""),
+        )
+
+
+# ---------------------------------------------------------------------------
+# Unified RoboDive v2 Runtime Assembly
+# ---------------------------------------------------------------------------
+class RoboDiveV2Runtime:
+    """Assembles `duplex + sys1 + perception + sys0` cleanly over any HexaShell Session."""
+
+    def __init__(
+        self,
+        config: IntegratedConfig,
+        *,
+        scene: Any = None,
+        sys0_engine: Optional[Sys0ControlEngine] = None,
+        jev_transport_fn: Optional[Any] = None,
+        prefetch_worker_fn: Optional[Callable[[PercPrefetchRequest], Any]] = None,
+        clock: Optional[Callable[[], float]] = None,
+    ) -> None:
+        self.config = config
+        self.duplex_cfg = config.to_duplex_config()
+        self.perc_cfg = config.to_perception_config()
+        self.sys1_cfg = config.to_sys1_config()
+        self.sys0_cfg = config.to_sys0_config()
+
+        self.perception = RoboDivePerceptionFacade(
+            scene=scene,
+            config=self.perc_cfg,
+            prefetch_worker_fn=prefetch_worker_fn,
+        )
+        self.sys1_verifier = AsyncSys1Verifier(self.sys1_cfg, transport_fn=jev_transport_fn)
+        self.motion_monitor = PureRGBMotionMonitor()
+
+        if sys0_engine is not None:
+            self.sys0_engine = sys0_engine
+        else:
+            self.sys0_engine = self._build_default_sys0(config, self.sys0_cfg)
+
+        self.perc_bridge = PerceptionToDuplexBridge(self.perception)
+        self.verifier_bridge = Sys1VerifierToDuplexBridge(self.sys1_verifier)
+        self.sys0_bridge = Sys0ToDuplexBridge(self.sys0_engine)
+
+        self.runner = DuplexEpisodeRunner(
+            self.duplex_cfg,
+            sys1_perception=self.perc_bridge,
+            sys1_verifier=self.verifier_bridge,
+            sys0_motion=self.sys0_bridge,
+            clock=clock,
+        )
+
+    @staticmethod
+    def _build_default_sys0(cfg: IntegratedConfig, sys0_cfg: Sys0EngineConfig) -> Sys0ControlEngine:
+        if cfg.benchmark == "robodojo":
+            kin = {
+                "left": AnalyticCartesianArmKinematics(base_pos=(-0.30, 0.0, 0.765)),
+                "right": AnalyticCartesianArmKinematics(base_pos=(0.30, 0.0, 0.765)),
+            }
+            init_q = {
+                "left": [0.10, 0.25, 0.18, 0.0, 0.0, 0.0],
+                "right": [-0.10, 0.25, 0.18, 0.0, 0.0, 0.0],
+            }
+            init_grip = {"left": 1.0, "right": 1.0}
+        else:
+            kin = {"single": AnalyticCartesianArmKinematics(base_pos=(0.0, 0.0, 0.0))}
+            init_q = {"single": [0.25, 0.0, 0.35, 0.0, 0.0, 0.0]}
+            init_grip = {"single": 1.0}
+        engine = Sys0ControlEngine(kin, init_q, initial_gripper_by_arm=init_grip, config=sys0_cfg)
+        engine.update_pure_rgb_scene(
+            PureRGBCollisionScene(
+                table_z_m=0.765 if cfg.benchmark == "robodojo" else 0.0,
+                table_provenance="pure_rgb_fk",
+            )
+        )
+        return engine
+
+    def reset_episode(self) -> None:
+        """Reset all single-episode state (strictly zero cross-episode memory!)."""
+        self.perception.reset_episode()
+        self.sys1_verifier.reset_episode()
+        self.motion_monitor.reset()
+
+    def close(self) -> None:
+        self.perception.close()
+        self.sys1_verifier.close()
+        self.runner.double_buffer.close()
+
+    def process_rgb_frame(
+        self,
+        snapshot: FrameObsSnapshot,
+        *,
+        robot_masks_by_cam: Optional[Mapping[str, Any]] = None,
+    ) -> Tuple[FrameValidityReport, Optional[DuplexPreemptReceipt]]:
+        """End-to-end pure-RGB mid-motion pipeline: FrameValidityGate -> MotionMonitor -> Duplex/Sys0."""
+        assert_zero_sim_depth_obs(snapshot.rgb_by_cam, context="RoboDiveV2Runtime.process_rgb_frame")
+        if self.config.mode != "robodive_v2" or not self.config.enable_sys1_motion_monitor:
+            return FrameValidityReport(valid=True, reason="monitor_disabled"), None
+
+        env = Sys1FrameEnvelope(
+            frame_id=snapshot.frame_id,
+            mono_ts=snapshot.mono_ts,
+            sim_step=snapshot.sim_step,
+            turn_id=snapshot.turn_id,
+            cell_id=str(snapshot.cell_id),
+            generation=snapshot.generation,
+            rgb_by_cam=snapshot.rgb_by_cam,
+            camera_calib=snapshot.camera_calib,
+            fk_state=snapshot.fk_state,
+            is_heartbeat=snapshot.is_heartbeat,
+            robot_masks_by_cam=dict(robot_masks_by_cam or {}),
+        )
+        val_rep, preempt_sig = self.motion_monitor.process_frame(
+            env,
+            commit_locked=self.runner.safety.is_commit_locked,
+        )
+        if not val_rep.valid:
+            if val_rep.reason == "frozen_frame":
+                self.perception.on_motion_or_disturbance(snapshot.frame_id + 1, frozen_frame=True)
+            return val_rep, None
+
+        if preempt_sig is None:
+            return val_rep, None
+
+        event = DisturbanceEvent(
+            event_id=int(snapshot.frame_id),
+            generation=int(preempt_sig.generation),
+            frame_id=int(preempt_sig.frame_id),
+            mono_ts=float(preempt_sig.mono_ts),
+            kind=preempt_sig.kind,  # type: ignore[arg-type]
+            arm=preempt_sig.arm,  # type: ignore[arg-type]
+            anchor_id=preempt_sig.anchor_id,
+            displacement_m=float(preempt_sig.displacement_m),
+            delta_xyz_m=preempt_sig.delta_xyz_m,
+            new_target_xyz=preempt_sig.new_target_xyz,
+            occluded=bool(preempt_sig.occluded),
+            obstacle_aabb_world=preempt_sig.obstacle_aabb_world,
+            obstacle_provenance=str(preempt_sig.obstacle_provenance),
+            confidence=float(preempt_sig.confidence),
+        )
+        receipt = self.runner.handle_disturbance(event)
+        if receipt.accepted:
+            self.perception.on_motion_or_disturbance(snapshot.frame_id + 1, anchor_id=event.anchor_id)
+        return val_rep, receipt
+
+    def run_episode(
+        self,
+        session: Any,
+        settings: Any,
+        result_dir: Path,
+    ) -> EpisodeLatencyBreakdown:
+        """Run one HexaShell episode under `sync_baseline` or `robodive_v2` and persist metadata."""
+        self.reset_episode()
+        try:
+            breakdown = self.runner.run_hexashell_episode(session, settings, Path(result_dir))
+            self._persist_integrated_metadata(Path(result_dir))
+            return breakdown
+        finally:
+            self.close()
+
+    def _persist_integrated_metadata(self, result_dir: Path) -> None:
+        meta = self.config.metadata_dict()
+        for res_path in sorted(Path(result_dir).rglob("result.json")):
+            try:
+                data = json.loads(res_path.read_text(encoding="utf-8"))
+                data["robodive_v2_config"] = meta
+                if self.config.clock_mode == "realtime_hold_still_20hz":
+                    data["stress_clock_scale"] = self.config.stress_clock_scale
+                    if self.config.stress_max_steps is not None:
+                        data["stress_max_steps"] = self.config.stress_max_steps
+                res_path.write_text(json.dumps(data, indent=2, ensure_ascii=False), encoding="utf-8")
+            except Exception:
+                pass
+
+
+# ---------------------------------------------------------------------------
+# Benchmark Runners (RoboDojo XPolicyLab + LIBERO-Pro 2.0 CLI)
+# ---------------------------------------------------------------------------
+def play_robodojo(
+    bridge: Any,
+    info: Dict[str, Any],
+    cfg: Dict[str, Any],
+    result_dir: Path,
+    *,
+    integrated_cfg: Optional[IntegratedConfig] = None,
+) -> EpisodeLatencyBreakdown:
+    """Drop-in RoboDojo episode entrypoint (`sync_baseline` or `robodive_v2`)."""
+    from hexashell.runtime.episode import Settings
+    from hexashell.xpl.session import RoboDojoSession
+
+    icfg = integrated_cfg or IntegratedConfig(benchmark="robodojo")
+    settings = Settings.from_config(cfg)
+    runtime = RoboDiveV2Runtime(icfg)
+    return runtime.run_episode(RoboDojoSession(bridge, info), settings, Path(result_dir))
+
+
+def build_arg_parser() -> argparse.ArgumentParser:
+    ap = argparse.ArgumentParser(
+        prog="python -m robodive_v2.integrated",
+        description="RoboDive v2 unified benchmark runner (sync_baseline vs robodive_v2)",
+    )
+    ap.add_argument("--bench", required=True, choices=("liberopro2", "robodojo"))
+    ap.add_argument("--task", required=True)
+    ap.add_argument("--seed", type=int, required=True)
+    ap.add_argument("--mode", default="robodive_v2", choices=("sync_baseline", "robodive_v2"))
+    ap.add_argument("--clock-mode", default="official_stepped", choices=("official_stepped", "realtime_hold_still_20hz"))
+    ap.add_argument("--reasoning-effort", default=None)
+    ap.add_argument("--max-turns", type=int, default=None)
+    ap.add_argument("--images-max", type=int, default=None)
+    ap.add_argument("--stress-clock-scale", type=float, default=1.0)
+    ap.add_argument("--stress-max-steps", type=int, default=None)
+    ap.add_argument("--eval-tier-tag", default="")
+    ap.add_argument("--dev-proxy-only", action="store_true")
+    ap.add_argument("--out", required=True)
+    ap.add_argument("--config", default=None)
+    ap.add_argument("--python", default=None)
+    ap.add_argument("--env-file", default=None)
+    ap.add_argument("--egl", default=None)
+    ap.add_argument("--sim-socket", default=None)
+    ap.add_argument("--set", action="append", default=[], metavar="NAME=VALUE")
+    # Independent A/B toggles
+    ap.add_argument("--disable-stream-ast", action="store_true")
+    ap.add_argument("--disable-prefetch", action="store_true")
+    ap.add_argument("--disable-k2", action="store_true")
+    ap.add_argument("--enable-jev", action="store_true")
+    ap.add_argument("--disable-preempt", action="store_true")
+    ap.add_argument("--enable-t3j", action="store_true")
+    ap.add_argument("--enable-pre-descend", action="store_true")
+    return ap
+
+
+def config_from_args(args: argparse.Namespace) -> IntegratedConfig:
+    return IntegratedConfig(
+        benchmark=args.bench,
+        mode=args.mode,
+        clock_mode=args.clock_mode,
+        reasoning_effort=args.reasoning_effort,
+        max_turns_cap=args.max_turns,
+        images_max_cap=args.images_max,
+        stress_clock_scale=args.stress_clock_scale,
+        stress_max_steps=args.stress_max_steps,
+        dev_proxy_only=bool(args.dev_proxy_only),
+        eval_tier_tag=str(args.eval_tier_tag or ""),
+        enable_stream_ast_dispatch=not args.disable_stream_ast,
+        enable_speculative_prefetch=not args.disable_prefetch,
+        enable_k2_double_buffer=not args.disable_k2,
+        enable_sys1_jev_verify=bool(args.enable_jev),
+        enable_sys0_midmotion_preempt=not args.disable_preempt,
+        enable_t3j_triangulation=bool(args.enable_t3j),
+        enable_pre_descend_refine=bool(args.enable_pre_descend),
+    )
+
+
+def main(argv: Optional[Sequence[str]] = None) -> int:
+    args = build_arg_parser().parse_args(list(argv) if argv is not None else None)
+    if args.bench != "liberopro2":
+        raise SystemExit("RoboDojo runs via XPolicyLab (`robodive_v2.integrated.play_robodojo`).")
+
+    from hexashell.benches.run import make_session, settings_for
+
+    icfg = config_from_args(args)
+    python = args.python or os.environ.get("HEXASHELL_LIBEROPRO2_PYTHON")
+    if not python:
+        raise SystemExit("--python or $HEXASHELL_LIBEROPRO2_PYTHON is required for liberopro2")
+    env_file = args.env_file or os.environ.get("HEXASHELL_LIBEROPRO2_ENV") or None
+    egl = args.egl if args.egl is not None else os.environ.get("HEXASHELL_EGL_DEVICE")
+
+    sets = list(args.set)
+    # Enforce protocol parity: explicit effort & zero depth / zero skills
+    sets.append(f"reasoning_effort={icfg.effective_reasoning_effort()}")
+    sets.append("depth=false")
+    sets.append("skills=false")
+    settings = settings_for("liberopro2", args.task, args.config, sets)
+    session = make_session("liberopro2", args.task, args.seed, python=python, env_file=env_file, egl=egl)
+    session.sim_socket = args.sim_socket or None
+
+    runtime = RoboDiveV2Runtime(icfg)
+    bd = runtime.run_episode(session, settings, Path(args.out))
+    print(json.dumps(bd.to_dict(), ensure_ascii=False))
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

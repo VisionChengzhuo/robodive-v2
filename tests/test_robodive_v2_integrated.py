@@ -1,0 +1,543 @@
+"""End-to-end L0 Integration Tests for RoboDive v2 (`duplex + sys1 + perception + sys0`).
+
+Verifies 0-Token cross-layer integration across all 4 subsystems:
+1. CLI / IntegratedConfig parity (`sync_baseline` vs `robodive_v2`, rev 433 effort profiles).
+2. 0-Token `ReplayMockStreamer` -> `StreamedCellExecutor` -> real `RoboDivePerceptionFacade`
+   speculative prefetch hit & post-motion cache invalidation.
+3. Real `AsyncSys1Verifier` <-> `DoubleBufferCoordinator` asymmetric JEV verdicts (zero hard veto).
+4. Real `FrameValidityGate` (D08/D09/D10) -> `PureRGBMotionMonitor` -> `DuplexEpisodeRunner` ->
+   real `Sys0ControlEngine` (`SmoothHotSwapOTG` sub-ms preemption & `commit_lock` deferral).
+5. Real `Sys0ControlEngine.dry_run_cell` + fail-closed provenance guard during K=2 double-buffering.
+6. End-to-end `RoboDiveV2Runtime.run_episode` (`sync_baseline` vs `robodive_v2`) + `result.json`
+   metadata & latency breakdown verification.
+"""
+
+from __future__ import annotations
+
+import json
+from pathlib import Path
+import time
+from typing import Any, Dict, List
+
+import numpy as np
+import pytest
+
+from robodive_v2.duplex import (
+    ComplianceError,
+    DisturbanceEvent,
+    DuplexDispatchInterceptor,
+    FrameObsSnapshot,
+    ReplayMockStreamer,
+    StatementExecOutcome,
+    StreamTraceRecorder,
+    StreamedCellExecutor,
+    StreamingGatewayAdapter,
+    StreamingReply,
+    SubgoalVerifyRequest,
+)
+from robodive_v2.integrated import (
+    IntegratedConfig,
+    RoboDiveV2Runtime,
+    build_arg_parser,
+    config_from_args,
+)
+from robodive_v2.sys0 import MotionCell, MotionOp
+from robodive_v2.sys1 import RawTransportResult
+
+
+def _make_textured_rgb_with_patch(
+    h: int = 96,
+    w: int = 96,
+    *,
+    patch_center_uv: tuple[int, int] = (48, 48),
+    brightness_offset: int = 0,
+) -> np.ndarray:
+    """Create a deterministic pure-RGB textured scene with a distinct colored target patch."""
+    yy, xx = np.mgrid[0:h, 0:w]
+    bg = np.stack(
+        [
+            ((xx * 3 + yy * 2) % 40 + 60),
+            ((xx * 2 + yy * 5) % 40 + 65),
+            ((xx * 5 + yy * 3) % 40 + 70),
+        ],
+        axis=-1,
+    ).astype(np.int32)
+    u0, v0 = patch_center_uv
+    y0, y1 = max(0, v0 - 8), min(h, v0 + 9)
+    x0, x1 = max(0, u0 - 8), min(w, u0 + 9)
+    # High-contrast distinctive target patch
+    bg[y0:y1, x0:x1, 0] = 220
+    bg[y0:y1, x0:x1, 1] = 35
+    bg[y0:y1, x0:x1, 2] = 40
+    # Add inner checkerboard texture inside patch for crisp ZNCC matching
+    sub_y, sub_x = np.mgrid[y0:y1, x0:x1]
+    checker = ((sub_x // 3 + sub_y // 3) % 2) * 40
+    bg[y0:y1, x0:x1, 1] += checker
+    bg = np.clip(bg + int(brightness_offset), 0, 255).astype(np.uint8)
+    return bg
+
+
+def _make_pinhole_calib(w: int = 96, h: int = 96) -> Dict[str, Any]:
+    """Simple overhead pinhole camera looking straight down from z=1.5m onto table z=0.0m."""
+    # OpenGL/HexaShell convention or OpenCV K + T_cam_in_world (camera at [0, 0, 1.5], z_cam=-z_world)
+    K = np.array([[200.0, 0.0, w / 2.0], [0.0, 200.0, h / 2.0], [0.0, 0.0, 1.0]], dtype=np.float64)
+    # T_world_cam: camera axes in world: x_cam=+x, y_cam=-y, z_cam=-z (looking down from z=1.5)
+    T_wc = np.array(
+        [
+            [1.0, 0.0, 0.0, 0.0],
+            [0.0, -1.0, 0.0, 0.0],
+            [0.0, 0.0, -1.0, 1.5],
+            [0.0, 0.0, 0.0, 1.0],
+        ],
+        dtype=np.float64,
+    )
+    return {"K": K, "T_frame_cam": T_wc, "fx": 200.0, "fy": 200.0, "cx": w / 2.0, "cy": h / 2.0}
+
+
+# ---------------------------------------------------------------------------
+# 1. CLI & Config Parity
+# ---------------------------------------------------------------------------
+def test_integrated_cli_and_config_parity() -> None:
+    ap = build_arg_parser()
+    args_v2 = ap.parse_args(
+        [
+            "--bench", "liberopro2",
+            "--task", "libero_spatial_t0_base",
+            "--seed", "152",
+            "--mode", "robodive_v2",
+            "--clock-mode", "realtime_hold_still_20hz",
+            "--stress-clock-scale", "0.5",
+            "--stress-max-steps", "400",
+            "--max-turns", "15",
+            "--out", "/tmp/out",
+        ]
+    )
+    icfg_v2 = config_from_args(args_v2)
+    assert icfg_v2.effective_reasoning_effort() == "high"
+    assert icfg_v2.to_duplex_config().enable_k2_double_buffer is True
+    assert icfg_v2.to_sys1_config().enable_silent_finish is False  # Default OFF!
+    assert icfg_v2.to_duplex_config().realtime_stress_hz == pytest.approx(10.0)
+
+    args_base = ap.parse_args(
+        [
+            "--bench", "robodojo",
+            "--task", "pick_cup",
+            "--seed", "0",
+            "--mode", "sync_baseline",
+            "--out", "/tmp/out",
+        ]
+    )
+    icfg_base = config_from_args(args_base)
+    assert icfg_base.effective_reasoning_effort() == "xhigh"
+    assert icfg_base.to_duplex_config().enable_k2_double_buffer is False
+    assert icfg_base.to_duplex_config().enable_stream_ast_dispatch is False
+    assert icfg_base.to_sys0_config().enable_midmotion_preempt is False
+
+    # Rejects low/medium reasoning effort unless dev_proxy_only=True
+    with pytest.raises(ComplianceError):
+        IntegratedConfig(benchmark="liberopro2", reasoning_effort="low").effective_reasoning_effort()
+
+
+# ---------------------------------------------------------------------------
+# 2. 0-Token ReplayMockStreamer + Real Perception Facade Prefetch & Invalidation
+# ---------------------------------------------------------------------------
+def test_l0_replay_streamer_with_real_perception_prefetch_and_invalidation(tmp_path: Path) -> None:
+    prefetch_calls: List[str] = []
+
+    def _mock_sam3_worker(req) -> Any:
+        prefetch_calls.append(f"{req.op_kind}:{req.query}@f{req.frame_id}")
+        return {"label": req.query, "center": (0.20, 0.05, 0.80)}
+
+    icfg = IntegratedConfig(
+        benchmark="liberopro2",
+        mode="robodive_v2",
+        enable_speculative_prefetch=True,
+        enable_stream_ast_dispatch=True,
+    )
+    rt = RoboDiveV2Runtime(icfg, prefetch_worker_fn=_mock_sam3_worker)
+    rt.runner.tracker.start_episode()
+
+    # Record a 0-token SSE stream trace and replay it back through StreamingGatewayAdapter
+    trace_path = tmp_path / "l0_replay.jsonl"
+    rec = StreamTraceRecorder(trace_path, model="gpt-6.2-astra", reasoning_effort="high")
+    chunks = [
+        json.dumps({"choices": [{"index": 0, "delta": {"tool_calls": [{"index": 0, "id": "c1", "function": {"name": "python", "arguments": '{"code": "t = robot.measure(\\"red cup\\")\\n'}}]}}]}),
+        json.dumps({"choices": [{"index": 0, "delta": {"tool_calls": [{"index": 0, "function": {"arguments": 'robot.goto((0.2, 0.0, 0.85))\\n'}}]}}]}),
+        json.dumps({"choices": [{"index": 0, "delta": {"tool_calls": [{"index": 0, "function": {"arguments": 't2 = robot.measure(\\"red cup\\")\\n"}'}}]}, "finish_reason": "tool_calls"}], "usage": {"prompt_tokens": 20, "completion_tokens": 12}}),
+        "[DONE]",
+    ]
+    rec_adapter = StreamingGatewayAdapter(stream_factory=rec.wrap_stream_factory(lambda _b: iter(chunks)))
+    rec_adapter.ask_streaming([], [], deadline=time.monotonic() + 10.0)
+
+    # Now replay at 0 Astra tokens directly into StreamedCellExecutor + DuplexDispatchInterceptor!
+    raw_dispatches: List[str] = []
+    frame_id_box = [1]
+
+    def _raw_dispatch(name: str, args: tuple, kwargs: dict) -> Any:
+        raw_dispatches.append(name)
+        if name == "goto":
+            frame_id_box[0] += 1
+        return {"raw": name, "frame": frame_id_box[0]}
+
+    interceptor = DuplexDispatchInterceptor(
+        _raw_dispatch,
+        config=rt.duplex_cfg,
+        safety=rt.runner.safety,
+        tracker=rt.runner.tracker,
+        sys1_perception=rt.perc_bridge,
+        get_latest_frame=lambda: FrameObsSnapshot(frame_id=frame_id_box[0], mono_ts=time.monotonic(), sim_step=frame_id_box[0]),
+        settle_step_fn=lambda: FrameObsSnapshot(frame_id=frame_id_box[0] + 1, mono_ts=time.monotonic(), sim_step=frame_id_box[0] + 1),
+    )
+
+    def _run_stmt(code: str) -> StatementExecOutcome:
+        if "measure" in code:
+            time.sleep(0.02)  # Give prefetch worker thread time to populate cache
+            res = interceptor.dispatch("measure", ("red cup",), {})
+            return StatementExecOutcome(output=str(res))
+        if "goto" in code:
+            res = interceptor.dispatch("goto", ((0.2, 0.0, 0.85),), {})
+            return StatementExecOutcome(output=str(res))
+        return StatementExecOutcome()
+
+    ex = StreamedCellExecutor(
+        cell_id=1,
+        run_statement=_run_stmt,
+        config=rt.duplex_cfg,
+        safety=rt.runner.safety,
+        tracker=rt.runner.tracker,
+        sys1_perception=rt.perc_bridge,
+        get_frame_id=lambda: frame_id_box[0],
+    )
+    ex.start()
+
+    replayer = ReplayMockStreamer.from_jsonl(trace_path, speed_factor=0.0)
+    rep_adapter = StreamingGatewayAdapter(stream_factory=replayer)
+    rep_adapter.ask_streaming(
+        [],
+        [],
+        deadline=time.monotonic() + 10.0,
+        on_tool_arg_delta=lambda idx, name, delta, ts: ex.on_arg_delta(delta),
+    )
+    outcome, ledger = ex.finish_stream(time.monotonic())
+    bd = rt.runner.tracker.finalize()
+    rt.close()
+
+    assert outcome.error is None
+    assert ledger.executed_count == 3
+    # Pre-motion measure hit speculative SAM 3 prefetch (1 hit); post-motion measure did NOT reuse stale cache!
+    assert len(prefetch_calls) == 1
+    assert bd.prefetch_hits == 1
+    assert bd.prefetch_misses == 1
+    assert raw_dispatches == ["goto", "measure"]
+
+
+# ---------------------------------------------------------------------------
+# 3. Real AsyncSys1Verifier <-> DoubleBufferCoordinator (Asymmetric Authority)
+# ---------------------------------------------------------------------------
+def test_integrated_sys1_jev_asymmetric_authority_zero_hard_veto() -> None:
+    responses = iter(
+        [
+            RawTransportResult(
+                ok=True,
+                status="ok",
+                http_status=200,
+                backend="jev",
+                model="jev-latest",
+                latency_s=0.45,
+                parsed_answers={
+                    "subgoal_achieved": {"choice": "YES", "confidence": 0.96, "noul": 0.96},
+                    "view_unoccluded": {"choice": "YES", "confidence": 0.95, "noul": 0.95},
+                },
+            ),
+            RawTransportResult(
+                ok=False,
+                status="timeout",
+                http_status=504,
+                backend="jev",
+                model="jev-latest",
+                latency_s=1.40,
+                reason="timeout",
+            ),
+        ]
+    )
+
+    def _transport(_url, _payload, _timeout):
+        return next(responses)
+
+    icfg = IntegratedConfig(
+        benchmark="liberopro2",
+        mode="robodive_v2",
+        enable_sys1_jev_verify=True,
+    )
+    rt = RoboDiveV2Runtime(icfg, jev_transport_fn=_transport)
+    rt.runner.safety.bump_generation()  # gen = 1
+    rt.sys1_verifier.advance_generation(1, turn_id=1)
+
+    # Call 1: High-confidence intermediate subgoal pass -> silent_finish saves a S2 turn!
+    v1 = rt.verifier_bridge.verify_subgoal_async(
+        SubgoalVerifyRequest(
+            turn_id=1,
+            step_id=10,
+            generation=1,
+            frame_id=5,
+            mono_ts=time.monotonic(),
+            subgoal_desc="object grasped cleanly",
+        )
+    ).result(timeout=5.0)
+    dec1 = rt.runner.double_buffer.evaluate_jev_verdict(v1, min_frame_id=5)
+    assert dec1.action in ("silent_finish", "continue")
+
+    # Call 2: Timeout MUST NEVER hard-veto active motion (returns continue / constrained_recheck)
+    v2 = rt.verifier_bridge.verify_subgoal_async(
+        SubgoalVerifyRequest(
+            turn_id=1,
+            step_id=11,
+            generation=1,
+            frame_id=6,
+            mono_ts=time.monotonic(),
+            subgoal_desc="placed in bowl",
+        )
+    ).result(timeout=5.0)
+    dec2 = rt.runner.double_buffer.evaluate_jev_verdict(v2, min_frame_id=6)
+    assert dec2.action in ("continue", "constrained_recheck")
+    rt.close()
+
+
+# ---------------------------------------------------------------------------
+# 4. Real FrameValidityGate (D08/D09/D10) -> MotionMonitor -> Duplex -> Sys0 Preempt & Commit Lock
+# ---------------------------------------------------------------------------
+def test_integrated_frame_validity_gate_and_sys0_subms_preempt_and_commit_lock() -> None:
+    icfg = IntegratedConfig(
+        benchmark="liberopro2",
+        mode="robodive_v2",
+        enable_sys1_motion_monitor=True,
+        enable_sys0_midmotion_preempt=True,
+        enable_commit_lock_barrier=True,
+    )
+    rt = RoboDiveV2Runtime(icfg)
+    rt.runner.tracker.start_episode()
+
+    # Submit an active async_cruise motion cell to real Sys0ControlEngine
+    rt.sys0_engine.submit_motion_cell(
+        MotionCell(
+            cell_id="c1",
+            arm="single",
+            safety_tier="async_cruise",
+            generation=0,
+            ops=(MotionOp(op_kind="goto", arm="single", xyz=(0.25, 0.0, 0.20), op_id="op1"),),
+        )
+    )
+
+    calib = {"agentview": _make_pinhole_calib(96, 96)}
+    img_ref = _make_textured_rgb_with_patch(96, 96, patch_center_uv=(48, 48))
+    rt.motion_monitor.start_tracking(
+        anchor_id="target_bowl",
+        cam="agentview",
+        rgb=img_ref,
+        ref_uv=(48.0, 48.0),
+        target_xyz=(0.0, 0.0, 0.0),
+        plane_z=0.0,
+        arm="single",
+        tcp_xyz=(0.25, 0.0, 0.35),
+    )
+
+    # Seed reference frame so FrameValidityGate has baseline luminance & hash
+    snap0 = FrameObsSnapshot(
+        frame_id=1,
+        mono_ts=1.0,
+        sim_step=1,
+        generation=0,
+        rgb_by_cam={"agentview": img_ref},
+        camera_calib=calib,
+        fk_state={"tcp_xyz": (0.25, 0.0, 0.35)},
+    )
+    rep0, rec0 = rt.process_rgb_frame(snap0)
+    assert rep0.valid is True and rec0 is None
+
+    # D08: Black / dead camera frame -> rejected by FrameValidityGate, ZERO false preempt!
+    snap_d08 = FrameObsSnapshot(
+        frame_id=2,
+        mono_ts=1.05,
+        sim_step=2,
+        generation=0,
+        rgb_by_cam={"agentview": np.zeros((96, 96, 3), dtype=np.uint8)},
+        camera_calib=calib,
+        fk_state={"tcp_xyz": (0.25, 0.0, 0.35)},
+    )
+    rep_d08, rec_d08 = rt.process_rgb_frame(snap_d08)
+    assert rep_d08.valid is False and rec_d08 is None
+
+    # D09: Global exposure jump (+100 brightness) -> rejected by FrameValidityGate!
+    snap_d09 = FrameObsSnapshot(
+        frame_id=3,
+        mono_ts=1.10,
+        sim_step=3,
+        generation=0,
+        rgb_by_cam={"agentview": _make_textured_rgb_with_patch(96, 96, patch_center_uv=(48, 48), brightness_offset=100)},
+        camera_calib=calib,
+        fk_state={"tcp_xyz": (0.25, 0.0, 0.35)},
+    )
+    rep_d09, rec_d09 = rt.process_rgb_frame(snap_d09)
+    assert rep_d09.valid is False and rec_d09 is None
+
+    # D10: Frozen frame (identical RGB bytes while TCP moved 8 cm!) -> rejected by FrameValidityGate!
+    snap_d10 = FrameObsSnapshot(
+        frame_id=4,
+        mono_ts=1.15,
+        sim_step=4,
+        generation=0,
+        rgb_by_cam={"agentview": img_ref},
+        camera_calib=calib,
+        fk_state={"tcp_xyz": (0.33, 0.0, 0.35)},
+    )
+    rep_d10, rec_d10 = rt.process_rgb_frame(snap_d10)
+    assert rep_d10.valid is False and rec_d10 is None
+
+    # Genuine D01 target displacement (10 px = ~7.5 cm on table) during commit_lock -> DEFERRED!
+    img_moved = _make_textured_rgb_with_patch(96, 96, patch_center_uv=(58, 48))
+    snap_moved_locked = FrameObsSnapshot(
+        frame_id=5,
+        mono_ts=1.20,
+        sim_step=5,
+        generation=0,
+        rgb_by_cam={"agentview": img_moved},
+        camera_calib=calib,
+        fk_state={"tcp_xyz": (0.33, 0.0, 0.35)},
+    )
+    with rt.runner.safety.guard_tier("commit_lock"):
+        rep_lk, rec_lk = rt.process_rgb_frame(snap_moved_locked)
+        assert rep_lk.valid is True and rec_lk is None  # MotionMonitor respects commit_lock!
+
+    # Same genuine D01 displacement during async_cruise -> sub-ms Sys0 SmoothHotSwapOTG preempt!
+    snap_moved_free = FrameObsSnapshot(
+        frame_id=6,
+        mono_ts=1.25,
+        sim_step=6,
+        generation=0,
+        rgb_by_cam={"agentview": img_moved},
+        camera_calib=calib,
+        fk_state={"tcp_xyz": (0.33, 0.0, 0.35)},
+    )
+    rep_free, rec_free = rt.process_rgb_frame(snap_moved_free)
+    assert rep_free.valid is True
+    assert rec_free is not None
+    assert rec_free.accepted is True
+    assert rec_free.action_taken in ("hot_swap", "abort_replan")
+    assert rec_free.preempt_latency_ms < 20.0
+
+    bd = rt.runner.tracker.finalize()
+    assert bd.preempt_count == 1
+    rt.close()
+
+
+# ---------------------------------------------------------------------------
+# 5. Real Sys0 dry_run_cell Provenance Guard & End-to-End sync_baseline vs robodive_v2
+# ---------------------------------------------------------------------------
+def test_integrated_sys0_dry_run_and_end_to_end_episode_modes(tmp_path: Path) -> None:
+    from hexashell.runtime.episode import Settings
+    from hexashell.runtime.session import Session
+
+    # Verify Sys0ToDuplexBridge dry_run_cell passes pure_rgb_fk and fails closed on sim_gt
+    icfg_check = IntegratedConfig(benchmark="liberopro2", mode="robodive_v2")
+    rt_check = RoboDiveV2Runtime(icfg_check)
+    dry_ok = rt_check.sys0_bridge.dry_run_cell(
+        [{"op_kind": "goto", "arm": "single", "xyz": (0.30, 0.05, 0.25)}],
+        {"at": (0.25, 0.0, 0.35)},
+        {"provenance": "pure_rgb_fk", "table_z_m": 0.0},
+    )
+    assert dry_ok.ok is True
+    with pytest.raises(ComplianceError):
+        rt_check.sys0_bridge.dry_run_cell(
+            [{"op_kind": "goto", "arm": "single", "xyz": (0.30, 0.05, 0.25)}],
+            {"at": (0.25, 0.0, 0.35)},
+            {"provenance": "sim_gt"},
+        )
+    rt_check.close()
+
+    # End-to-end episode run for BOTH sync_baseline and robodive_v2
+    class _MiniSession(Session):
+        bench = "liberopro2"
+        proxy = "hexashell.benches.liberopro2.proxy"
+
+        def __init__(self) -> None:
+            super().__init__({"task_name": "libero_spatial_t0_base", "eval_seed": 152})
+            self._step = 0
+            self._over = False
+
+        def open(self, settings, rec, attach) -> None:
+            pass
+
+        def conclude(self, timeout_s: float) -> dict:
+            return {"success": True, "progress": 1.0, "step": self._step, "step_limit": 200}
+
+        @property
+        def over(self) -> bool:
+            return self._over
+
+        @property
+        def verdict(self) -> dict:
+            return {"success": True, "progress": 1.0, "step": self._step, "step_limit": 200}
+
+        def dispatch(self, name: str, args: tuple, kwargs: dict) -> Any:
+            if name == "goto":
+                self._step += 12
+                self._over = True
+                return {"ok": True, "reached": True, "steps": 12}
+            if name == "state":
+                return {"at": (0.25, 0.0, 0.35), "angles": (90.0, 0.0, 0.0)}
+            return {}
+
+        def card(self, settings) -> tuple[str, dict]:
+            return "# Task card\nPick up the bowl.\n", {"task": "libero_spatial_t0_base"}
+
+        def start_pictures(self) -> list[tuple[str, np.ndarray]]:
+            return [("agentview", np.zeros((32, 32, 3), dtype=np.uint8))]
+
+        @property
+        def step(self) -> int:
+            return self._step
+
+        @property
+        def step_limit(self) -> int:
+            return 200
+
+        @property
+        def instruction(self) -> str:
+            return "pick up the bowl"
+
+        def over_text(self) -> str:
+            return "Episode complete."
+
+    script_file = tmp_path / "script.py"
+    script_file.write_text("robot.goto((0.30, 0.05, 0.25))\n", encoding="utf-8")
+
+    for mode in ("sync_baseline", "robodive_v2"):
+        icfg = IntegratedConfig(
+            benchmark="liberopro2",
+            mode=mode,
+            clock_mode="official_stepped",
+            reasoning_effort="high",
+            max_turns_cap=15,
+            eval_tier_tag="L0_REPLAY_MOCK",
+        )
+        rt = RoboDiveV2Runtime(icfg)
+        settings = Settings(
+            model="gpt-6.2-astra",
+            reasoning_effort="high",
+            script=str(script_file),
+            stream=False,
+            depth=False,
+            skills=False,
+        )
+        out_dir = tmp_path / mode
+        bd = rt.run_episode(_MiniSession(), settings, out_dir)
+        assert bd.mode == mode
+        assert bd.sim_steps == 12
+        res_files = list(out_dir.rglob("result.json"))
+        assert len(res_files) == 1
+        data = json.loads(res_files[0].read_text(encoding="utf-8"))
+        assert data["robodive_mode"] == mode
+        assert data["clock_mode"] == "official_stepped"
+        assert data["eval_tier_tag"] == "L0_REPLAY_MOCK"
+        assert data["robodive_v2_config"]["mode"] == mode
+        assert "overlap_saved_s" in data and "stream_ast_lead_s" in data
