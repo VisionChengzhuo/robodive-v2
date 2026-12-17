@@ -226,7 +226,7 @@ class Sam3TrackerHTTPClient:
         self,
         base_url: str = DEFAULT_TRACKER_SIDECAR_URL,
         *,
-        timeout_s: float = 0.15,
+        timeout_s: float = 0.45,
         occlusion_score_thresh: float = 0.50,
         min_area_px: int = 25,
         max_area_frac: float = 0.35,
