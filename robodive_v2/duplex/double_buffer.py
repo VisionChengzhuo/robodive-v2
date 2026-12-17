@@ -396,12 +396,24 @@ class DoubleBufferCoordinator:
         tail_wait_s = 0.0
         if cand is None and fut is not None:
             if fut.done():
-                cand = fut.result()
+                try:
+                    cand = fut.result()
+                except Exception:
+                    cand = None
             else:
                 # Motion has ended and action queue is empty -> 100% honest cloud_wait billing!
                 t_w0 = mono_now(self._clock)
-                with self.tracker.span("cloud_wait"):
-                    cand = fut.result(timeout=timeout_s)
+                try:
+                    with self.tracker.span("cloud_wait"):
+                        cand = fut.result(timeout=timeout_s)
+                except Exception:
+                    tail_wait_s = max(0.0, mono_now(self._clock) - t_w0)
+                    self.invalidate_standby("standby_wait_timeout_or_error")
+                    return SwapDecision(
+                        accepted=False,
+                        reason="standby_wait_timeout_or_error",
+                        tail_wait_s=tail_wait_s,
+                    )
                 tail_wait_s = max(0.0, mono_now(self._clock) - t_w0)
             if cand is not None:
                 with self._lock:
