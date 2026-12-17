@@ -1085,7 +1085,7 @@ def test_wave8_phase2_opt_in_ablation_switches() -> None:
         assert rt_p2.live_sys1_hook.enable_carry_receptacle_tracking is True
         assert rt_p2.live_sys1_hook.checkpoint_tracker is not None
         assert rt_p2.live_sys1_hook.checkpoint_tracker.base_url == "http://127.0.0.1:18771"
-        assert rt_p2.live_sys1_hook.checkpoint_tracker.timeout_s >= 0.5
+        assert rt_p2.live_sys1_hook.checkpoint_tracker.timeout_s >= 1.5
     finally:
         rt_p2.close()
 

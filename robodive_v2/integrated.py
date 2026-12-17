@@ -657,7 +657,7 @@ class RoboDiveV2Runtime:
 
             self._ckpt_tracker = Sam3TrackerHTTPClient(
                 base_url=str(config.checkpoint_tracker_url),
-                timeout_s=0.60,
+                timeout_s=1.50,
             )
         self.live_sys1_hook = LiveSimSys1Hook(
             self.motion_monitor,
