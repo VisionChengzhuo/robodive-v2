@@ -203,6 +203,37 @@ class MidMotionPreemptEngine:
         if self._on_replan_request is not None:
             self._on_replan_request(req)
 
+    @staticmethod
+    def _build_receipt(
+        sig: PreemptSignal,
+        *,
+        accepted: bool,
+        deferred_commit_lock: bool,
+        action_taken: PreemptAction,
+        preempt_latency_ms: float,
+        actual_fk: Tuple[float, ...],
+        active_gen: int,
+        residual_goal: Optional[Tuple[float, ...]] = None,
+        reason: str = "",
+    ) -> PreemptReceipt:
+        return PreemptReceipt(
+            accepted=accepted,
+            deferred_commit_lock=deferred_commit_lock,
+            action_taken=action_taken,
+            preempt_latency_ms=preempt_latency_ms,
+            arm=sig.arm,
+            actual_fk=actual_fk,
+            fresh_frame_id=sig.frame_id,
+            residual_goal=residual_goal,
+            reason=reason,
+            episode_uid=sig.episode_uid,
+            grasp_rev=sig.grasp_rev,
+            anchor_id="" if sig.anchor_id is None else str(sig.anchor_id),
+            goal_rev=sig.goal_rev,
+            obs_step=sig.obs_step,
+            generation=max(int(sig.generation), int(active_gen)),
+        )
+
     def evaluate_signal(
         self,
         raw_signal: Any,
@@ -236,30 +267,30 @@ class MidMotionPreemptEngine:
                     self.telemetry.ignored_count += 1
                     dt_ms = (time.perf_counter() - t0) * 1000.0
                     self.telemetry.latencies_ms.append(dt_ms)
-                    return PreemptReceipt(
+                    return self._build_receipt(
+                        sig,
                         accepted=False,
                         deferred_commit_lock=False,
                         action_taken="ignored",
                         preempt_latency_ms=dt_ms,
-                        arm=sig.arm,
                         actual_fk=actual_fk,
-                        fresh_frame_id=sig.frame_id,
                         reason=f"stale_generation:{sig.generation}<{active_gen}",
+                        active_gen=active_gen,
                     )
                 if sig.frame_id > 0 and last_fid > 0 and sig.frame_id < last_fid:
                     self.telemetry.stale_dropped_count += 1
                     self.telemetry.ignored_count += 1
                     dt_ms = (time.perf_counter() - t0) * 1000.0
                     self.telemetry.latencies_ms.append(dt_ms)
-                    return PreemptReceipt(
+                    return self._build_receipt(
+                        sig,
                         accepted=False,
                         deferred_commit_lock=False,
                         action_taken="ignored",
                         preempt_latency_ms=dt_ms,
-                        arm=sig.arm,
                         actual_fk=actual_fk,
-                        fresh_frame_id=sig.frame_id,
                         reason=f"stale_frame:{sig.frame_id}<{last_fid}",
+                        active_gen=active_gen,
                     )
             if sig.frame_id > last_fid:
                 self._last_frame_by_arm[sig.arm] = sig.frame_id
@@ -281,14 +312,14 @@ class MidMotionPreemptEngine:
             self._emit_replan(req)
             dt_ms = (time.perf_counter() - t0) * 1000.0
             self.telemetry.latencies_ms.append(dt_ms)
-            return PreemptReceipt(
+            return self._build_receipt(
+                sig,
                 accepted=True,
                 deferred_commit_lock=False,
                 action_taken="abort_replan",
                 preempt_latency_ms=dt_ms,
-                arm=sig.arm,
                 actual_fk=actual_fk,
-                fresh_frame_id=sig.frame_id,
+                active_gen=active_gen,
                 residual_goal=snap.target_tcp,
                 reason="hard_stop_latched",
             )
@@ -370,14 +401,14 @@ class MidMotionPreemptEngine:
             self._emit_replan(req)
             dt_ms = (time.perf_counter() - t0) * 1000.0
             self.telemetry.latencies_ms.append(dt_ms)
-            return PreemptReceipt(
+            return self._build_receipt(
+                sig,
                 accepted=True,
                 deferred_commit_lock=False,
                 action_taken="abort_replan",
                 preempt_latency_ms=dt_ms,
-                arm=sig.arm,
                 actual_fk=actual_fk,
-                fresh_frame_id=sig.frame_id,
+                active_gen=active_gen,
                 residual_goal=snap.target_tcp,
                 reason="slip_or_drop_abort",
             )
@@ -425,14 +456,14 @@ class MidMotionPreemptEngine:
             self._emit_replan(req)
             dt_ms = (time.perf_counter() - t0) * 1000.0
             self.telemetry.latencies_ms.append(dt_ms)
-            return PreemptReceipt(
+            return self._build_receipt(
+                sig,
                 accepted=True,
                 deferred_commit_lock=False,
                 action_taken="abort_replan",
                 preempt_latency_ms=dt_ms,
-                arm=sig.arm,
                 actual_fk=actual_fk,
-                fresh_frame_id=sig.frame_id,
+                active_gen=active_gen,
                 residual_goal=snap.target_tcp,
                 reason="sudden_obstacle_abort_replan",
             )
@@ -521,14 +552,14 @@ class MidMotionPreemptEngine:
             self.telemetry.hot_swap_count += 1
             dt_ms = (time.perf_counter() - t0) * 1000.0
             self.telemetry.latencies_ms.append(dt_ms)
-            return PreemptReceipt(
+            return self._build_receipt(
+                sig,
                 accepted=True,
                 deferred_commit_lock=False,
                 action_taken="hot_swap",
                 preempt_latency_ms=dt_ms,
-                arm=sig.arm,
                 actual_fk=actual_fk,
-                fresh_frame_id=sig.frame_id,
+                active_gen=active_gen,
                 residual_goal=tuple(float(v) for v in cand_pose),
                 reason=f"smooth_hotswap_chase:{disp_m*1000.0:.1f}mm",
             )
@@ -557,14 +588,14 @@ class MidMotionPreemptEngine:
         self._emit_replan(req)
         dt_ms = (time.perf_counter() - t0) * 1000.0
         self.telemetry.latencies_ms.append(dt_ms)
-        return PreemptReceipt(
+        return self._build_receipt(
+            sig,
             accepted=True,
             deferred_commit_lock=False,
             action_taken="abort_replan",
             preempt_latency_ms=dt_ms,
-            arm=sig.arm,
             actual_fk=actual_fk,
-            fresh_frame_id=sig.frame_id,
+            active_gen=active_gen,
             residual_goal=res_goal,
             reason=reason,
         )
@@ -640,6 +671,12 @@ class MidMotionPreemptEngine:
                 fresh_frame_id=receipt.fresh_frame_id,
                 residual_goal=receipt.residual_goal,
                 reason=f"pre_{action_kind}_gate:{receipt.reason}",
+                episode_uid=receipt.episode_uid,
+                grasp_rev=receipt.grasp_rev,
+                anchor_id=receipt.anchor_id,
+                goal_rev=receipt.goal_rev,
+                obs_step=receipt.obs_step,
+                generation=receipt.generation,
             )
         return None
 

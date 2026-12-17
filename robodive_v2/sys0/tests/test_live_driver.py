@@ -145,15 +145,21 @@ class TestSys0LiveMotionHook(unittest.TestCase):
         hook = Sys0LiveMotionHook(
             eng,
             config=LiveMotionHookConfig(benchmark="liberopro2"),
-            on_rgb_frame_cb=lambda _p: (
+            on_rgb_frame_cb=lambda p: (
                 None,
                 PreemptReceipt(
                     accepted=True,
                     deferred_commit_lock=False,
                     action_taken="abort_replan",
                     preempt_latency_ms=0.1,
-                    arm="single",
+                    arm=str(p["arm"]),
                     reason="d01_before_close",
+                    episode_uid=str(p["episode_uid"]),
+                    grasp_rev=int(p["grasp_rev"]),
+                    anchor_id=str(p["anchor_id"]),
+                    goal_rev=int(p["goal_rev"]),
+                    obs_step=int(p["obs_step"]),
+                    generation=int(p["generation"]),
                 ),
             ),
         )
@@ -291,17 +297,7 @@ class TestSys0LiveMotionHook(unittest.TestCase):
             return None
 
         # Pending D01 8.8cm shift caught at end of descent (reproduces real Astra canary!)
-        pending = [
-            PreemptReceipt(
-                accepted=True,
-                deferred_commit_lock=False,
-                action_taken="hot_swap",
-                preempt_latency_ms=0.14,
-                arm="single",
-                residual_goal=(0.620, 0.241, 0.020, 0.0, 0.0, 0.0),
-                reason="smooth_hotswap_chase:88.0mm",
-            )
-        ]
+        pending: List[PreemptReceipt] = []
 
         def consume_pending():
             return pending.pop(0) if pending else None
@@ -348,6 +344,23 @@ class TestSys0LiveMotionHook(unittest.TestCase):
         # 3. Pre-Close One-Shot Chase consumes pending D01 8.8cm hot_swap and grasps AT moved target (2-leg)!
         pos[:] = [0.596, 0.159, 0.020]
         goto_calls.clear()
+        ep_u, _, g_r, anc_i, goal_r, _ = hook.get_binding_tuple("single")
+        pending.append(
+            PreemptReceipt(
+                accepted=True,
+                deferred_commit_lock=False,
+                action_taken="hot_swap",
+                preempt_latency_ms=0.14,
+                arm="single",
+                residual_goal=(0.620, 0.241, 0.020, 0.0, 0.0, 0.0),
+                reason="smooth_hotswap_chase:88.0mm",
+                episode_uid=ep_u,
+                grasp_rev=g_r,
+                anchor_id=anc_i,
+                goal_rev=goal_r,
+                obs_step=50,
+            )
+        )
         g = w("gripper", ("close",), {})
         self.assertEqual(hook.stats["pre_commit_chase_swaps"], 1)
         # 2-leg smooth chase: (0.620, 0.241, 0.070) -> (0.620, 0.241, 0.020)
@@ -1334,6 +1347,24 @@ class TestSys0LiveMotionHook(unittest.TestCase):
             consume_pending_receipt_fn=consume_rc,
         )
         w_on = hook_on.wrap_dispatch(raw_dispatch, threading.RLock())
+        pending_rc.clear()
+        ep_on, _, gr_on, anc_on, gl_on, _ = hook_on.get_binding_tuple("single")
+        pending_rc.append(
+            PreemptReceipt(
+                accepted=True,
+                deferred_commit_lock=False,
+                action_taken="hot_swap",
+                preempt_latency_ms=0.05,
+                arm="single",
+                residual_goal=(0.56, 0.04, 0.14, math.pi, 0.0, 0.0),
+                reason="receptacle_moved",
+                episode_uid=ep_on,
+                grasp_rev=gr_on,
+                anchor_id=anc_on,
+                goal_rev=gl_on,
+                obs_step=10,
+            )
+        )
         open_calls[0] = 0
         g_hot_ref = w_on("gripper", ("open",), {})
         self.assertEqual(len(moved_pts), 0)  # ZERO blind shift-and-drop!
@@ -1350,6 +1381,7 @@ class TestSys0LiveMotionHook(unittest.TestCase):
 
         # 3. abort_replan on Pre-Open refuses ONCE (holding=True, steps=0) and obeys explicit retry within 3.5cm!
         open_calls[0] = 0
+        ep_on, _, gr_on, anc_on, gl_on, _ = hook_on.get_binding_tuple("single")
         pending_rc.append(
             PreemptReceipt(
                 accepted=True,
@@ -1359,6 +1391,11 @@ class TestSys0LiveMotionHook(unittest.TestCase):
                 arm="single",
                 residual_goal=(0.72, 0.15, 0.14, math.pi, 0.0, 0.0),
                 reason="large_receptacle_shift",
+                episode_uid=ep_on,
+                grasp_rev=gr_on,
+                anchor_id=anc_on,
+                goal_rev=gl_on,
+                obs_step=20,
             )
         )
         g_ref = w_on("gripper", ("open",), {})
@@ -1376,6 +1413,11 @@ class TestSys0LiveMotionHook(unittest.TestCase):
                 arm="single",
                 residual_goal=(0.72, 0.15, 0.14, math.pi, 0.0, 0.0),
                 reason="large_receptacle_shift",
+                episode_uid=ep_on,
+                grasp_rev=gr_on,
+                anchor_id=anc_on,
+                goal_rev=gl_on,
+                obs_step=20,
             )
         )
         w_on("gripper", ("open",), {})
@@ -1402,12 +1444,16 @@ class TestSys0LiveMotionHook(unittest.TestCase):
             step: int = 40
             steps_left: int = 260
 
+        sim_step = [40]
+
         def raw_dispatch(name: str, args: tuple, kwargs: dict) -> Any:
             if name == "state":
-                return _MeasuredState(at=(0.50, 0.00, 0.08))
+                return _MeasuredState(at=(0.50, 0.00, 0.08), step=sim_step[0])
             if name == "goto":
                 if block_leg1[0]:
+                    sim_step[0] += 12
                     return _MockMove(at=(0.51, 0.00, 0.10), steps=12, reached=False, blocked=True)
+                sim_step[0] += 7
                 return _MockMove(at=args[0], steps=7, reached=True)
             if name == "gripper":
                 close_calls[0] += 1
@@ -1428,19 +1474,20 @@ class TestSys0LiveMotionHook(unittest.TestCase):
         snap = eng.dual_arm.get_channel("single").shared_state.snapshot()
         self.assertAlmostEqual(float(snap.target_tcp[0]), 0.50, places=3)
 
-        # 2. P0-2 C: Cross-episode, cross-arm, cross-grasp, cross-anchor, cross-goal receipts ALL dropped!
+        # 2. P0-2 C: Cross-episode, cross-arm, cross-grasp, cross-anchor, cross-goal, stale-step receipts ALL dropped!
         hook.set_active_anchor("single", "target_B")
         for bad_rc in (
-            PreemptReceipt(True, False, "abort_replan", 0.05, "single", episode_uid="wrong_ep"),
-            PreemptReceipt(True, False, "abort_replan", 0.05, "left", episode_uid=ep_uid),
-            PreemptReceipt(True, False, "abort_replan", 0.05, "single", episode_uid=ep_uid, grasp_rev=g_rev + 1),
-            PreemptReceipt(True, False, "abort_replan", 0.05, "single", episode_uid=ep_uid, goal_rev=goal_rev - 1),
-            PreemptReceipt(True, False, "abort_replan", 0.05, "single", episode_uid=ep_uid, anchor_id="target_A"),
+            PreemptReceipt(True, False, "abort_replan", 0.05, "single", episode_uid="wrong_ep", grasp_rev=g_rev, goal_rev=goal_rev, anchor_id="target_B", obs_step=47),
+            PreemptReceipt(True, False, "abort_replan", 0.05, "left", episode_uid=ep_uid, grasp_rev=g_rev, goal_rev=goal_rev, anchor_id="target_B", obs_step=47),
+            PreemptReceipt(True, False, "abort_replan", 0.05, "single", episode_uid=ep_uid, grasp_rev=g_rev + 1, goal_rev=goal_rev, anchor_id="target_B", obs_step=47),
+            PreemptReceipt(True, False, "abort_replan", 0.05, "single", episode_uid=ep_uid, grasp_rev=g_rev, goal_rev=goal_rev - 1, anchor_id="target_B", obs_step=47),
+            PreemptReceipt(True, False, "abort_replan", 0.05, "single", episode_uid=ep_uid, grasp_rev=g_rev, goal_rev=goal_rev, anchor_id="target_A", obs_step=47),
+            PreemptReceipt(True, False, "abort_replan", 0.05, "single", episode_uid=ep_uid, grasp_rev=g_rev, goal_rev=goal_rev, anchor_id="target_B", obs_step=40),
         ):
-            self.assertFalse(hook._is_receipt_valid_for_binding(bad_rc, arm="single", cur_sim_step=40))
-        self.assertEqual(hook.stats["stale_binding_receipts_dropped"], 5)
+            self.assertFalse(hook._is_receipt_valid_for_binding(bad_rc, arm="single", cur_sim_step=47))
+        self.assertEqual(hook.stats["stale_binding_receipts_dropped"], 6)
 
-        # Matching binding tuple is ACCEPTED!
+        # Matching binding tuple at post-move obs_step=47 is ACCEPTED!
         good_rc = PreemptReceipt(
             True,
             False,
@@ -1452,14 +1499,14 @@ class TestSys0LiveMotionHook(unittest.TestCase):
             grasp_rev=g_rev,
             anchor_id="target_B",
             goal_rev=goal_rev,
-            obs_step=40,
+            obs_step=47,
         )
-        self.assertTrue(hook._is_receipt_valid_for_binding(good_rc, arm="single", cur_sim_step=40))
+        self.assertTrue(hook._is_receipt_valid_for_binding(good_rc, arm="single", cur_sim_step=47))
 
-        # 3. P0-2 A: If mid-motion hot_swap already applied for this goal_rev, pre-commit MUST NOT double-apply!
-        hook._applied_midmotion_goal_rev_by_arm["single"] = goal_rev
-        self.assertFalse(hook._is_receipt_valid_for_binding(good_rc, arm="single", cur_sim_step=40))
-        hook._applied_midmotion_goal_rev_by_arm.clear()
+        # 3. P0-2 A / P0-3 #3: If mid-motion hot_swap already applied same shift for this goal_rev, MUST NOT double-apply!
+        hook._applied_midmotion_shift_by_arm["single"] = (goal_rev, 47, (0.56, 0.02))
+        self.assertFalse(hook._is_receipt_valid_for_binding(good_rc, arm="single", cur_sim_step=47))
+        hook._applied_midmotion_shift_by_arm.clear()
 
         # 4. P0-3: Blocked chase leg MUST NOT fall through to blind gripper("close"), AND preserves 12 steps + live width!
         block_leg1[0] = True
@@ -1489,11 +1536,226 @@ class TestSys0LiveMotionHook(unittest.TestCase):
                 grasp_rev=g_rev2,
                 anchor_id="target_B",
                 goal_rev=goal_rev2,
+                obs_step=sim_step[0],
             )
         )
         g_oor = w("gripper", ("close",), {})
         self.assertEqual(close_calls[0], 0)
         self.assertTrue(any("chase_out_of_radius" in n for n in g_oor.notes))
+
+    def test_wave9_codex2_p0a_live_carry_drop_detection(self) -> None:
+        """Codex #2 P0-A: upstream Move.notes slip detection (NO .dropped attr) + proprio drop + no false abort on grip='open'."""
+        eng = build_liberopro2_panda_sys0_engine()
+
+        @dataclass
+        class _UpstreamMoveNoDroppedAttr:
+            at: Tuple[float, float, float]
+            steps: int = 14
+            reached: bool = True
+            blocked: bool = False
+            notes: List[str] = field(default_factory=list)
+
+        holding_st = [True]
+        step_st = [100]
+        next_notes: List[List[str]] = [[]]
+        drop_on_move = [False]
+        seg_calls = [0]
+
+        def raw_dispatch(name: str, args: tuple, kwargs: dict) -> Any:
+            if name == "state":
+                return _MockState(at=(0.50, 0.00, 0.12), holding=holding_st[0], step=step_st[0])
+            if name == "goto":
+                seg_calls[0] += 1
+                step_st[0] += 14
+                if drop_on_move[0]:
+                    holding_st[0] = False
+                if kwargs.get("grip") in ("open", "opened") or (
+                    isinstance(kwargs.get("grip"), (int, float)) and float(kwargs["grip"]) > 0.05
+                ):
+                    holding_st[0] = False
+                mv_notes = list(next_notes[0])
+                next_notes[0] = []
+                return _UpstreamMoveNoDroppedAttr(at=args[0], steps=14, notes=mv_notes)
+            return None
+
+        hook = Sys0LiveMotionHook(eng, config=LiveMotionHookConfig(benchmark="liberopro2"))
+        w = hook.wrap_dispatch(raw_dispatch, threading.RLock())
+
+        # 1. Exact upstream HexaShell `armhost.py` slip note with NO `.dropped` attr!
+        _, _, gr0, _, _, _ = hook.get_binding_tuple("single")
+        next_notes[0] = ["the fingers closed fully: what they held slipped out - look where it went"]
+        drop_on_move[0] = True
+        mv1 = w("goto", ((0.55, 0.10, 0.14),), {})
+        self.assertFalse(hasattr(mv1, "dropped"))
+        self.assertEqual(hook.stats["rekep_invariant_aborts"], 1)
+        self.assertEqual(hook.consume_cell_abort_reason(), "rekep_drop_invariant:single")
+        self.assertFalse(eng.dual_arm.get_channel("single").is_holding)
+        _, _, gr1, _, _, _ = hook.get_binding_tuple("single")
+        self.assertEqual(gr1, gr0 + 1)
+        self.assertTrue(any("[sys0_invariant_abort]" in n for n in mv1.notes))
+
+        # 2. Pure proprioceptive drop (`holding: True -> False`) WITHOUT slip note!
+        holding_st[0] = True
+        drop_on_move[0] = True
+        next_notes[0] = []
+        mv2 = w("goto", ((0.58, 0.12, 0.14),), {})
+        self.assertEqual(hook.stats["rekep_invariant_aborts"], 2)
+        self.assertEqual(hook.consume_cell_abort_reason(), "rekep_drop_invariant:single")
+        self.assertFalse(eng.dual_arm.get_channel("single").is_holding)
+        self.assertTrue(any("[sys0_invariant_abort]" in n for n in mv2.notes))
+
+        # 3. Intentional release via `goto(..., grip="opened")` MUST NOT false-abort, AND bumps grasp_rev!
+        holding_st[0] = True
+        drop_on_move[0] = False
+        _, _, gr_before_rel, _, _, _ = hook.get_binding_tuple("single")
+        mv3 = w("goto", ((0.60, 0.12, 0.08),), {"grip": "opened"})
+        self.assertEqual(hook.stats["rekep_invariant_aborts"], 2)
+        self.assertIsNone(hook.consume_cell_abort_reason())
+        _, _, gr_after_rel, _, _, _ = hook.get_binding_tuple("single")
+        self.assertEqual(gr_after_rel, gr_before_rel + 1)
+        self.assertFalse(any("[sys0_invariant_abort]" in n for n in mv3.notes))
+
+        # 4. Segmented goto breaks immediately on segment 1 slip without executing segment 2!
+        hook_seg = Sys0LiveMotionHook(
+            eng,
+            config=LiveMotionHookConfig(benchmark="liberopro2", enable_segmented_preempt=True),
+            on_rgb_frame_cb=lambda _p: (None, None),
+        )
+        w_seg = hook_seg.wrap_dispatch(raw_dispatch, threading.RLock())
+        holding_st[0] = True
+        drop_on_move[0] = True
+        seg_calls[0] = 0
+        next_notes[0] = ["the fingers closed in to where they were set: what they held slipped out - look where it went"]
+        w_seg("goto", ((0.85, 0.00, 0.12),), {})
+        self.assertEqual(seg_calls[0], 1)  # Aborted before segment 2!
+        self.assertEqual(hook_seg.stats["rekep_invariant_aborts"], 1)
+        self.assertEqual(hook_seg.consume_cell_abort_reason(), "rekep_drop_invariant:single")
+
+    def test_wave9_codex2_p02_p03_e2e_provenance_stop_and_fresh_shift(self) -> None:
+        """Codex #2 P0-2 & P0-3: E2E PreemptSignal->PreemptReceipt provenance, fail-closed, HexaShell Stop, anchor key & fresh shift."""
+        from robodive_v2.sys0 import PreemptSignal
+
+        eng = build_liberopro2_panda_sys0_engine()
+        sim_step = [150]
+        raise_stop = [False]
+        open_calls = [0]
+
+        class Stop(Exception):
+            pass
+
+        def raw_dispatch(name: str, args: tuple, kwargs: dict) -> Any:
+            if raise_stop[0]:
+                raise Stop("episode ended")
+            if name == "state":
+                return _MockState(at=(0.50, 0.00, 0.12), holding=True, step=sim_step[0])
+            if name == "image":
+                return np.zeros((16, 16, 3), dtype=np.uint8)
+            if name == "goto":
+                sim_step[0] += 25
+                return _MockMove(at=args[0], steps=25, reached=True)
+            if name == "gripper":
+                open_calls[0] += 1
+                return _MockGrip(holding=False)
+            return None
+
+        def e2e_rgb_cb(payload: Dict[str, Any]):
+            sig = PreemptSignal.from_any(
+                {
+                    "signal_type": "target_moved",
+                    "arm": payload["arm"],
+                    "frame_id": payload["frame_id"],
+                    "generation": payload["generation"],
+                    "displacement_m": 0.06,
+                    "new_target_xyz": (0.56, 0.02, 0.12),
+                    "confidence": 0.95,
+                    "episode_uid": payload["episode_uid"],
+                    "grasp_rev": payload["grasp_rev"],
+                    "anchor_id": payload["anchor_id"],
+                    "goal_rev": payload["goal_rev"],
+                    "obs_step": payload["obs_step"],
+                }
+            )
+            rc = eng.request_preempt(sig)
+            return sig, rc
+
+        hook = Sys0LiveMotionHook(
+            eng,
+            config=LiveMotionHookConfig(benchmark="liberopro2", enable_pre_open_chase=True),
+            on_rgb_frame_cb=e2e_rgb_cb,
+        )
+        hook.on_generation_change(3)
+        hook.set_active_anchor("single", "bowl_1")
+        w = hook.wrap_dispatch(raw_dispatch, threading.RLock())
+
+        # 1. Ordinary goto at step=150 taking 25 steps sets TRUE absolute end step = 175 (NOT bare 25!)
+        w("goto", ((0.50, 0.00, 0.12),), {})
+        self.assertEqual(hook._last_motion_end_step_by_arm["single"], 175)
+
+        # 2. Production E2E: _poll_pure_rgb_monitor -> PreemptSignal -> MidMotionPreemptEngine -> PreemptReceipt!
+        #    Must populate ALL 7 provenance fields and pass fail-closed binding validation!
+        rc_e2e = hook._poll_pure_rgb_monitor(raw_dispatch, threading.RLock(), arm="single")
+        self.assertIsNotNone(rc_e2e)
+        ep_u, _, gr_u, anc_u, gl_u, _ = hook.get_binding_tuple("single")
+        self.assertEqual(rc_e2e.episode_uid, ep_u)
+        self.assertEqual(rc_e2e.arm, "single")
+        self.assertEqual(rc_e2e.grasp_rev, gr_u)
+        self.assertEqual(rc_e2e.anchor_id, "bowl_1")
+        self.assertEqual(rc_e2e.goal_rev, gl_u)
+        self.assertEqual(rc_e2e.obs_step, 175)
+        self.assertEqual(rc_e2e.generation, 3)
+        self.assertTrue(hook._is_receipt_valid_for_binding(rc_e2e, arm="single", cur_sim_step=175))
+
+        # Fail-closed: bare/unpopulated receipts (missing episode_uid or obs_step=-1 or stale obs_step=160) REJECTED!
+        self.assertFalse(
+            hook._is_receipt_valid_for_binding(
+                PreemptReceipt(True, False, "hot_swap", 0.05, "single"),
+                arm="single",
+                cur_sim_step=175,
+            )
+        )
+        self.assertFalse(
+            hook._is_receipt_valid_for_binding(
+                PreemptReceipt(
+                    True, False, "hot_swap", 0.05, "single",
+                    episode_uid=ep_u, grasp_rev=gr_u, anchor_id="bowl_1", goal_rev=gl_u, obs_step=160, generation=3,
+                ),
+                arm="single",
+                cur_sim_step=175,
+            )
+        )
+
+        # 3. P0-3 #3: Mid-motion hot_swap blocks identical shift, but ALLOWS genuinely NEW shift at newer obs_step!
+        hook._applied_midmotion_shift_by_arm["single"] = (gl_u, 175, (0.56, 0.02))
+        self.assertFalse(hook._is_receipt_valid_for_binding(rc_e2e, arm="single", cur_sim_step=175))
+        fresh_rc = PreemptReceipt(
+            True, False, "hot_swap", 0.05, "single",
+            residual_goal=(0.62, 0.06, 0.12, math.pi, 0.0, 0.0),
+            episode_uid=ep_u, grasp_rev=gr_u, anchor_id="bowl_1", goal_rev=gl_u, obs_step=182, generation=3,
+        )
+        self.assertTrue(hook._is_receipt_valid_for_binding(fresh_rc, arm="single", cur_sim_step=182))
+        hook._applied_midmotion_shift_by_arm.clear()
+
+        # 4. P0-3 #1 & #4: gripper("opened") recognized as open; changing anchor_id invalidates retry suppression!
+        g_ref1 = w("gripper", ("opened",), {})
+        self.assertEqual(open_calls[0], 0)
+        self.assertTrue(g_ref1.holding)
+        # Switch anchor_id to a different receptacle at same XY -> MUST NOT suppress refusal!
+        hook.set_active_anchor("single", "plate_2")
+        g_ref2 = w("gripper", ("opened",), {})
+        self.assertEqual(open_calls[0], 0)
+        self.assertTrue(g_ref2.holding)
+        # Retry with SAME anchor_id="plate_2" -> obeys immediately!
+        w("gripper", ("opened",), {})
+        self.assertEqual(open_calls[0], 1)
+
+        # 5. P0-3 #4: HexaShell `Stop` exception MUST propagate immediately (never swallowed)!
+        raise_stop[0] = True
+        with self.assertRaises(Stop):
+            w("goto", ((0.52, 0.00, 0.12),), {})
+        with self.assertRaises(Stop):
+            w("gripper", ("close",), {})
+        with self.assertRaises(Stop):
+            hook._poll_pure_rgb_monitor(raw_dispatch, threading.RLock(), arm="single")
 
 
 if __name__ == "__main__":

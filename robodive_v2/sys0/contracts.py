@@ -213,6 +213,11 @@ class PreemptSignal:
     obstacle_provenance: str = "pure_rgb_triangulation"
     confidence: float = 1.0
     event_id: str = ""
+    # Codex P0-2 provenance binding fields (immutable at observation time):
+    episode_uid: str = ""
+    grasp_rev: int = -1
+    goal_rev: int = -1
+    obs_step: int = -1
 
     @classmethod
     def from_any(cls, obj: Any) -> "PreemptSignal":
@@ -291,6 +296,10 @@ class PreemptSignal:
             obstacle_provenance=str(get("obstacle_provenance", "pure_rgb_triangulation") or ""),
             confidence=float(get("confidence", 1.0)),
             event_id=str(get("event_id", "") or ""),
+            episode_uid=str(get("episode_uid", "") or ""),
+            grasp_rev=int(get("grasp_rev", -1) if get("grasp_rev", None) is not None else -1),
+            goal_rev=int(get("goal_rev", -1) if get("goal_rev", None) is not None else -1),
+            obs_step=int(get("obs_step", -1) if get("obs_step", None) is not None else -1),
         )
 
 
@@ -313,6 +322,7 @@ class PreemptReceipt:
     anchor_id: str = ""
     goal_rev: int = -1
     obs_step: int = -1
+    generation: int = 0
 
 
 @dataclass(frozen=True)
