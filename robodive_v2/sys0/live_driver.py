@@ -166,7 +166,9 @@ class Sys0LiveMotionHook:
             "pre_commit_chase_swaps": 0,
             "pre_commit_intercepts": 0,
             "d17_backoffs": 0,
+            "both_calls": 0,
             "k4_recoveries": 0,
+            "k4_sequential_fallbacks": 0,
             "corridor_guard_notes": 0,
             "loaded_lift_soft_ramps": 0,
         }
@@ -228,9 +230,23 @@ class Sys0LiveMotionHook:
                 return int(val)
         return 0
 
+    @staticmethod
+    def _extract_joints(state_obj: Any, arm: str) -> Optional[np.ndarray]:
+        if state_obj is None:
+            return None
+        sub = getattr(state_obj, arm, None) if arm in ("left", "right") else None
+        target = sub if sub is not None else state_obj
+        j = getattr(target, "joints", None)
+        if j is not None and len(j) > 0:
+            arr = np.asarray(j, dtype=np.float64)
+            if np.all(np.isfinite(arr)):
+                return arr
+        return None
+
     def _sync_engine_state(self, state_obj: Any, arm: str) -> Optional[Tuple[float, float, float]]:
         at = self._extract_arm_at(state_obj, arm)
         hold = self._extract_holding(state_obj, arm)
+        joints = self._extract_joints(state_obj, arm)
         if arm in self.engine.dual_arm.channels:
             ch = self.engine.dual_arm.channels[arm]
             if at is not None:
@@ -238,6 +254,21 @@ class Sys0LiveMotionHook:
                 ch.actual_tcp = (at[0], at[1], at[2], float(prev_rpy[0]), float(prev_rpy[1]), float(prev_rpy[2]))
             if hold is not None:
                 ch.is_holding = hold
+            if joints is not None and arm in self.engine.q_by_arm and joints.shape == self.engine.q_by_arm[arm].shape:
+                self.engine.q_by_arm[arm] = joints.copy()
+                kin = self.engine.kin_by_arm.get(arm)
+                if kin is not None:
+                    fk_p, fk_R = kin.fk_tcp(self.engine.q_by_arm[arm])
+                    fk_rpy = mat_to_euler_xyz(fk_R)
+                    px, py, pz = at if at is not None else (float(fk_p[0]), float(fk_p[1]), float(fk_p[2]))
+                    ch.actual_tcp = (
+                        float(px),
+                        float(py),
+                        float(pz),
+                        float(fk_rpy[0]),
+                        float(fk_rpy[1]),
+                        float(fk_rpy[2]),
+                    )
         return at
 
     def _poll_pure_rgb_monitor(
@@ -716,6 +747,53 @@ class Sys0LiveMotionHook:
                         )
         return res
 
+    @staticmethod
+    def _resolve_both_target_xyz(
+        spec: Mapping[str, Any],
+        cur_at: Optional[Tuple[float, float, float]],
+    ) -> Optional[Tuple[float, float, float]]:
+        xyz = spec.get("xyz")
+        by = spec.get("by")
+        if xyz is not None and len(xyz) >= 3:
+            px, py, pz = float(xyz[0]), float(xyz[1]), float(xyz[2])
+        elif cur_at is not None:
+            px, py, pz = float(cur_at[0]), float(cur_at[1]), float(cur_at[2])
+        else:
+            return None
+        if by is not None and len(by) >= 3:
+            px += float(by[0])
+            py += float(by[1])
+            pz += float(by[2])
+        if not (math.isfinite(px) and math.isfinite(py) and math.isfinite(pz)):
+            return None
+        return (px, py, pz)
+
+    @staticmethod
+    def _run_arm_spec_sequential(
+        raw_dispatch: Callable[[str, tuple, dict], Any],
+        dispatch_lock: Any,
+        arm: str,
+        spec: Mapping[str, Any],
+    ) -> Any:
+        if set(spec.keys()) == {"grip"}:
+            with dispatch_lock:
+                return raw_dispatch("gripper", (arm, spec["grip"]), {})
+        kw = dict(spec)
+        xyz = kw.pop("xyz", None)
+        args = (arm, xyz) if xyz is not None else (arm,)
+        with dispatch_lock:
+            return raw_dispatch("goto", args, kw)
+
+    @staticmethod
+    def _make_both_result(left_res: Any, right_res: Any) -> Any:
+        steps = int(getattr(left_res, "steps", 0) or 0) + int(getattr(right_res, "steps", 0) or 0)
+        steps_left = getattr(right_res, "steps_left", None)
+        if steps_left is None:
+            steps_left = getattr(left_res, "steps_left", None)
+        from hexashell.robot.results import Both as RobotBoth
+
+        return RobotBoth(left=left_res, right=right_res, steps=steps, steps_left=steps_left)
+
     def _dispatch_both(
         self,
         raw_dispatch: Callable[[str, tuple, dict], Any],
@@ -723,7 +801,8 @@ class Sys0LiveMotionHook:
         args: tuple,
         kwargs: dict,
     ) -> Any:
-        """RoboDojo `both()` with K=4 collision-free homotopy recovery on inter-arm clash."""
+        """RoboDojo `both()` with live-joint K=4 homotopy recovery & safe sequential fallback."""
+        self.stats["both_calls"] += 1
         try:
             with dispatch_lock:
                 return raw_dispatch("both", args, kwargs)
@@ -732,39 +811,93 @@ class Sys0LiveMotionHook:
             is_arm_clash = ("come within" in msg or "each other" in msg)
             if not (self.cfg.enable_bimanual_k4_recovery and is_arm_clash):
                 raise
-            left_spec = kwargs.get("left")
-            right_spec = kwargs.get("right")
+            left_spec = kwargs.get("left") if "left" in kwargs else (args[0] if len(args) >= 1 else None)
+            right_spec = kwargs.get("right") if "right" in kwargs else (args[1] if len(args) >= 2 else None)
             if not (isinstance(left_spec, Mapping) and isinstance(right_spec, Mapping)):
                 raise
-            if "left" not in self.engine.kin_by_arm or "right" not in self.engine.kin_by_arm:
-                raise
-            l_xyz = left_spec.get("xyz")
-            r_xyz = right_spec.get("xyz")
-            if l_xyz is None or r_xyz is None:
-                raise
-            # Compute K=4 collision-free homotopy waypoints and execute as 2-leg safe move
-            l_rpy = self.engine.dual_arm.get_channel("left").actual_tcp[3:6]
-            r_rpy = self.engine.dual_arm.get_channel("right").actual_tcp[3:6]
-            k4 = self.engine.both(
-                (float(l_xyz[0]), float(l_xyz[1]), float(l_xyz[2]), *l_rpy),
-                (float(r_xyz[0]), float(r_xyz[1]), float(r_xyz[2]), *r_rpy),
-            )
-            if not (k4.ok and k4.left_plan and k4.right_plan and k4.left_plan.joint_waypoints and k4.right_plan.joint_waypoints):
-                raise
-            mid_ql = k4.left_plan.joint_waypoints[len(k4.left_plan.joint_waypoints) // 2]
-            mid_qr = k4.right_plan.joint_waypoints[len(k4.right_plan.joint_waypoints) // 2]
-            mid_pl, _ = self.engine.kin_by_arm["left"].fk_tcp(mid_ql)
-            mid_pr, _ = self.engine.kin_by_arm["right"].fk_tcp(mid_qr)
-            via_l = dict(left_spec)
-            via_r = dict(right_spec)
-            via_l["xyz"] = (float(mid_pl[0]), float(mid_pl[1]), float(mid_pl[2]))
-            via_r["xyz"] = (float(mid_pr[0]), float(mid_pr[1]), float(mid_pr[2]))
-            via_l.pop("by", None)
-            via_r.pop("by", None)
-            self.stats["k4_recoveries"] += 1
-            with dispatch_lock:
-                raw_dispatch("both", (), {"left": via_l, "right": via_r, "together": bool(kwargs.get("together", True))})
-                return raw_dispatch("both", args, kwargs)
+
+            # Sync live arm TCP + joint angles before planning K=4 collision-free homotopy
+            l_cur: Optional[Tuple[float, float, float]] = None
+            r_cur: Optional[Tuple[float, float, float]] = None
+            try:
+                with dispatch_lock:
+                    st_now = raw_dispatch("state", (), {})
+                l_cur = self._sync_engine_state(st_now, "left")
+                r_cur = self._sync_engine_state(st_now, "right")
+            except Exception:
+                pass
+
+            l_xyz = self._resolve_both_target_xyz(left_spec, l_cur)
+            r_xyz = self._resolve_both_target_xyz(right_spec, r_cur)
+            if (
+                l_xyz is not None
+                and r_xyz is not None
+                and "left" in self.engine.kin_by_arm
+                and "right" in self.engine.kin_by_arm
+            ):
+                l_rpy = self.engine.dual_arm.get_channel("left").actual_tcp[3:6]
+                r_rpy = self.engine.dual_arm.get_channel("right").actual_tcp[3:6]
+                k4 = self.engine.both(
+                    (l_xyz[0], l_xyz[1], l_xyz[2], float(l_rpy[0]), float(l_rpy[1]), float(l_rpy[2])),
+                    (r_xyz[0], r_xyz[1], r_xyz[2], float(r_rpy[0]), float(r_rpy[1]), float(r_rpy[2])),
+                )
+                if (
+                    k4.ok
+                    and k4.left_plan
+                    and k4.right_plan
+                    and k4.left_plan.joint_waypoints
+                    and k4.right_plan.joint_waypoints
+                ):
+                    mid_ql = k4.left_plan.joint_waypoints[len(k4.left_plan.joint_waypoints) // 2]
+                    mid_qr = k4.right_plan.joint_waypoints[len(k4.right_plan.joint_waypoints) // 2]
+                    mid_pl, _ = self.engine.kin_by_arm["left"].fk_tcp(mid_ql)
+                    mid_pr, _ = self.engine.kin_by_arm["right"].fk_tcp(mid_qr)
+                    via_l = dict(left_spec)
+                    via_r = dict(right_spec)
+                    via_l["xyz"] = (float(mid_pl[0]), float(mid_pl[1]), float(mid_pl[2]))
+                    via_r["xyz"] = (float(mid_pr[0]), float(mid_pr[1]), float(mid_pr[2]))
+                    via_l.pop("by", None)
+                    via_r.pop("by", None)
+                    # Never fire grip open/close prematurely at the midpoint waypoint!
+                    via_l.pop("grip", None)
+                    via_r.pop("grip", None)
+                    final_l = dict(left_spec)
+                    final_r = dict(right_spec)
+                    final_l["xyz"] = l_xyz
+                    final_r["xyz"] = r_xyz
+                    final_l.pop("by", None)
+                    final_r.pop("by", None)
+                    try:
+                        with dispatch_lock:
+                            raw_dispatch(
+                                "both",
+                                (),
+                                {"left": via_l, "right": via_r, "together": bool(kwargs.get("together", True))},
+                            )
+                            res = raw_dispatch(
+                                "both",
+                                (),
+                                {"left": final_l, "right": final_r, "together": bool(kwargs.get("together", False))},
+                            )
+                        self.stats["k4_recoveries"] += 1
+                        return res
+                    except Exception:
+                        pass
+
+            # Fail-safe sequential fallback if K=4 2-leg still clashes (e.g. target endpoints <8cm apart).
+            # Use absolute resolved xyz specs when available so `by=` is never double-applied after a via leg.
+            fb_left = dict(left_spec)
+            fb_right = dict(right_spec)
+            if l_xyz is not None and "xyz" not in fb_left:
+                fb_left["xyz"] = l_xyz
+                fb_left.pop("by", None)
+            if r_xyz is not None and "xyz" not in fb_right:
+                fb_right["xyz"] = r_xyz
+                fb_right.pop("by", None)
+            res_l = self._run_arm_spec_sequential(raw_dispatch, dispatch_lock, "left", fb_left)
+            res_r = self._run_arm_spec_sequential(raw_dispatch, dispatch_lock, "right", fb_right)
+            self.stats["k4_sequential_fallbacks"] += 1
+            return self._make_both_result(res_l, res_r)
 
     def wrap_dispatch(
         self,
