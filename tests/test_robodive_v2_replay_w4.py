@@ -749,10 +749,13 @@ def test_wave6b_adaptive_effort_router_and_dual_protocol_override() -> None:
     assert r_fixed.select_effort(EffortRoutingContext(turn_index=2, measured_thing_count=3)).effort == "high"
     assert r_fixed.select_effort(EffortRoutingContext(turn_index=2, is_k2_standby=True)).effort == "high"
 
-    # 3) adaptive_safe: K=2 always low; Turn 1 / unmeasured(<2) / all anomalies / urgency / verify_finish -> full ceiling
+    # 3) adaptive_safe: K=2 floors at medium on xhigh (ER-10 #364, no 3-tier cliff) and low on high;
+    # Turn 1 / unmeasured(<2) / all anomalies / urgency / verify_finish -> full ceiling
     r_safe = AdaptiveEffortRouter(mode="adaptive_safe", base_effort="xhigh", periodic_full_check_interval=3)
     assert r_safe.select_effort(EffortRoutingContext(turn_index=0, measured_thing_count=3)).effort == "xhigh"
-    assert r_safe.select_effort(EffortRoutingContext(turn_index=1, is_k2_standby=True)).effort == "low"
+    assert r_safe.select_effort(EffortRoutingContext(turn_index=1, is_k2_standby=True)).effort == "medium"
+    r_safe_h = AdaptiveEffortRouter(mode="adaptive_safe", base_effort="high", periodic_full_check_interval=3)
+    assert r_safe_h.select_effort(EffortRoutingContext(turn_index=1, is_k2_standby=True)).effort == "low"
     assert r_safe.select_effort(EffortRoutingContext(turn_index=1, measured_thing_count=1)).effort == "xhigh"
     assert r_safe.select_effort(EffortRoutingContext(turn_index=1, measured_thing_count=2, prev_had_error=True)).effort == "xhigh"
     assert r_safe.select_effort(EffortRoutingContext(turn_index=1, measured_thing_count=2, prev_disturbance=True)).effort == "xhigh"
@@ -886,8 +889,10 @@ def test_wave7_effort_v2_k2_gate_stuck_detector_and_gateway_hardening() -> None:
     ok_trip, _, why_trip = r_lp2.should_spawn_k2(10.0, holding_now=False, stream_done=True)
     assert not ok_trip and why_trip == "k2_skip_consecutive_rejects"
 
-    # RoboDojo xhigh enters monotonic CRUISE_DOWN(medium) cleanly & short-code breaker locks back to xhigh
+    # RoboDojo xhigh enters monotonic CRUISE_DOWN(medium) cleanly & K=2 floors at medium (no 3-tier low cliff!)
     r_rd = AdaptiveEffortRouter(mode="adaptive_v2_safe", base_effort="xhigh", latency_window=lw)
+    ok_rd_k2, rd_k2_e, _ = r_rd.should_spawn_k2(10.0, holding_now=False, stream_done=True)
+    assert ok_rd_k2 and rd_k2_e == "medium"
     r_rd.record_call("xhigh", latency_s=12.0)
     dec_rd1 = r_rd.select_effort(clean_ctx)
     assert dec_rd1.effort == "medium" and dec_rd1.reason == "enter_cruise_medium"

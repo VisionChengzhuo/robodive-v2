@@ -655,7 +655,11 @@ class RoboDiveV2Runtime:
                 enable_segmented_preempt=False,
                 enable_pre_commit_gate=(config.mode == "robodive_v2" and config.enable_sys0_midmotion_preempt),
                 enable_pre_commit_chase=(config.mode == "robodive_v2" and config.enable_sys0_midmotion_preempt),
-                enable_d17_grasp_backoff=(config.mode == "robodive_v2" and config.enable_sys0_midmotion_preempt),
+                enable_d17_grasp_backoff=(
+                    config.mode == "robodive_v2"
+                    and config.enable_sys0_midmotion_preempt
+                    and config.benchmark != "robodojo"
+                ),
                 enable_bimanual_k4_recovery=(config.mode == "robodive_v2" and config.enable_bimanual_k4_alignment),
             ),
             on_rgb_frame_cb=self._on_sys0_rgb_frame,

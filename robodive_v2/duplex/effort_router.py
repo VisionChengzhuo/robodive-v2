@@ -255,12 +255,19 @@ class AdaptiveEffortRouter:
         k2_eff: EffortLevel = (
             self.base_effort
             if self.mode == "fixed"
-            else clamp_effort_downward("low", ceiling=self.base_effort)
+            else (
+                # ER-10 (#364): never drop 3 tiers (`xhigh -> low`) on K=2; floor at `medium` so
+                # K=2 shares the exact same `medium` cache bucket as `CRUISE_DOWN` and avoids
+                # blind IK_HINT/BLK failures while still fitting inside 10-15s long motions!
+                clamp_effort_downward("medium", ceiling=self.base_effort)
+                if self.base_effort == "xhigh"
+                else clamp_effort_downward("low", ceiling=self.base_effort)
+            )
         )
         default_p50 = (
             (4.5 if self.base_effort == "high" else 10.0)
             if self.mode == "fixed"
-            else (2.8 if self.base_effort == "high" else 5.5)
+            else (2.8 if self.base_effort == "high" else 7.0)
         )
         est_cloud_p50 = self.lat_win.p50(k2_eff, default=default_p50)
         if float(est_remaining_motion_s) < est_cloud_p50 + self.k2_overlap_margin_s:
@@ -298,6 +305,11 @@ class AdaptiveEffortRouter:
             return EffortDecision(effort=self.base_effort, reason="fixed_mode", escalated=False)
 
         if ctx.is_k2_standby:
+            # ER-10 (#364): cap downward drop at `medium` when ceiling is `xhigh` (no 3-tier `xhigh->low` cliff;
+            # shares the `medium` prefix-cache slot with foreground `CRUISE_DOWN`).
+            if self.base_effort == "xhigh":
+                eff = clamp_effort_downward("medium", ceiling=self.base_effort)
+                return EffortDecision(effort=eff, reason="k2_speculative_medium", escalated=False)
             eff = clamp_effort_downward("low", ceiling=self.base_effort)
             return EffortDecision(effort=eff, reason="k2_speculative_low", escalated=False)
 

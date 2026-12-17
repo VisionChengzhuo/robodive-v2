@@ -1338,12 +1338,13 @@ class DuplexEpisodeRunner:
             return {}
 
         def _k2_blocked_by_code(code_txt: str) -> bool:
-            if not code_has_post_motion_barrier(code_txt):
-                return False
-            # Never chain >1 consecutive blind K=2 swap across `goto; look()` barriers:
-            # ensures Astra always inspects a fresh `look()` image at least every other turn!
+            # ER-10 (#364) hard invariant (MUST run BEFORE barrier check!): NEVER chain back-to-back
+            # blind K=2 swaps — even on non-barrier cells! After any K=2 swap, force at least one
+            # full foreground turn with fresh visual observation before launching K=2 again.
             if int(inflight_ctx.get("consecutive_k2_swaps", 0)) >= 1:
                 return True
+            if not code_has_post_motion_barrier(code_txt):
+                return False
             # Wave-3c Layer-0 Proprioceptive + Pure-RGB FrameValidityGate 0ms K=2 gate (#147/#148):
             # - Never launch optimistic K=2 on `C`-class cells (`measure`/`find` after motion)
             # - Never launch optimistic K=2 on `E-place` cells (`gripper('open')`; if episode didn't
@@ -1370,7 +1371,11 @@ class DuplexEpisodeRunner:
             return recorded < 2
 
         def _launch_k2_if_clear(name: str, args: tuple, kwargs: dict, pred_fk: Mapping[str, Any]) -> None:
-            if not self.cfg.enable_k2_double_buffer or ep.conv is None:
+            if (
+                not self.cfg.enable_k2_double_buffer
+                or ep.conv is None
+                or int(inflight_ctx.get("consecutive_k2_swaps", 0)) >= 1
+            ):
                 return
             code_txt = str(inflight_ctx.get("code") or "")
             if _k2_blocked_by_code(code_txt):
@@ -1593,7 +1598,11 @@ class DuplexEpisodeRunner:
             _launch_k2_if_clear("cell_start_motion", (), {"_est_duration_s": max(2.0, (travel_m / 0.14) if travel_m else 2.5)}, term_fk)
 
         def _on_async_cruise(name: str, args: tuple, kwargs: dict) -> None:
-            if not self.cfg.enable_k2_double_buffer or ep.conv is None:
+            if (
+                not self.cfg.enable_k2_double_buffer
+                or ep.conv is None
+                or int(inflight_ctx.get("consecutive_k2_swaps", 0)) >= 1
+            ):
                 return
             pred_fk = self._estimate_target_fk(name, args, kwargs)
             if not pred_fk:
@@ -2158,7 +2167,7 @@ class DuplexEpisodeRunner:
                         if outcome.stopped or ep.session.over:
                             text += "\n" + ep._over_text()
                         elif (
-                            interceptor.saw_motion_in_cell
+                            interceptor.motion_goto_count > 0
                             and not outcome.error
                             and self.live_sys1_hook is not None
                             and hasattr(self.live_sys1_hook, "check_single_step_no_effect")
@@ -2510,7 +2519,7 @@ class DuplexEpisodeRunner:
                         if outcome.stopped or ep.session.over:
                             text += "\n" + ep._over_text()
                         elif (
-                            interceptor.saw_motion_in_cell
+                            interceptor.motion_goto_count > 0
                             and not outcome.error
                             and self.live_sys1_hook is not None
                             and hasattr(self.live_sys1_hook, "check_single_step_no_effect")
