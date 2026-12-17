@@ -295,22 +295,42 @@ class TestSys0LiveMotionHook(unittest.TestCase):
         self.assertEqual(len(goto_calls), 1)
         self.assertEqual(hook_unarmed.stats["segmented_gotos"], 0)
 
-        # 3. Pre-Close One-Shot Chase consumes pending D01 8.8cm hot_swap and grasps AT moved target!
+        # 3. Pre-Close One-Shot Chase consumes pending D01 8.8cm hot_swap and grasps AT moved target (2-leg)!
         pos[:] = [0.596, 0.159, 0.020]
         goto_calls.clear()
         g = w("gripper", ("close",), {})
         self.assertEqual(hook.stats["pre_commit_chase_swaps"], 1)
-        # Lifted to z=0.070 -> shifted to (0.620, 0.241, 0.070) -> descended to (0.620, 0.241, 0.020)
-        self.assertEqual(len(goto_calls), 3)
+        # 2-leg smooth chase: (0.620, 0.241, 0.070) -> (0.620, 0.241, 0.020)
+        self.assertEqual(len(goto_calls), 2)
         self.assertAlmostEqual(goto_calls[0][2], 0.070, places=3)
-        self.assertAlmostEqual(goto_calls[2][0], 0.620, places=3)
-        self.assertAlmostEqual(goto_calls[2][1], 0.241, places=3)
-        self.assertAlmostEqual(goto_calls[2][2], 0.020, places=3)
+        self.assertAlmostEqual(goto_calls[1][0], 0.620, places=3)
+        self.assertAlmostEqual(goto_calls[1][1], 0.241, places=3)
+        self.assertAlmostEqual(goto_calls[1][2], 0.020, places=3)
         # Closed gripper directly on the moved target!
         self.assertEqual(len(grip_positions), 1)
         self.assertAlmostEqual(grip_positions[0][0], 0.620, places=3)
         self.assertAlmostEqual(grip_positions[0][1], 0.241, places=3)
         self.assertTrue(any("pre_commit_chase" in n for n in g.notes))
+
+        # 4. gripper("open") MUST NEVER execute pre_commit_chase even if a hot_swap receipt is pending!
+        pending.append(
+            PreemptReceipt(
+                accepted=True,
+                deferred_commit_lock=False,
+                action_taken="hot_swap",
+                preempt_latency_ms=0.12,
+                arm="single",
+                residual_goal=(0.671, 0.181, 0.052, 0.0, 0.0, 0.0),
+                reason="false_plate_rim_shift:54.0mm",
+            )
+        )
+        pos[:] = [0.715, 0.151, 0.052]
+        goto_calls.clear()
+        g_open = w("gripper", ("open",), {})
+        self.assertEqual(len(goto_calls), 0)
+        self.assertEqual(hook.stats["pre_commit_chase_swaps"], 1)
+        self.assertAlmostEqual(grip_positions[-1][0], 0.715, places=3)
+        self.assertFalse(any("pre_commit_chase" in n for n in g_open.notes))
 
     def test_wave3_t4j_corridor_guard_and_t5o_loaded_lift_soft_breakaway(self) -> None:
         eng = build_liberopro2_panda_sys0_engine()

@@ -593,6 +593,7 @@ class Sys0LiveMotionHook:
 
         if (
             self.cfg.enable_pre_commit_gate
+            and is_close
             and (not skip_gate_retry)
             and (self._consume_pending_receipt_fn is not None or self._on_rgb_frame_cb is not None)
         ):
@@ -630,13 +631,7 @@ class Sys0LiveMotionHook:
                                 and self.cfg.chase_min_disp_m <= pdist <= self.cfg.chase_max_disp_m
                             ):
                                 z_clear = cz + float(self.cfg.chase_clearance_lift_m)
-                                self._call_goto_segment(
-                                    raw_dispatch,
-                                    dispatch_lock,
-                                    arm=arm,
-                                    seg_xyz=(cx, cy, z_clear),
-                                    base_kwargs={},
-                                )
+                                # 2-leg smooth chase (diagonal lift-shift -> vertical descend) saves ~12 steps vs 3-leg!
                                 self._call_goto_segment(
                                     raw_dispatch,
                                     dispatch_lock,
