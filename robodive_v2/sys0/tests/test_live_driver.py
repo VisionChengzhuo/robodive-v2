@@ -853,7 +853,11 @@ class TestSys0LiveMotionHook(unittest.TestCase):
 
         hook = Sys0LiveMotionHook(
             eng,
-            config=LiveMotionHookConfig(benchmark="liberopro2", enable_segmented_preempt=False),
+            config=LiveMotionHookConfig(
+                benchmark="liberopro2",
+                enable_segmented_preempt=False,
+                enable_low_wrist_reorient_clearance=True,
+            ),
             on_rgb_frame_cb=lambda payload: (None, None),
             is_dynamic_motion_detected_fn=lambda: True,
         )
@@ -1756,6 +1760,93 @@ class TestSys0LiveMotionHook(unittest.TestCase):
             w("gripper", ("close",), {})
         with self.assertRaises(Stop):
             hook._poll_pure_rgb_monitor(raw_dispatch, threading.RLock(), arm="single")
+
+    def test_wave9d_disable_low_wrist_lift_default_and_thin_grasp_drop_guard(self) -> None:
+        """Wave-9d (ER-34): low_wrist_lift permanently default False; P0-A drop abort ignores thin grasps (<1.2cm)."""
+        eng = build_liberopro2_panda_sys0_engine()
+        self.assertFalse(LiveMotionHookConfig().enable_low_wrist_reorient_clearance)
+        self.assertAlmostEqual(LiveMotionHookConfig().rekep_drop_min_grasp_width_m, 0.012, places=4)
+
+        @dataclass
+        class _RichStatus:
+            at: Tuple[float, float, float]
+            angles: Tuple[float, float, float] = (15.0, 0.0, 0.0)
+            holding: bool = True
+            width_m: float = 0.007
+            grasp_m: Optional[float] = 0.007
+            step: int = 80
+
+        @dataclass
+        class _RichGrip:
+            holding: bool = True
+            width_m: float = 0.008
+            notes: List[str] = field(default_factory=list)
+
+        cur_st = {"holding": True, "width_m": 0.007, "grasp_m": 0.007, "step": 80}
+        goto_calls: List[Tuple[float, float, float]] = []
+        emit_slip = [False]
+        drop_after = [False]
+
+        def raw_dispatch(name: str, args: tuple, kwargs: dict) -> Any:
+            if name == "state":
+                return _RichStatus(
+                    at=(0.55, 0.0, 0.14),
+                    holding=cur_st["holding"],
+                    width_m=cur_st["width_m"],
+                    grasp_m=cur_st["grasp_m"],
+                    step=cur_st["step"],
+                )
+            if name == "gripper":
+                return _RichGrip(holding=True, width_m=cur_st["width_m"])
+            if name == "goto":
+                goto_calls.append(args[0])
+                cur_st["step"] += 15
+                if drop_after[0]:
+                    cur_st["holding"] = False
+                    cur_st["width_m"] = 0.001
+                notes = (
+                    ["the fingers closed fully: what they held slipped out - look where it went"]
+                    if emit_slip[0]
+                    else []
+                )
+                return _MockMove(at=args[0], steps=15, reached=True, notes=notes)
+            return None
+
+        hook = Sys0LiveMotionHook(eng, config=LiveMotionHookConfig(benchmark="liberopro2"))
+        w = hook.wrap_dispatch(raw_dispatch, threading.RLock())
+
+        # 1. Low-altitude tilted side->top move MUST NOT trigger [sys0_low_wrist_lift] under default config!
+        cur_st.update({"holding": False, "width_m": 0.08, "grasp_m": None})
+        mv_side = w("goto", ((0.65, 0.10, 0.12),), {"pitch": 88.0, "roll": 90.0})
+        self.assertEqual(len(goto_calls), 1)
+        self.assertEqual(hook.stats["low_wrist_clearance_lifts"], 0)
+        self.assertFalse(any("low_wrist_lift" in n for n in mv_side.notes))
+
+        # 2. Thin-walled grasp (0.7 cm < 1.2 cm): upstream slip note + holding False MUST NOT force-abort cell!
+        cur_st.update({"holding": True, "width_m": 0.007, "grasp_m": 0.007})
+        w("gripper", ("close",), {})
+        emit_slip[0] = True
+        drop_after[0] = True
+        mv_thin = w("goto", ((0.60, 0.12, 0.16),), {})
+        self.assertEqual(hook.stats["rekep_invariant_aborts"], 0)
+        self.assertIsNone(hook.consume_cell_abort_reason())
+        self.assertFalse(any("[sys0_invariant_abort]" in n for n in mv_thin.notes))
+
+        # 3. Thin-walled grasp cached from gripper("close") (0.8 cm) even if Status.grasp_m is None -> STILL no abort!
+        cur_st.update({"holding": True, "width_m": 0.008, "grasp_m": None})
+        w("gripper", ("close",), {})
+        mv_thin2 = w("goto", ((0.62, 0.12, 0.16),), {})
+        self.assertEqual(hook.stats["rekep_invariant_aborts"], 0)
+        self.assertIsNone(hook.consume_cell_abort_reason())
+        self.assertFalse(any("[sys0_invariant_abort]" in n for n in mv_thin2.notes))
+
+        # 4. Solid thick object grasp (3.8 cm >= 1.2 cm): slip note + holding False MUST IMMEDIATELY abort cell!
+        cur_st.update({"holding": True, "width_m": 0.038, "grasp_m": 0.038})
+        w("gripper", ("close",), {})
+        mv_thick = w("goto", ((0.64, 0.14, 0.16),), {})
+        self.assertEqual(hook.stats["rekep_invariant_aborts"], 1)
+        self.assertEqual(hook.consume_cell_abort_reason(), "rekep_drop_invariant:single")
+        self.assertTrue(any("[sys0_invariant_abort]" in n for n in mv_thick.notes))
 
 
 if __name__ == "__main__":
