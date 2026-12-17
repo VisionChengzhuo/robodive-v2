@@ -275,6 +275,9 @@ class DuplexDispatchInterceptor:
         get_latest_frame: Optional[Callable[[], Optional[FrameObsSnapshot]]] = None,
         settle_step_fn: Optional[Callable[[], Optional[FrameObsSnapshot]]] = None,
         on_async_cruise_enter: Optional[Callable[[str, tuple, dict], None]] = None,
+        on_before_dispatch: Optional[Callable[[str, tuple, dict, bool], None]] = None,
+        on_after_dispatch: Optional[Callable[[str, tuple, dict, Any, bool], None]] = None,
+        sys0_manages_gripper_commit_lock: bool = False,
         dispatch_lock: Optional[threading.RLock] = None,
         clock: Optional[Callable[[], float]] = None,
     ) -> None:
@@ -287,6 +290,9 @@ class DuplexDispatchInterceptor:
         self._get_latest_frame = get_latest_frame
         self._settle_step_fn = settle_step_fn
         self._on_async_cruise_enter = on_async_cruise_enter
+        self._on_before_dispatch = on_before_dispatch
+        self._on_after_dispatch = on_after_dispatch
+        self._sys0_manages_gripper_commit_lock = bool(sys0_manages_gripper_commit_lock)
         self._dispatch_lock = dispatch_lock or threading.RLock()
         self._clock = clock
         self._frame_counter: int = 0
@@ -321,11 +327,16 @@ class DuplexDispatchInterceptor:
                 )
             cached = self._try_consume_prefetch(op, args, kwargs)
             if cached is not None:
+                if self._on_after_dispatch is not None:
+                    self._on_after_dispatch(op, args, kwargs, cached, False)
                 return cached
             with self.safety.guard_tier("sync_settle_barrier"):
                 with self.tracker.span("perception_wait"):
                     with self._dispatch_lock:
-                        return self._raw_dispatch(name, args, kwargs)
+                        result = self._raw_dispatch(name, args, kwargs)
+            if self._on_after_dispatch is not None:
+                self._on_after_dispatch(op, args, kwargs, result, False)
+            return result
 
         # Render / camera image capture calls
         if op in ("look", "look_from", "image"):
@@ -351,18 +362,33 @@ class DuplexDispatchInterceptor:
         # Motion calls
         if op in ("goto", "gripper", "home", "wait", "arc", "both"):
             self.saw_motion_in_cell = True
-            with self.safety.guard_tier(tier):
-                if tier == "async_cruise" and self._on_async_cruise_enter is not None:
-                    self._on_async_cruise_enter(name, args, kwargs)
+            commit_locked = tier == "commit_lock"
+            if op == "gripper" and self._sys0_manages_gripper_commit_lock:
+                # Sys0LiveMotionHook runs its Pre-Close/Pre-Open pure-RGB check BEFORE
+                # entering commit_lock, then guarded_raw_dispatch locks commit_lock around
+                # the actual gripper actuation.
+                if self._on_before_dispatch is not None:
+                    self._on_before_dispatch(op, args, kwargs, False)
                 with self.tracker.span("sim_motion"):
                     with self._dispatch_lock:
                         result = self._raw_dispatch(name, args, kwargs)
+            else:
+                with self.safety.guard_tier(tier):
+                    if self._on_before_dispatch is not None:
+                        self._on_before_dispatch(op, args, kwargs, commit_locked)
+                    if tier == "async_cruise" and self._on_async_cruise_enter is not None:
+                        self._on_async_cruise_enter(name, args, kwargs)
+                    with self.tracker.span("sim_motion"):
+                        with self._dispatch_lock:
+                            result = self._raw_dispatch(name, args, kwargs)
             self._frame_counter += 1
             latest = self._get_latest_frame() if self._get_latest_frame is not None else None
             end_fid = latest.frame_id if latest is not None else self._frame_counter
             self.safety.record_motion_completed(end_fid)
             if self.sys1_perception is not None:
                 self.sys1_perception.invalidate_before(end_fid + 1)
+            if self._on_after_dispatch is not None:
+                self._on_after_dispatch(op, args, kwargs, result, commit_locked)
             return result
 
         # Metadata / pure read calls (`task`, `state`, `camera`, `things`, `to_pixel`, `to_world`)
@@ -646,12 +672,17 @@ class DuplexEpisodeRunner:
         sys1_perception: Optional[Sys1PerceptionProtocol] = None,
         sys1_verifier: Optional[Sys1VerifierProtocol] = None,
         sys0_motion: Optional[Sys0MotionProtocol] = None,
+        live_sys1_hook: Optional[Any] = None,
+        live_sys0_hook: Optional[Any] = None,
         clock: Optional[Callable[[], float]] = None,
     ) -> None:
         self.cfg = config
         self.sys1_perception = sys1_perception
         self.sys1_verifier = sys1_verifier
         self.sys0_motion = sys0_motion
+        self.live_sys1_hook = live_sys1_hook
+        self.live_sys0_hook = live_sys0_hook
+        self.active_session: Any = None
         self._clock = clock
         self.safety = SafetyBoundaryController(config, clock=clock)
         self.last_record_dir: Optional[Path] = None
@@ -885,17 +916,67 @@ class DuplexEpisodeRunner:
                 has_pending_barrier=interceptor.saw_post_motion_barrier_in_cell,
             )
 
+        def _on_before_disp(op: str, args: tuple, kwargs: dict, commit_locked: bool) -> None:
+            if self.live_sys1_hook is None:
+                return
+            try:
+                self.live_sys1_hook.on_before_dispatch(
+                    op,
+                    args,
+                    kwargs,
+                    host=getattr(session, "host", None),
+                    commit_locked=commit_locked,
+                )
+            except Exception:
+                pass
+
+        def _on_after_disp(op: str, args: tuple, kwargs: dict, res: Any, commit_locked: bool) -> None:
+            if self.live_sys1_hook is None:
+                return
+            try:
+                val_rep, sig = self.live_sys1_hook.on_after_dispatch(
+                    op,
+                    args,
+                    kwargs,
+                    res,
+                    host=getattr(session, "host", None),
+                    sim_step=int(session.step or 0),
+                    turn_id=ep.turns,
+                    generation=self.safety.generation,
+                    commit_locked=commit_locked,
+                )
+                if sig is not None:
+                    disturbance_seen_in_turn[0] = True
+            except Exception:
+                pass
+
+        effective_dispatch = orig_dispatch
+        sys0_manages_gripper_lock = False
+        if self.live_sys0_hook is not None and hasattr(self.live_sys0_hook, "wrap_dispatch"):
+            def _guarded_raw_for_sys0(name: str, args: tuple, kwargs: dict) -> Any:
+                if str(name or "").strip().lower() == "gripper":
+                    with self.safety.guard_tier("commit_lock"):
+                        return orig_dispatch(name, args, kwargs)
+                return orig_dispatch(name, args, kwargs)
+
+            effective_dispatch = self.live_sys0_hook.wrap_dispatch(_guarded_raw_for_sys0, dispatch_lock)
+            sys0_manages_gripper_lock = True
+
         interceptor = DuplexDispatchInterceptor(
-            orig_dispatch,
+            effective_dispatch,
             config=self.cfg,
             safety=self.safety,
             tracker=self.tracker,
             sys1_perception=self.sys1_perception,
             get_current_fk=_get_current_fk,
             on_async_cruise_enter=_on_async_cruise,
+            on_before_dispatch=_on_before_disp,
+            on_after_dispatch=_on_after_disp,
+            sys0_manages_gripper_commit_lock=sys0_manages_gripper_lock,
             dispatch_lock=dispatch_lock,
             clock=self._clock,
         )
+        self.active_session = session
         session.dispatch = interceptor.dispatch
         try:
             ep._setup()
@@ -921,6 +1002,7 @@ class DuplexEpisodeRunner:
             ep.errors.append(f"{type(exc).__name__}: {exc}")
             ep.rec.event({"kind": "error", "traceback": traceback.format_exc()})
         finally:
+            self.active_session = None
             self.double_buffer.close()
             ep._wrap_up()
             session.dispatch = orig_dispatch

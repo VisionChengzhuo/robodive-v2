@@ -27,6 +27,7 @@ import argparse
 from concurrent.futures import Future
 from dataclasses import dataclass, field
 import json
+import math
 import os
 from pathlib import Path
 import sys
@@ -63,8 +64,11 @@ from .sys0.contracts import (
     assert_pure_rgb_collision_scene,
 )
 from .sys0.engine import Sys0ControlEngine, Sys0EngineConfig
+from .sys0.hexashell_bridge import build_liberopro2_panda_sys0_engine, build_robodojo_sys0_engine
+from .sys0.live_driver import LiveMotionHookConfig, Sys0LiveMotionHook
 from .sys0.spline_planner import AnalyticCartesianArmKinematics
 from .sys1.config import Sys1Config
+from .sys1.live_hook import LiveSimSys1Hook
 from .sys1.motion_monitor import FrameValidityReport, PureRGBMotionMonitor
 from .sys1.types import (
     ActionCandidate,
@@ -246,8 +250,9 @@ class PerceptionToDuplexBridge:
     and caches exact HexaShell `Mask`/`Thing` objects with honest saved-latency accounting.
     """
 
-    def __init__(self, facade: RoboDivePerceptionFacade) -> None:
+    def __init__(self, facade: RoboDivePerceptionFacade, *, default_cam: str = "head") -> None:
         self.facade = facade
+        self.default_cam = str(default_cam or "head")
         self._dispatch_bound = False
 
     def bind_dispatch(self, raw_dispatch: Callable[[str, tuple, dict], Any], dispatch_lock: Any) -> None:
@@ -278,7 +283,7 @@ class PerceptionToDuplexBridge:
             op_kind=req.op_kind,
             frame_id=req.frame_id,
             mono_ts=req.mono_ts,
-            cam=req.cam or "head",
+            cam=req.cam or self.default_cam,
         )
         accepted = self.facade.prefetch_perception(perc_req)
         fut: Future[DuplexPrefetchResult] = Future()
@@ -309,7 +314,7 @@ class PerceptionToDuplexBridge:
             query,
             min_frame_id=min_frame_id,
             op_kind=op_kind,
-            cam=cam or "head",
+            cam=cam or self.default_cam,
             timeout_s=2.0,
         )
         if raw_val is None:
@@ -583,48 +588,167 @@ class RoboDiveV2Runtime:
         else:
             self.sys0_engine = self._build_default_sys0(config, self.sys0_cfg)
 
-        self.perc_bridge = PerceptionToDuplexBridge(self.perception)
+        default_cam = "agentview" if config.benchmark == "liberopro2" else "head"
+        self.perc_bridge = PerceptionToDuplexBridge(self.perception, default_cam=default_cam)
         self.verifier_bridge = Sys1VerifierToDuplexBridge(self.sys1_verifier)
         self.sys0_bridge = Sys0ToDuplexBridge(self.sys0_engine)
+
+        self._last_live_receipt: Optional[DuplexPreemptReceipt] = None
+        self.live_sys1_hook = LiveSimSys1Hook(
+            self.motion_monitor,
+            self.perception,
+            on_preempt=self._on_live_preempt,
+            benchmark=config.benchmark,
+            enable_motion_monitor=(config.mode == "robodive_v2" and config.enable_sys1_motion_monitor),
+        )
+
+        self.live_sys0_hook = Sys0LiveMotionHook(
+            self.sys0_engine,
+            config=LiveMotionHookConfig(
+                benchmark=config.benchmark,
+                enable_segmented_preempt=(config.mode == "robodive_v2" and config.enable_sys0_midmotion_preempt),
+                enable_pre_commit_gate=(config.mode == "robodive_v2" and config.enable_sys0_midmotion_preempt),
+                enable_d17_grasp_backoff=(config.mode == "robodive_v2" and config.enable_sys0_midmotion_preempt),
+                enable_bimanual_k4_recovery=(config.mode == "robodive_v2" and config.enable_bimanual_k4_alignment),
+            ),
+            on_rgb_frame_cb=self._on_sys0_rgb_frame,
+        )
 
         self.runner = DuplexEpisodeRunner(
             self.duplex_cfg,
             sys1_perception=self.perc_bridge,
             sys1_verifier=self.verifier_bridge,
             sys0_motion=self.sys0_bridge,
+            live_sys1_hook=self.live_sys1_hook,
+            live_sys0_hook=(self.live_sys0_hook if config.mode == "robodive_v2" else None),
             clock=clock,
         )
 
+    def _on_live_preempt(self, preempt_sig: Any) -> Optional[DuplexPreemptReceipt]:
+        """Bridge live pure-RGB `PreemptSignal` from `LiveSimSys1Hook` into Duplex/Sys0."""
+        # Preserve commanded TCP Z hover clearance & filter monocular plane_z vs center_z vertical offset:
+        # PureRGBMotionMonitor intersects rays with a constant horizontal plane `z = plane_z`, so
+        # for `target_moved` only the horizontal `(dx, dy)` shift is observed; zeroing `dz` avoids
+        # both false preempts on static tall objects (`top_z - center_z >= 2.5cm`) and Z-slamming.
+        raw_delta = preempt_sig.delta_xyz_m
+        eff_delta = raw_delta
+        eff_disp = float(preempt_sig.displacement_m)
+        eff_new_target = preempt_sig.new_target_xyz
+        if preempt_sig.kind == "target_moved" and raw_delta is not None and len(raw_delta) >= 2:
+            dx, dy = float(raw_delta[0]), float(raw_delta[1])
+            planar_disp = math.hypot(dx, dy)
+            if planar_disp < 0.025:
+                rec = DuplexPreemptReceipt(
+                    accepted=False,
+                    action_taken="ignored",
+                    deferred_commit_lock=False,
+                    preempt_latency_ms=0.0,
+                    reason=f"planar_disp_below_threshold:{planar_disp:.4f}m",
+                )
+                self._last_live_receipt = rec
+                return rec
+            eff_delta = (dx, dy, 0.0)
+            eff_disp = planar_disp
+            eff_new_target = None
+
+        event = DisturbanceEvent(
+            event_id=int(getattr(preempt_sig, "frame_id", 0)),
+            generation=int(getattr(preempt_sig, "generation", 0)),
+            frame_id=int(getattr(preempt_sig, "frame_id", 0)),
+            mono_ts=float(getattr(preempt_sig, "mono_ts", time.monotonic())),
+            kind=preempt_sig.kind,
+            arm=preempt_sig.arm,
+            anchor_id=preempt_sig.anchor_id,
+            displacement_m=eff_disp,
+            delta_xyz_m=eff_delta,
+            new_target_xyz=eff_new_target,
+            occluded=bool(preempt_sig.occluded),
+            obstacle_aabb_world=preempt_sig.obstacle_aabb_world,
+            obstacle_provenance=str(preempt_sig.obstacle_provenance),
+            confidence=float(preempt_sig.confidence),
+        )
+        receipt = self.runner.handle_disturbance(event)
+        self._last_live_receipt = receipt
+        if receipt.accepted:
+            self.perception.on_motion_or_disturbance(event.frame_id + 1, anchor_id=event.anchor_id)
+        return receipt
+
+    def _on_sys0_rgb_frame(self, payload: Mapping[str, Any]) -> Tuple[Any, Optional[DuplexPreemptReceipt]]:
+        """Route `Sys0LiveMotionHook` pure-RGB poll through `FrameValidityGate` + `PureRGBMotionMonitor`."""
+        host = getattr(self.runner.active_session, "host", None)
+        if host is not None:
+            self._last_live_receipt = None
+            val_rep, _sig = self.live_sys1_hook.poll_host_frame(
+                host,
+                sim_step=int(payload.get("sim_step", 0) or 0),
+                turn_id=0,
+                generation=self.runner.safety.generation,
+                commit_locked=self.runner.safety.is_commit_locked,
+                is_heartbeat=bool(payload.get("is_heartbeat", False)),
+            )
+            return val_rep, self._last_live_receipt
+
+        rgb_raw = payload.get("rgb_by_cam") or {}
+        snap = FrameObsSnapshot(
+            frame_id=int(payload.get("frame_id", 0) or 0),
+            mono_ts=float(payload.get("mono_ts", time.monotonic())),
+            sim_step=int(payload.get("sim_step", 0) or 0),
+            turn_id=0,
+            cell_id=0,
+            generation=self.runner.safety.generation,
+            rgb_by_cam=dict(rgb_raw),
+            fk_state=dict(payload.get("fk_state") or {}),
+            is_heartbeat=bool(payload.get("is_heartbeat", False)),
+        )
+        return self.process_rgb_frame(snap)
+
     @staticmethod
     def _build_default_sys0(cfg: IntegratedConfig, sys0_cfg: Sys0EngineConfig) -> Sys0ControlEngine:
-        if cfg.benchmark == "robodojo":
-            kin = {
-                "left": AnalyticCartesianArmKinematics(base_pos=(-0.30, 0.0, 0.765)),
-                "right": AnalyticCartesianArmKinematics(base_pos=(0.30, 0.0, 0.765)),
-            }
-            init_q = {
-                "left": [0.10, 0.25, 0.18, 0.0, 0.0, 0.0],
-                "right": [-0.10, 0.25, 0.18, 0.0, 0.0, 0.0],
-            }
-            init_grip = {"left": 1.0, "right": 1.0}
-        else:
-            kin = {"single": AnalyticCartesianArmKinematics(base_pos=(0.0, 0.0, 0.0))}
-            init_q = {"single": [0.25, 0.0, 0.35, 0.0, 0.0, 0.0]}
-            init_grip = {"single": 1.0}
-        engine = Sys0ControlEngine(kin, init_q, initial_gripper_by_arm=init_grip, config=sys0_cfg)
-        engine.update_pure_rgb_scene(
-            PureRGBCollisionScene(
-                table_z_m=0.765 if cfg.benchmark == "robodojo" else 0.0,
-                table_provenance="pure_rgb_fk",
+        try:
+            if cfg.benchmark == "robodojo":
+                init_q = {
+                    "left": [0.0, 0.65, 0.85, -0.65, 0.0, 0.0],
+                    "right": [0.0, 0.65, 0.85, -0.65, 0.0, 0.0],
+                }
+                return build_robodojo_sys0_engine(
+                    init_q,
+                    initial_gripper_by_arm={"left": 1.0, "right": 1.0},
+                    config=sys0_cfg,
+                )
+            return build_liberopro2_panda_sys0_engine(table_z_m=0.0, config=sys0_cfg)
+        except Exception:
+            if cfg.benchmark == "robodojo":
+                kin = {
+                    "left": AnalyticCartesianArmKinematics(base_pos=(-0.30, 0.0, 0.765)),
+                    "right": AnalyticCartesianArmKinematics(base_pos=(0.30, 0.0, 0.765)),
+                }
+                init_q = {
+                    "left": [0.10, 0.25, 0.18, 0.0, 0.0, 0.0],
+                    "right": [-0.10, 0.25, 0.18, 0.0, 0.0, 0.0],
+                }
+                init_grip = {"left": 1.0, "right": 1.0}
+            else:
+                kin = {"single": AnalyticCartesianArmKinematics(base_pos=(0.0, 0.0, 0.0))}
+                init_q = {"single": [0.25, 0.0, 0.35, 0.0, 0.0, 0.0]}
+                init_grip = {"single": 1.0}
+            engine = Sys0ControlEngine(kin, init_q, initial_gripper_by_arm=init_grip, config=sys0_cfg)
+            engine.update_pure_rgb_scene(
+                PureRGBCollisionScene(
+                    table_z_m=0.765 if cfg.benchmark == "robodojo" else 0.0,
+                    table_provenance="pure_rgb_fk",
+                )
             )
-        )
-        return engine
+            return engine
 
     def reset_episode(self) -> None:
         """Reset all single-episode state (strictly zero cross-episode memory!)."""
         self.perception.reset_episode()
         self.sys1_verifier.reset_episode()
-        self.motion_monitor.reset()
+        self.live_sys1_hook.reset_episode()
+        self._last_live_receipt = None
+        for k in self.live_sys0_hook.stats:
+            self.live_sys0_hook.stats[k] = 0
+        self.live_sys0_hook._frame_seq = 0
 
     def close(self) -> None:
         self.perception.close()
@@ -660,13 +784,14 @@ class RoboDiveV2Runtime:
             commit_locked=self.runner.safety.is_commit_locked,
         )
         if not val_rep.valid:
-            if val_rep.reason == "frozen_frame":
+            if val_rep.frozen_frame or val_rep.viewpoint_shift:
                 self.perception.on_motion_or_disturbance(snapshot.frame_id + 1, frozen_frame=True)
             return val_rep, None
 
         if preempt_sig is None:
             return val_rep, None
 
+        eff_new_target = None if preempt_sig.delta_xyz_m is not None else preempt_sig.new_target_xyz
         event = DisturbanceEvent(
             event_id=int(snapshot.frame_id),
             generation=int(preempt_sig.generation),
@@ -677,7 +802,7 @@ class RoboDiveV2Runtime:
             anchor_id=preempt_sig.anchor_id,
             displacement_m=float(preempt_sig.displacement_m),
             delta_xyz_m=preempt_sig.delta_xyz_m,
-            new_target_xyz=preempt_sig.new_target_xyz,
+            new_target_xyz=eff_new_target,
             occluded=bool(preempt_sig.occluded),
             obstacle_aabb_world=preempt_sig.obstacle_aabb_world,
             obstacle_provenance=str(preempt_sig.obstacle_provenance),
@@ -713,6 +838,8 @@ class RoboDiveV2Runtime:
         try:
             data = json.loads(res_path.read_text(encoding="utf-8"))
             data["robodive_v2_config"] = meta
+            data["live_sys1_telemetry"] = self.live_sys1_hook.telemetry_snapshot()
+            data["live_sys0_telemetry"] = dict(self.live_sys0_hook.stats)
             if self.config.clock_mode == "realtime_hold_still_20hz":
                 data["stress_clock_scale"] = self.config.stress_clock_scale
                 if self.config.stress_max_steps is not None:

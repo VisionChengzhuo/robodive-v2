@@ -538,7 +538,11 @@ def test_integrated_sys0_dry_run_and_end_to_end_episode_modes(tmp_path: Path) ->
         )
         bd = rt.run_episode(_MiniSession(), settings, shared_out)
         assert bd.mode == mode
-        assert bd.sim_steps == 12
+        if mode == "sync_baseline":
+            assert bd.sim_steps == 12
+        else:
+            # Sys0LiveMotionHook segments >=10cm goto into 2 preemptible legs in robodive_v2
+            assert bd.sim_steps >= 12
         assert rt.runner.last_record_dir is not None
         res_path = rt.runner.last_record_dir / "result.json"
         assert res_path.is_file()
@@ -547,6 +551,11 @@ def test_integrated_sys0_dry_run_and_end_to_end_episode_modes(tmp_path: Path) ->
         assert data["clock_mode"] == "official_stepped"
         assert data["eval_tier_tag"] == "L0_REPLAY_MOCK"
         assert data["robodive_v2_config"]["mode"] == mode
+        assert "live_sys1_telemetry" in data and "live_sys0_telemetry" in data
+        if mode == "robodive_v2":
+            assert data["live_sys0_telemetry"]["segmented_gotos"] == 1
+        else:
+            assert data["live_sys0_telemetry"]["segmented_gotos"] == 0
         assert "overlap_saved_s" in data and "stream_ast_lead_s" in data
         # Prior sibling episode MUST remain completely untouched!
         assert json.loads(prior_res.read_text(encoding="utf-8"))["robodive_v2_config"]["mode"] == "prior_sentinel"
@@ -959,6 +968,320 @@ def test_responses_api_gateway_streaming_tools_usage_and_cli(monkeypatch) -> Non
     assert config_from_args(a).api_protocol == "responses"
     monkeypatch.setenv("ROBODIVE_API_PROTOCOL", "responses")
     assert xpl_policy.build_robodojo_integrated_config({}).api_protocol == "responses"
+
+
+def test_live_sys1_hook_wiring_default_cam_and_camera_token_filter() -> None:
+    """Fix #78: LiveSimSys1Hook wired into dispatch, liberopro2 default_cam='agentview', camera query filtered."""
+    from robodive_v2.duplex import SpeculativePerceptionScanner
+
+    # 1) Scanner ignores camera-name tokens as invalid `measure(...)` queries
+    sc = SpeculativePerceptionScanner()
+    assert sc.scan_delta("t = robot.measure('agentview')\n") == []
+    assert sc.scan_delta("t = robot.measure('head')\n") == []
+    intents = sc.scan_delta("t = robot.measure('red cup')\n")
+    assert len(intents) == 1 and intents[0].query == "red cup"
+
+    # 2) Default camera matches benchmark (`agentview` for liberopro2, `head` for robodojo)
+    rt_lp2 = RoboDiveV2Runtime(IntegratedConfig(benchmark="liberopro2", mode="robodive_v2"))
+    assert rt_lp2.perc_bridge.default_cam == "agentview"
+    rt_lp2.close()
+
+    rt_rd = RoboDiveV2Runtime(IntegratedConfig(benchmark="robodojo", mode="robodive_v2"))
+    assert rt_rd.perc_bridge.default_cam == "head"
+    rt_rd.close()
+
+    # 3) LiveSimSys1Hook wired end-to-end through DuplexDispatchInterceptor on measure -> goto
+    icfg = IntegratedConfig(benchmark="liberopro2", mode="robodive_v2", enable_sys1_motion_monitor=True)
+    rt = RoboDiveV2Runtime(icfg)
+    rt.runner.tracker.start_episode()
+
+    img0 = _make_textured_rgb_with_patch(96, 96, patch_center_uv=(48, 48))
+    img_moved = _make_textured_rgb_with_patch(96, 96, patch_center_uv=(58, 48))
+
+    class _FakeCam:
+        def pixel(self, xyz):
+            return (48.0, 48.0)
+
+        def on_plane(self, uvs, z):
+            u, v = uvs[0]
+            return [np.array([(u - 48.0) * 0.0075, -(v - 48.0) * 0.0075, z], dtype=np.float64)]
+
+    class _FakeShot:
+        def __init__(self, img):
+            self.image = img
+            self.camera = _FakeCam()
+            self.robot = None
+            self.parts = None
+
+    class _FakeHost:
+        def __init__(self):
+            self.cur_img = img0
+
+        def views(self):
+            return {"agentview": _FakeShot(self.cur_img)}
+
+        def _tcp(self):
+            T = np.eye(4)
+            T[:3, 3] = [0.25, 0.0, 0.35]
+            return T
+
+    class _FakeThing:
+        found = True
+        id = 1
+        label = "bowl"
+        center_xyz = (0.0, 0.0, 0.0)
+        size = (0.08, 0.08, 0.05)
+        top = 0.05
+        on_z = 0.0
+        err_mm = 2.0
+
+    host = _FakeHost()
+
+    def _raw_dispatch(name: str, args: tuple, kwargs: dict) -> Any:
+        if name == "measure":
+            return _FakeThing()
+        if name == "goto":
+            host.cur_img = img_moved  # Target shifts dynamically during goto!
+            return {"ok": True}
+        return {}
+
+    interceptor = DuplexDispatchInterceptor(
+        _raw_dispatch,
+        config=rt.duplex_cfg,
+        safety=rt.runner.safety,
+        tracker=rt.runner.tracker,
+        sys1_perception=rt.perc_bridge,
+        on_before_dispatch=lambda op, a, kw, lk: rt.live_sys1_hook.on_before_dispatch(op, a, kw, host=host, commit_locked=lk),
+        on_after_dispatch=lambda op, a, kw, r, lk: rt.live_sys1_hook.on_after_dispatch(op, a, kw, r, host=host, sim_step=10, turn_id=1, generation=0, commit_locked=lk),
+    )
+
+    interceptor.dispatch("measure", ("bowl",), {})
+    interceptor.dispatch("goto", ((0.0, 0.0, 0.15),), {})
+    telem = rt.live_sys1_hook.telemetry_snapshot()
+    assert telem["thing_cache_recorded"] == 1
+    assert telem["tracks_armed"] == 1
+    assert telem["validity_checks"] == 1
+    assert telem["preempt_emitted"] == 1
+    rt.close()
+
+
+def test_live_sys0_hook_real_urdf_segmented_preempt_and_pre_close_gate() -> None:
+    """Fix #81/#82: Real URDF sys0 factories + Sys0LiveMotionHook wired into robodive_v2 (0 touch on sync_baseline)."""
+    import threading
+    from dataclasses import dataclass, field
+    from robodive_v2.sys0.hexashell_bridge import PandaFR3URDFKinematics
+    from robodive_v2.sys0.spline_planner import HexaShellArmChainAdapter
+
+    # 1) Real URDF factories used by default (not AnalyticCartesianArmKinematics mock!)
+    rt_lp2 = RoboDiveV2Runtime(IntegratedConfig(benchmark="liberopro2", mode="robodive_v2"))
+    assert isinstance(rt_lp2.sys0_engine.kin_by_arm["single"], PandaFR3URDFKinematics)
+    assert rt_lp2.runner.live_sys0_hook is rt_lp2.live_sys0_hook
+    rt_lp2.close()
+
+    rt_rd = RoboDiveV2Runtime(IntegratedConfig(benchmark="robodojo", mode="robodive_v2"))
+    assert isinstance(rt_rd.sys0_engine.kin_by_arm["left"], HexaShellArmChainAdapter)
+    assert isinstance(rt_rd.sys0_engine.kin_by_arm["right"], HexaShellArmChainAdapter)
+    rt_rd.close()
+
+    # sync_baseline MUST NOT attach live_sys0_hook
+    rt_base = RoboDiveV2Runtime(IntegratedConfig(benchmark="liberopro2", mode="sync_baseline"))
+    assert rt_base.runner.live_sys0_hook is None
+    rt_base.close()
+
+    # 2) End-to-end 4-layer live wiring:
+    #    measure -> LiveSimSys1Hook arms PureRGBMotionMonitor
+    #    long goto -> Sys0LiveMotionHook segments + polls host pure-RGB -> D01 shift -> hot_swap mid-flight!
+    #    gripper("close") -> Pre-Close pure-RGB check runs BEFORE commit_lock; actual gripper runs INSIDE commit_lock!
+    rt = RoboDiveV2Runtime(
+        IntegratedConfig(
+            benchmark="liberopro2",
+            mode="robodive_v2",
+            enable_sys1_motion_monitor=True,
+            enable_sys0_midmotion_preempt=True,
+        )
+    )
+    rt.runner.tracker.start_episode()
+
+    img0 = _make_textured_rgb_with_patch(96, 96, patch_center_uv=(48, 48))
+    img_d01_small = _make_textured_rgb_with_patch(96, 96, patch_center_uv=(56, 48))  # ~6cm shift -> hot_swap
+    img_d01_large = _make_textured_rgb_with_patch(96, 96, patch_center_uv=(70, 48))  # ~16.5cm shift -> abort_replan
+
+    class _FakeCam:
+        def pixel(self, xyz):
+            return (48.0, 48.0)
+
+        def on_plane(self, uvs, z):
+            u, v = uvs[0]
+            return [np.array([0.46 + (u - 48.0) * 0.0075, (v - 48.0) * 0.0075, z], dtype=np.float64)]
+
+    class _FakeShot:
+        def __init__(self, img):
+            self.image = img
+            self.camera = _FakeCam()
+            self.robot = None
+            self.parts = None
+
+    class _FakeHost:
+        def __init__(self):
+            self.cur_img = img0
+            self.tcp = [0.22, 0.0, 0.30]
+
+        def views(self):
+            return {"agentview": _FakeShot(self.cur_img)}
+
+        def _tcp(self):
+            T = np.eye(4)
+            T[:3, 3] = self.tcp
+            return T
+
+    class _FakeSession:
+        def __init__(self, host):
+            self.host = host
+            self.step = 0
+
+    @dataclass
+    class _MockMove:
+        at: Tuple[float, float, float]
+        steps: int = 5
+        reached: bool = True
+        blocked: bool = False
+        dropped: bool = False
+        notes: List[str] = field(default_factory=list)
+
+    @dataclass
+    class _MockState:
+        at: Tuple[float, float, float]
+        holding: bool = False
+        step: int = 5
+
+    @dataclass
+    class _MockGrip:
+        holding: bool = True
+        steps: int = 4
+        notes: List[str] = field(default_factory=list)
+
+    class _FakeThing:
+        found = True
+        id = 1
+        label = "mug"
+        center_xyz = (0.46, 0.0, 0.05)
+        size = (0.08, 0.08, 0.08)
+        top = 0.09
+        on_z = 0.0
+        err_mm = 2.0
+
+    host = _FakeHost()
+    rt.runner.active_session = _FakeSession(host)
+    sent_gotos: List[Tuple[float, float, float]] = []
+    grip_locked_states: List[bool] = []
+    lock = threading.RLock()
+
+    def _orig_dispatch(name: str, args: tuple, kwargs: dict) -> Any:
+        if name == "depth":
+            raise AssertionError("depth must NEVER be called")
+        if name == "measure":
+            return _FakeThing()
+        if name == "state":
+            return _MockState(at=tuple(host.tcp), step=len(sent_gotos) * 5)
+        if name == "image":
+            return host.cur_img
+        if name == "goto":
+            tgt = tuple(float(v) for v in args[0])
+            sent_gotos.append(tgt)
+            host.tcp = list(tgt)
+            # Trigger 6cm D01 shift right after segment 1!
+            if len(sent_gotos) == 1:
+                host.cur_img = img_d01_small
+            return _MockMove(at=tgt, steps=5)
+        if name == "gripper":
+            grip_locked_states.append(rt.runner.safety.is_commit_locked)
+            return _MockGrip(holding=True)
+        if name == "wait":
+            return _MockMove(at=tuple(host.tcp), steps=1)
+        return None
+
+    def _guarded_raw(name: str, args: tuple, kwargs: dict) -> Any:
+        if str(name or "").strip().lower() == "gripper":
+            with rt.runner.safety.guard_tier("commit_lock"):
+                return _orig_dispatch(name, args, kwargs)
+        return _orig_dispatch(name, args, kwargs)
+
+    wrapped = rt.live_sys0_hook.wrap_dispatch(_guarded_raw, lock)
+    interceptor = DuplexDispatchInterceptor(
+        wrapped,
+        config=rt.duplex_cfg,
+        safety=rt.runner.safety,
+        tracker=rt.runner.tracker,
+        sys1_perception=rt.perc_bridge,
+        on_before_dispatch=lambda op, a, kw, lk: rt.live_sys1_hook.on_before_dispatch(op, a, kw, host=host, commit_locked=lk),
+        on_after_dispatch=lambda op, a, kw, r, lk: rt.live_sys1_hook.on_after_dispatch(op, a, kw, r, host=host, sim_step=10, turn_id=1, generation=rt.runner.safety.generation, commit_locked=lk),
+        sys0_manages_gripper_commit_lock=True,
+        dispatch_lock=lock,
+    )
+
+    # Step 1: measure tall mug (top=0.09 vs center_z=0.05 -> 4cm vertical diff!) -> populates EpisodeThingCache
+    interceptor.dispatch("measure", ("mug",), {})
+    # Step 1b: static tall mug (0px shift!) MUST NOT trigger false preempt despite top - center_z = 4cm!
+    static_rec = rt._on_live_preempt(
+        type(
+            "_Sig",
+            (),
+            {
+                "frame_id": 1,
+                "generation": 0,
+                "mono_ts": 1.0,
+                "kind": "target_moved",
+                "arm": "single",
+                "anchor_id": "mug",
+                "displacement_m": 0.04,
+                "delta_xyz_m": (0.0, 0.0, 0.04),
+                "new_target_xyz": (0.46, 0.0, 0.09),
+                "occluded": False,
+                "obstacle_aabb_world": None,
+                "obstacle_provenance": "pure_rgb_triangulation",
+                "confidence": 0.99,
+            },
+        )()
+    )
+    assert static_rec is not None and static_rec.accepted is False and "planar_disp" in static_rec.reason
+    # Step 2: long-range goto (24cm) -> segmented into >=2 legs, polls pure RGB mid-flight, detects 6cm D01, hot-swaps preserving Z=0.30!
+    mv = interceptor.dispatch("goto", ((0.46, 0.0, 0.30),), {})
+    assert rt.live_sys0_hook.stats["segmented_gotos"] == 1
+    assert rt.live_sys0_hook.stats["midmotion_rgb_polls"] >= 1
+    assert rt.live_sys0_hook.stats["midmotion_hot_swaps"] >= 1
+    assert len(sent_gotos) >= 2
+    assert abs(sent_gotos[-1][0] - 0.52) < 0.015  # chased +6cm X shift!
+    assert abs(sent_gotos[-1][2] - 0.30) < 1e-6   # preserved Z=0.30 hover clearance!
+    assert any("hot_swap" in n for n in mv.notes)
+
+    # Step 3: gripper("close") when clean -> actually runs INSIDE commit_lock!
+    host.cur_img = img0
+    rt.motion_monitor.reset()
+    interceptor.dispatch("gripper", ("close",), {})
+    assert grip_locked_states == [True]
+
+    # Step 4: gripper("close") when target abruptly jumps >=12cm right before close -> Pre-Close gate intercepts BEFORE commit_lock!
+    interceptor.dispatch("measure", ("mug",), {})
+    rt.motion_monitor.start_tracking(
+        anchor_id="mug_preclose",
+        cam="agentview",
+        rgb=img0,
+        target_xyz=(0.46, 0.0, 0.05),
+        ref_uv=(48.0, 48.0),
+        plane_z=0.05,
+        arm="single",
+        tcp_xyz=tuple(host.tcp),
+    )
+    host.cur_img = img_d01_large
+    g_res = interceptor.dispatch("gripper", ("close",), {})
+    assert rt.live_sys0_hook.stats["pre_commit_intercepts"] == 1
+    assert len(grip_locked_states) == 1  # gripper("close") was intercepted, NOT executed!
+    assert any("pre_commit_gate" in n for n in g_res.notes)
+
+    rt.runner.active_session = None
+    rt.close()
+
+
 
 
 

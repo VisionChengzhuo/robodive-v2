@@ -31,6 +31,8 @@ _MOTION_CALL_NAMES = frozenset({"goto", "gripper", "home", "wait", "arc", "both"
 _COMMIT_LOCK_CALL_NAMES = frozenset({"gripper", "arc"})
 _BARRIER_CALL_NAMES = frozenset({"find", "measure", "look", "look_from", "to_world", "image"})
 
+_CAMERA_NAME_TOKENS = frozenset({"agentview", "wrist", "head", "left_wrist", "right_wrist", "all"})
+
 # Lightweight regexes for mid-stream partial-line speculative perception intent detection
 # Matches completed literal call arguments before newline arrives:
 #   robot.measure("red cup") / robot.measure('red cup', cams='auto')
@@ -414,6 +416,8 @@ class SpeculativePerceptionScanner:
         # Scan only up to `search_text` (strictly BEFORE any motion call!)
         for match in _PARTIAL_MEASURE_RE.finditer(search_text):
             q = match.group("text").strip()
+            if q.lower() in _CAMERA_NAME_TOKENS:
+                continue
             key = ("measure", q, None)
             if q and key not in self._seen_keys:
                 self._seen_keys.add(key)
