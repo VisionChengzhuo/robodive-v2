@@ -122,8 +122,8 @@ class IntegratedConfig:
     enable_k2_double_buffer: bool = True
     enable_commit_lock_barrier: bool = True
     enable_compound_cell_prompt: bool = True
-    enable_hysteresis_vision_window: bool = True
-    prompt_profile: PromptProfile = "w5_safe"
+    enable_hysteresis_vision_window: bool = False
+    prompt_profile: PromptProfile = "w5b_sweet"
     enable_prompt_cache_key: bool = False
     preserve_reasoning_output: bool = False
 
@@ -999,11 +999,12 @@ def build_arg_parser() -> argparse.ArgumentParser:
     ap.add_argument("--disable-prefetch", action="store_true")
     ap.add_argument("--disable-k2", action="store_true")
     ap.add_argument("--disable-compound-prompt", action="store_true")
+    ap.add_argument("--enable-hysteresis-window", action="store_true")
     ap.add_argument("--disable-hysteresis-window", action="store_true")
     ap.add_argument(
         "--prompt-profile",
-        default="w5_med",
-        choices=("off", "arm_a", "arm_b", "arm_c", "w4b_safe", "w4b_fast", "w5_light", "w5_med", "w5_safe", "w5_fast"),
+        default="w5b_sweet",
+        choices=("off", "arm_a", "arm_b", "arm_c", "w4b_safe", "w4b_fast", "w5_light", "w5_med", "w5_safe", "w5_fast", "w5b_sweet"),
         help="Static RoboDive v2 streaming execution harness profile (ignored in sync_baseline)",
     )
     ap.add_argument("--enable-prompt-cache-key", action="store_true")
@@ -1036,7 +1037,7 @@ def config_from_args(args: argparse.Namespace) -> IntegratedConfig:
         enable_speculative_prefetch=not args.disable_prefetch,
         enable_k2_double_buffer=not args.disable_k2,
         enable_compound_cell_prompt=(not args.disable_compound_prompt) and (args.prompt_profile != "off"),
-        enable_hysteresis_vision_window=not args.disable_hysteresis_window,
+        enable_hysteresis_vision_window=bool(args.enable_hysteresis_window) and (not args.disable_hysteresis_window),
         prompt_profile=args.prompt_profile,
         enable_prompt_cache_key=bool(args.enable_prompt_cache_key),
         preserve_reasoning_output=bool(args.preserve_reasoning_output),

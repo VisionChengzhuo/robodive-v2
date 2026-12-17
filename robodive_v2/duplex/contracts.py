@@ -34,7 +34,17 @@ from typing import (
 # ---------------------------------------------------------------------------
 ExecutionMode = Literal["sync_baseline", "robodive_v2"]
 PromptProfile = Literal[
-    "off", "arm_a", "arm_b", "arm_c", "w4b_safe", "w4b_fast", "w5_light", "w5_med", "w5_safe", "w5_fast"
+    "off",
+    "arm_a",
+    "arm_b",
+    "arm_c",
+    "w4b_safe",
+    "w4b_fast",
+    "w5_light",
+    "w5_med",
+    "w5_safe",
+    "w5_fast",
+    "w5b_sweet",
 ]
 SimClockMode = Literal["official_stepped", "realtime_hold_still_20hz"]
 StreamCancelMode = Literal["logical_drain", "hard_close"]
@@ -117,8 +127,8 @@ class DuplexConfig:
     enable_sys0_midmotion_preempt: bool = True
     enable_commit_lock_barrier: bool = True
     enable_compound_cell_prompt: bool = True
-    enable_hysteresis_vision_window: bool = True
-    prompt_profile: PromptProfile = "w5_safe"
+    enable_hysteresis_vision_window: bool = False
+    prompt_profile: PromptProfile = "w5b_sweet"
     enable_prompt_cache_key: bool = False
     preserve_reasoning_output: bool = False
 

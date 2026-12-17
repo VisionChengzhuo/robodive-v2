@@ -76,6 +76,17 @@ _STREAM_EOF = object()
 # Static, immutable, 100% task/object/benchmark/disturbance-agnostic system-prompt addenda.
 # Appended ONCE at episode setup ONLY when `mode == "robodive_v2"` (never in `sync_baseline`)
 # to preserve prefix KV-cache stability and zero upstream `hexashell/` modification.
+ROBODIVE_V2_PROMPT_W5B_SWEET = """
+
+# Full-Duplex Streaming Execution Runtime (Balanced Move-First)
+
+This runtime executes top-level Python statements incrementally as you stream them and prefetches perception queries concurrently with streaming:
+
+1. **Move-First pick-and-lift on localized targets**: Place `robot.measure(...)` calls near the top of the cell so they prefetch while streaming. Check `Thing` validity with `t.found` (never `t.ok`; only `Move` has `.ok`/`.reached` and `Grip` has `.holding`). Whenever your immediate pick target has `t.found` (without `t.warning`), chain `approach -> descend -> gripper close -> if g.holding: lift` (and move above the destination if its coordinates also have `t.found`) in the SAME concise cell (~5–12 lines) instead of ending Turn 1 with zero motion.
+2. **Preserve precision on tight contacts & releases**: For tight/articulated contact alignment, uncertain targets (`not t.found` or `t.warning`), or before an unverified release, use `dry_run=True` to verify reachability and call `robot.look()` before committing. Keep wrist orientation consistent across consecutive moves to conserve step budget.
+3. **Skip redundant confirmation turns & follow motion notes**: Never spend a reply solely to call `robot.look()` or `print(robot.state())` after a clean free-space move (`m.ok` / `g.holding`). If a motion returns `BLOCKED`, `short of target`, or `NotExecuted`, read its `notes` and adjust clearance or approach angle rather than repeating the identical move.
+"""
+
 ROBODIVE_V2_PROMPT_W5_LIGHT = """
 
 # Full-Duplex Streaming Execution Runtime (Light Move-First)
@@ -138,6 +149,8 @@ def build_robodive_v2_harness_addendum(
     parts: List[str] = []
     if prof == "w5_light":
         parts.append(ROBODIVE_V2_PROMPT_W5_LIGHT)
+    elif prof == "w5b_sweet":
+        parts.append(ROBODIVE_V2_PROMPT_W5B_SWEET)
     elif prof in ("arm_b", "arm_c", "w4b_fast", "w5_fast"):
         parts.append(ROBODIVE_V2_PROMPT_ARM_B)
     else:
@@ -1218,10 +1231,15 @@ class DuplexEpisodeRunner:
             # Use end-of-cell terminal FK (e.g. post-lift pose in `descend -> close -> lift`) so
             # Commit-Time FK validation matches the final pose of multi-goto cells!
             term_fk = estimate_cell_terminal_fk(code_txt, dict(pred_fk))
-            # Mark variable/wrapper compound cells so Arrival Consistency Gate governs swap cleanly
+            # Mark variable/wrapper/multi-goto compound cells so Arrival Consistency Gate governs swap cleanly
             literal_fk_check = estimate_cell_terminal_fk(code_txt, {})
-            if (not literal_fk_check or "at" not in literal_fk_check) and (
-                count_non_dry_run_gotos(code_txt) != 1 or interceptor.motion_goto_count > 1
+            has_grip_close_c = "gripper(" in code_txt and ("'close'" in code_txt or '"close"' in code_txt)
+            if (
+                ((not literal_fk_check or "at" not in literal_fk_check) and (
+                    count_non_dry_run_gotos(code_txt) != 1 or interceptor.motion_goto_count > 1
+                ))
+                or count_non_dry_run_gotos(code_txt) > 1
+                or has_grip_close_c
             ):
                 term_fk["approx_compound"] = True
             # RTC-inspired adaptive motion estimate based on physical travel & observed rolling first_s
@@ -1365,10 +1383,10 @@ class DuplexEpisodeRunner:
             holding_now = bool(cur_fk.get("holding", False))
             travel_m = estimate_cell_goto_travel_m(code_txt, start_xyz)
             if holding_now and not has_grip_close:
-                if travel_m is None or travel_m < 0.45:
+                if travel_m is None or travel_m < 0.40:
                     return
             if not has_grip_close and code_has_post_motion_barrier(code_txt):
-                if travel_m is not None and travel_m < 0.20:
+                if travel_m is not None and travel_m < 0.14:
                     return
             _launch_k2_if_clear("cell_start_motion", (), {"_est_duration_s": max(2.0, (travel_m / 0.14) if travel_m else 2.5)}, term_fk)
 
@@ -1381,11 +1399,14 @@ class DuplexEpisodeRunner:
             code_txt = str(inflight_ctx.get("code") or "")
             if _k2_blocked_by_code(code_txt):
                 return
-            # Risk R1 fix (#213): if an earlier goto/wrapper (`def go(p): ...`) already launched K=2
-            # with a different predicted terminal pose (> k2_fk_pos_tol_m), immediately supersede it
-            # with the new goto's exact evaluated target pose instead of letting it fail fk_pos_drift!
+            # Risk R1 fix (#213): if an earlier single-goto launched K=2 with a stale pose (> k2_fk_pos_tol_m),
+            # supersede it — EXCEPT when the active K=2 is already an early-launched `approx_compound`
+            # (e.g., launched on `descend` of a `descend -> close -> lift` cell), which we KEEP running
+            # so it overlaps the ENTIRE compound motion (3–5s) instead of restarting late on `lift`!
             if self.double_buffer.has_standby_or_inflight:
                 prev_fk = self.double_buffer.inflight_predicted_fk()
+                if isinstance(prev_fk, Mapping) and prev_fk.get("approx_compound"):
+                    return
                 prev_at = prev_fk.get("at") if isinstance(prev_fk, Mapping) else None
                 new_at = pred_fk.get("at")
                 if (
@@ -1410,14 +1431,8 @@ class DuplexEpisodeRunner:
                 # so trailing `; robot.look(...)` / `measure(...)` suppresses wasted cloud launches!
                 inflight_ctx["deferred_k2"] = (name, args, kwargs, pred_fk)
                 return
-            # For variable-based multi-goto compound cells (`m = go(p1); ...; go(p2)`), wait for
-            # the final `goto` so `pred_fk` is the exact Python-evaluated terminal pose (0 FK drift!).
-            literal_fk = estimate_cell_terminal_fk(code_txt, {})
-            total_gotos = count_non_dry_run_gotos(code_txt)
-            if (not literal_fk or "at" not in literal_fk) and total_gotos > 1 and interceptor.motion_goto_count < total_gotos:
-                return
-            # Skip tiny `<20cm` (<1.8s RTC floor) non-grasp hops AND eliminate K=2 Split-Turn Tax (#233)
-            # when already holding=True on a short carry-to-place move (<45cm)!
+            # Skip tiny `<14cm` non-grasp hops AND eliminate K=2 Split-Turn Tax (#233)
+            # when already holding=True on a short carry-to-place move (<40cm)!
             has_grip_close = "gripper(" in code_txt and ("'close'" in code_txt or '"close"' in code_txt)
             cur_fk = _get_current_fk()
             holding_now = bool(cur_fk.get("holding", False))
@@ -1436,10 +1451,10 @@ class DuplexEpisodeRunner:
                     + (float(pa[2]) - start_xyz[2]) ** 2
                 ) ** 0.5
             if holding_now and not has_grip_close:
-                if travel_m is None or travel_m < 0.45:
+                if travel_m is None or travel_m < 0.40:
                     return
             if not has_grip_close and code_has_post_motion_barrier(code_txt):
-                if travel_m is not None and travel_m < 0.20:
+                if travel_m is not None and travel_m < 0.14:
                     return
             _launch_k2_if_clear(name, args, kwargs, pred_fk)
 
@@ -2001,9 +2016,12 @@ class DuplexEpisodeRunner:
                         if callable(launch_fn):
                             launch_fn(*deferred)
                 else:
-                    cell_start_fn = inflight_ctx.get("maybe_launch_cell_start_k2")
-                    if callable(cell_start_fn):
-                        cell_start_fn(str(inflight_ctx.get("code") or ""))
+                    # Never launch cell-start K=2 AFTER motion already finished during streaming
+                    # (eliminates 0.00s-overlap dead-wait launches!).
+                    if self.tracker.is_in_motion or (not interceptor.saw_motion_in_cell):
+                        cell_start_fn = inflight_ctx.get("maybe_launch_cell_start_k2")
+                        if callable(cell_start_fn):
+                            cell_start_fn(str(inflight_ctx.get("code") or ""))
                 ep.turns += 1
                 self.tracker.record_turn(1)
                 if (

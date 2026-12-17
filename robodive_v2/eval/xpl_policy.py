@@ -62,13 +62,13 @@ def build_robodojo_integrated_config(cfg: Mapping[str, Any] | None = None) -> In
     two_hands_raw = _env_or_cfg(raw, "two_hands", None)
     two_hands_val: bool | None = None if two_hands_raw is None else _as_bool(two_hands_raw, True)
 
-    prompt_profile = str(_env_or_cfg(raw, "prompt_profile", "w5_med")).strip().lower()
-    if prompt_profile not in ("off", "arm_a", "arm_b", "arm_c", "w4b_safe", "w4b_fast", "w5_light", "w5_med", "w5_safe", "w5_fast"):
+    prompt_profile = str(_env_or_cfg(raw, "prompt_profile", "w5b_sweet")).strip().lower()
+    if prompt_profile not in ("off", "arm_a", "arm_b", "arm_c", "w4b_safe", "w4b_fast", "w5_light", "w5_med", "w5_safe", "w5_fast", "w5b_sweet"):
         raise ValueError(f"Invalid ROBODIVE_PROMPT_PROFILE={prompt_profile!r}")
     enable_compound = _as_bool(_env_or_cfg(raw, "enable_compound_cell_prompt", True), True) and (
         prompt_profile != "off"
     )
-    enable_hysteresis = _as_bool(_env_or_cfg(raw, "enable_hysteresis_vision_window", True), True)
+    enable_hysteresis = _as_bool(_env_or_cfg(raw, "enable_hysteresis_vision_window", False), False)
     enable_cache_key = _as_bool(_env_or_cfg(raw, "enable_prompt_cache_key", False), False)
     preserve_reasoning = _as_bool(_env_or_cfg(raw, "preserve_reasoning_output", False), False)
 

@@ -341,6 +341,7 @@ def test_wave4b_k2_irreversible_release_ban_and_prompt_profiles(tmp_path: Path) 
     from robodive_v2.duplex.engine import (
         ROBODIVE_V2_PROMPT_ARM_A,
         ROBODIVE_V2_PROMPT_ARM_B,
+        ROBODIVE_V2_PROMPT_W5B_SWEET,
         ROBODIVE_V2_PROMPT_W5_LIGHT,
         ROBODIVE_V2_TWO_HANDS_API_NOTE,
         build_robodive_v2_harness_addendum,
@@ -414,6 +415,7 @@ def test_wave4b_k2_irreversible_release_ban_and_prompt_profiles(tmp_path: Path) 
         "cheese", "box", "doll", "cup", "bottle", "stove", "microwave", "cabinet",
     ]
     for name, txt in (
+        ("w5b_sweet", ROBODIVE_V2_PROMPT_W5B_SWEET),
         ("w5_light", ROBODIVE_V2_PROMPT_W5_LIGHT),
         ("arm_a", ROBODIVE_V2_PROMPT_ARM_A),
         ("arm_b", ROBODIVE_V2_PROMPT_ARM_B),
@@ -603,7 +605,8 @@ def test_wave5_doppio_frame_hub_bimanual_fk_arrival_gate_and_reasoning_replay(tm
     finally:
         runner.double_buffer.close()
 
-    # 5) HysteresisVisionWindow applies ONLY in robodive_v2 (14->4 single-arm, 36->16 dual-arm)
+    # 5) HysteresisVisionWindow is OFF by default (V-W5-5 #241: preserves symmetric 90->60 window),
+    #    and when explicitly enabled applies ONLY in robodive_v2 (14->4 single-arm, 36->16 dual-arm)
     class _ConvStub:
         def __init__(self) -> None:
             self.images_max = 90
@@ -613,16 +616,20 @@ def test_wave5_doppio_frame_hub_bimanual_fk_arrival_gate_and_reasoning_replay(tm
         def event(self, _e) -> None:
             pass
 
+    ep_def = type("Ep", (), {"conv": _ConvStub(), "s": type("S", (), {"two_hands": False})(), "session": type("Sess", (), {"proxy": "proxy"})(), "rec": _RecStub()})()
+    DuplexEpisodeRunner(DuplexConfig(mode="robodive_v2"))._maybe_apply_hysteresis_vision_window(ep_def)
+    assert ep_def.conv.images_max == 90 and ep_def.conv.images_low == 60
+
     ep_s = type("Ep", (), {"conv": _ConvStub(), "s": type("S", (), {"two_hands": False})(), "session": type("Sess", (), {"proxy": "proxy"})(), "rec": _RecStub()})()
-    DuplexEpisodeRunner(DuplexConfig(mode="sync_baseline"))._maybe_apply_hysteresis_vision_window(ep_s)
+    DuplexEpisodeRunner(DuplexConfig(mode="sync_baseline", enable_hysteresis_vision_window=True))._maybe_apply_hysteresis_vision_window(ep_s)
     assert ep_s.conv.images_max == 90 and ep_s.conv.images_low == 60
 
     ep_1 = type("Ep", (), {"conv": _ConvStub(), "s": type("S", (), {"two_hands": False})(), "session": type("Sess", (), {"proxy": "proxy"})(), "rec": _RecStub()})()
-    DuplexEpisodeRunner(DuplexConfig(mode="robodive_v2"))._maybe_apply_hysteresis_vision_window(ep_1)
+    DuplexEpisodeRunner(DuplexConfig(mode="robodive_v2", enable_hysteresis_vision_window=True))._maybe_apply_hysteresis_vision_window(ep_1)
     assert ep_1.conv.images_max == 14 and ep_1.conv.images_low == 4
 
     ep_2 = type("Ep", (), {"conv": _ConvStub(), "s": type("S", (), {"two_hands": True})(), "session": type("Sess", (), {"proxy": "both_proxy"})(), "rec": _RecStub()})()
-    DuplexEpisodeRunner(DuplexConfig(mode="robodive_v2"))._maybe_apply_hysteresis_vision_window(ep_2)
+    DuplexEpisodeRunner(DuplexConfig(mode="robodive_v2", enable_hysteresis_vision_window=True))._maybe_apply_hysteresis_vision_window(ep_2)
     assert ep_2.conv.images_max == 36 and ep_2.conv.images_low == 16
 
     # 6) Symmetric `--preserve-reasoning-output`: OFF by default, includes reasoning.encrypted_content & replays output when ON
