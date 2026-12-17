@@ -633,6 +633,10 @@ class DuplexDispatchInterceptor:
         # (immune to user-defined helper functions like `grip(R, 'open')` that hide from static AST!).
         self.grasp_rev_by_arm: Dict[str, int] = {}
         self.release_rev_by_arm: Dict[str, int] = {}
+        # Wave-9d (#624/#625): track per-arm initial grasp width_m to distinguish thin-walled rims
+        # (< 1.2 cm, where upstream armhost emits false "slipped out" notes while still pinched) from
+        # solid thick objects (>= 1.2 cm) that require immediate P0-A carry-slip cell abort!
+        self.last_grasp_width_m_by_arm: Dict[str, Optional[float]] = {}
         self.home_rev: int = 0
         self.contact_rev: int = 0
         self.saw_runtime_release_in_cell: bool = False
@@ -864,6 +868,11 @@ class DuplexDispatchInterceptor:
             if rt_open:
                 self.saw_runtime_release_in_cell = True
                 self.release_rev_by_arm[rt_arm] = self.release_rev_by_arm.get(rt_arm, 0) + 1
+                if rt_arm == "bimanual":
+                    self.last_grasp_width_m_by_arm["left"] = None
+                    self.last_grasp_width_m_by_arm["right"] = None
+                else:
+                    self.last_grasp_width_m_by_arm[rt_arm] = None
                 if self._on_runtime_state_mutation is not None:
                     self._on_runtime_state_mutation("release", rt_arm)
             if rt_close:
@@ -947,6 +956,14 @@ class DuplexDispatchInterceptor:
                 elif isinstance(kwargs.get("arm"), str) and kwargs["arm"].strip().lower() in ("left", "right"):
                     self.last_motion_arm = kwargs["arm"].strip().lower()
             if op == "gripper" and result is not None:
+                if rt_close:
+                    w_m = getattr(result, "width_m", None)
+                    if w_m is None:
+                        w_m = getattr(result, "width", None)
+                    if isinstance(w_m, (int, float)) and float(w_m) >= 0.0:
+                        self.last_grasp_width_m_by_arm[rt_arm] = float(w_m)
+                    else:
+                        self.last_grasp_width_m_by_arm[rt_arm] = None
                 if rt_close and getattr(result, "holding", None) is False:
                     self.last_grasp_empty = True
             post_fk: Optional[Mapping[str, Any]] = None
@@ -961,12 +978,26 @@ class DuplexDispatchInterceptor:
                 )
                 if slipped:
                     self.last_motion_clean = False
-                    self.last_turn_hard_anomaly = True
-                    self.saw_runtime_slip_in_cell = True
-                    self._slip_blind_block_active = True
-                    self.last_slip_abort_reason = f"carry_slip_detected:{slip_why}"
                     if self._on_runtime_state_mutation is not None:
                         self._on_runtime_state_mutation("slip", rt_arm)
+                    # Wave-9d (#624/#625): only hard-abort remaining statements in the cell for solid
+                    # grasps (`width_m >= 0.012m` or unknown width); thin-walled rims (`< 1.2 cm`) may
+                    # trigger upstream false "slipped out" notes while still pinched and must NOT be killed!
+                    grasp_w = self.last_grasp_width_m_by_arm.get(rt_arm)
+                    if grasp_w is None and rt_arm == "bimanual":
+                        ws = [
+                            float(v)
+                            for k in ("left", "right")
+                            for v in (self.last_grasp_width_m_by_arm.get(k),)
+                            if isinstance(v, (int, float))
+                        ]
+                        grasp_w = min(ws) if ws else None
+                    is_thin_rim_grasp = isinstance(grasp_w, (int, float)) and float(grasp_w) < 0.012
+                    if not is_thin_rim_grasp:
+                        self.last_turn_hard_anomaly = True
+                        self.saw_runtime_slip_in_cell = True
+                        self._slip_blind_block_active = True
+                        self.last_slip_abort_reason = f"carry_slip_detected:{slip_why}"
                 moves_to_check = [result]
                 if op == "both":
                     sub_l = getattr(result, "left", None)

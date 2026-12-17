@@ -1525,6 +1525,55 @@ def test_wave9_codex2_hardening_all_p0_p1() -> None:
     assert ic.saw_runtime_slip_in_cell is False
     assert ic.saw_runtime_release_in_cell is True
 
+    # Wave-9d (#624/#625): thin-walled grasp (`width_m < 0.012m`) MUST NOT trigger P0-A cell abort,
+    # while solid object grasp (`width_m >= 0.012m`) MUST still abort immediately!
+    ic.reset_cell_flags()
+    fk_state["holding"] = False
+
+    def _raw_thin_dispatch(op: str, args: tuple, kwargs: dict):
+        if op == "gripper":
+            fk_state["holding"] = True
+            return SimpleNamespace(holding=True, width_m=0.008, notes=[])
+        if op == "goto":
+            fk_state["holding"] = False
+            return SimpleNamespace(
+                reached=True,
+                blocked=False,
+                notes=["the fingers closed fully: what they held slipped out - look where it went"],
+            )
+        return "ok"
+
+    ic._raw_dispatch = _raw_thin_dispatch
+    ic.dispatch("gripper", ("close",), {})
+    assert ic.last_grasp_width_m_by_arm.get("single") == 0.008
+    ic.dispatch("goto", ((0.3, 0.0, 0.3),), {})
+    assert ic.saw_runtime_slip_in_cell is False
+    assert ic.last_slip_abort_reason is None
+    assert ic._slip_blind_block_active is False
+
+    # Solid object (`width_m = 0.045m >= 0.012m`): MUST abort immediately!
+    ic.reset_cell_flags()
+
+    def _raw_solid_dispatch(op: str, args: tuple, kwargs: dict):
+        if op == "gripper":
+            fk_state["holding"] = True
+            return SimpleNamespace(holding=True, width_m=0.045, notes=[])
+        if op == "goto":
+            fk_state["holding"] = False
+            return SimpleNamespace(
+                reached=True,
+                blocked=False,
+                notes=["the fingers closed fully: what they held slipped out - look where it went"],
+            )
+        return "ok"
+
+    ic._raw_dispatch = _raw_solid_dispatch
+    ic.dispatch("gripper", ("close",), {})
+    ic.dispatch("goto", ((0.3, 0.0, 0.3),), {})
+    assert ic.saw_runtime_slip_in_cell is True
+    assert ic.last_slip_abort_reason is not None and "carry_slip_detected" in ic.last_slip_abort_reason
+    assert ic._slip_blind_block_active is True
+
     # 2) P0-1 (A): holding-only `arms` dict MUST NOT bypass top-level `at` 30cm mismatch!
     ok_fk, why_fk = _fk_within_tolerance(
         {"at": (0.10, 0.00, 0.20), "holding": True, "arms": {"left": {"holding": True}}},
