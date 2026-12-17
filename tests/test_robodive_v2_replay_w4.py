@@ -1131,19 +1131,26 @@ def test_wave8_phase2_opt_in_ablation_switches() -> None:
     from robodive_v2.duplex.engine import DuplexEpisodeRunner, ROBODIVE_V2_PROMPT_W6B_GOLD
     assert "without `t.warning`" in ROBODIVE_V2_PROMPT_W6B_GOLD
     assert "without `t.warning`" in ROBODIVE_V2_PROMPT_W8_FAST
-    # 3) Payload byte budget caps robodive_v2 conv.bytes_max <= 1.65 MiB while leaving sync_baseline untouched
+    # 3) Reactive HTTP 413 recovery: ZERO premature trimming on normal turns (bytes_max stays 10 MiB),
+    #    and when 413 actually fires, trims relative to live_counts()[1] so oldest unpinned images drop cleanly!
     class _ByteConv:
-        def __init__(self) -> None:
+        def __init__(self, live_bytes: int = 2_100_000) -> None:
             self.bytes_max = 10_000_000
-    class _ByteRec:
-        def event(self, _e) -> None:
-            pass
-    ep_b_sync = type("Ep", (), {"conv": _ByteConv(), "rec": _ByteRec()})()
-    DuplexEpisodeRunner(DuplexConfig(mode="sync_baseline"))._maybe_apply_payload_byte_budget(ep_b_sync)
-    assert ep_b_sync.conv.bytes_max == 10_000_000
-    ep_b_v2 = type("Ep", (), {"conv": _ByteConv(), "rec": _ByteRec()})()
-    DuplexEpisodeRunner(DuplexConfig(mode="robodive_v2"))._maybe_apply_payload_byte_budget(ep_b_v2)
-    assert ep_b_v2.conv.bytes_max == 1_650_000
+            self._live_bytes = live_bytes
+            self.trimmed = 0
+        def live_counts(self):
+            return (12, self._live_bytes)
+        def trim(self):
+            if self._live_bytes > self.bytes_max:
+                self.trimmed += 4
+                self._live_bytes = int(self.bytes_max * 0.7)
+                return [2, 3, 4, 5]
+            return []
+    ep_413 = type("Ep", (), {"conv": _ByteConv(2_100_000)})()
+    dropped = DuplexEpisodeRunner._recover_from_413_payload_too_large(ep_413)
+    assert dropped == 4
+    assert ep_413.conv.bytes_max == int(2_100_000 * 0.75)
+    assert ep_413.conv._live_bytes < 1_500_000
     # 4) xhigh allows holding-phase medium & midstream K=2 while high still locks holding_precision_base
     from robodive_v2.duplex.effort_router import AdaptiveEffortRouter, EffortRoutingContext, OnlineLatencyWindow
     lw8 = OnlineLatencyWindow(maxlen=8)

@@ -1925,7 +1925,6 @@ class DuplexEpisodeRunner:
             ep._setup()
             self._maybe_append_streaming_harness_note(ep)
             self._maybe_apply_hysteresis_vision_window(ep)
-            self._maybe_apply_payload_byte_budget(ep)
             self._maybe_wrap_responses_gateway(ep)
             adapter.gateway = ep.gateway
             # Bind live HexaShell dispatch to perception prefetcher once session.open() has run
@@ -2039,22 +2038,33 @@ class DuplexEpisodeRunner:
         except Exception:
             pass
 
-    def _maybe_apply_payload_byte_budget(self, ep: Any) -> None:
-        """Wave-8 Fix-3 (#456/#458): bound live image bytes under 2 MiB gateway limits (robodive_v2 only).
+    @staticmethod
+    def _recover_from_413_payload_too_large(ep: Any) -> int:
+        """Wave-8b reactive HTTP 413 recovery (ZERO premature trimming / ZERO KV-cache bust on normal turns).
 
-        Uses HexaShell's native `Conversation.bytes_max` + hysteresis `trim()` (pins Turn-0 images,
-        leaves normal <1.65 MiB episodes 100% untouched for zero KV-cache impact, and eliminates
-        413 `request_body_too_large` crashes on long/noisy episodes).
+        Only invoked when a gateway actually rejects a request with 413 / `request_body_too_large`.
+        Tightens `ep.conv.bytes_max` relative to current `live_counts()[1]` and invokes HexaShell's
+        native pinned-initial-picture `conv.trim()`, returning the number of dropped images.
         """
-        if self.cfg.mode != "robodive_v2" or ep.conv is None:
-            return
-        cur_max = getattr(ep.conv, "bytes_max", None)
-        if isinstance(cur_max, (int, float)) and cur_max > 1_650_000:
-            ep.conv.bytes_max = 1_650_000
+        conv = getattr(ep, "conv", None)
+        if conv is None or not hasattr(conv, "trim"):
+            return 0
+        cur_max = getattr(conv, "bytes_max", None)
+        if not isinstance(cur_max, (int, float)) or int(cur_max) <= 700_000:
+            return 0
+        live_bytes = int(cur_max)
+        if hasattr(conv, "live_counts"):
             try:
-                ep.rec.event({"kind": "robodive_v2_payload_byte_budget", "bytes_max": 1_650_000})
+                live_bytes = int(conv.live_counts()[1])
             except Exception:
-                pass
+                live_bytes = int(cur_max)
+        ref_bytes = min(int(cur_max), live_bytes) if live_bytes > 0 else int(cur_max)
+        new_max = max(700_000, int(ref_bytes * 0.75))
+        if new_max >= int(cur_max):
+            new_max = max(700_000, int(int(cur_max) * 0.70))
+        conv.bytes_max = new_max
+        dropped = conv.trim()
+        return len(dropped) if dropped else 0
 
     def _maybe_wrap_responses_gateway(self, ep: Any) -> None:
         """Swap HexaShell's Chat Completions Gateway to `/v1/responses` when explicitly configured."""
@@ -2570,14 +2580,6 @@ class DuplexEpisodeRunner:
                     )
                 verify_finish_pending = False
 
-                # Wave-8 Fix-3 (#456/#458): honor native Conversation byte budget before wire()
-                # so long/noisy episodes never cross 2 MiB gateway limits (0 impact on <1.65 MiB turns).
-                if hasattr(ep.conv, "trim"):
-                    try:
-                        ep.conv.trim()
-                    except Exception:
-                        pass
-
                 # Wave-7 ephemeral wrap-up reminder (Agent-S4 pattern, #335): appended ONLY to outgoing
                 # wire copy when <=2 turns or <=40 sim steps remain — NEVER persisted to ep.conv.messages!
                 wire_msgs = ep.conv.wire()
@@ -2624,20 +2626,18 @@ class DuplexEpisodeRunner:
                         return
                     exc_low = str(exc).lower()
                     if (
-                        ("413" in exc_low or "request_body_too_large" in exc_low or "too large" in exc_low)
-                        and ep.conv is not None
-                        and hasattr(ep.conv, "trim")
-                        and isinstance(getattr(ep.conv, "bytes_max", None), (int, float))
-                        and int(ep.conv.bytes_max) > 700_000
+                        "413" in exc_low
+                        or "request_body_too_large" in exc_low
+                        or "too large" in exc_low
+                        or "请求体过大" in exc_low
                     ):
-                        ep.conv.bytes_max = max(700_000, int(int(ep.conv.bytes_max) * 0.70))
-                        dropped_413 = ep.conv.trim()
-                        if dropped_413:
+                        dropped_n = self._recover_from_413_payload_too_large(ep)
+                        if dropped_n > 0:
                             ep.rec.event(
                                 {
                                     "kind": "robodive_v2_413_trim_retry",
-                                    "new_bytes_max": int(ep.conv.bytes_max),
-                                    "dropped": len(dropped_413),
+                                    "new_bytes_max": int(getattr(ep.conv, "bytes_max", 0) or 0),
+                                    "dropped": dropped_n,
                                 }
                             )
                             continue
@@ -2839,17 +2839,19 @@ class DuplexEpisodeRunner:
             # Wave-6/6b P0-1 (#290-3/#292-2): ONLY on hard failed/blocked/NO-EFFECT/empty-grasp turns
             # (excludes benign 5mm `short of target`; <=3/ep + 1.5cm pose cooldown in live_sys1_hook;
             # 0 bytes / 0ms on smooth turns!), attach 1 raw 2.5x pure-RGB FK contact macro crop
-            # (skipped if live image bytes already approach the 2 MiB gateway limit).
+            # (backs off ONLY if a reactive 413 already tightened bytes_max near current live_bytes).
             live_img_bytes = 0
+            cur_bytes_cap = 10_000_000
             if ep.conv is not None and hasattr(ep.conv, "live_counts"):
                 try:
                     live_img_bytes = int(ep.conv.live_counts()[1])
+                    cur_bytes_cap = int(getattr(ep.conv, "bytes_max", 10_000_000) or 10_000_000)
                 except Exception:
                     live_img_bytes = 0
             if (
                 (turn_had_error or interceptor.last_turn_hard_anomaly or interceptor.last_grasp_empty)
                 and (not ep.session.over)
-                and live_img_bytes < 1_450_000
+                and live_img_bytes < max(500_000, cur_bytes_cap - 200_000)
                 and self.live_sys1_hook is not None
                 and hasattr(self.live_sys1_hook, "render_contact_zoom_for_host")
             ):
