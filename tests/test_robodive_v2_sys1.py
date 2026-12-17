@@ -751,7 +751,56 @@ def test_wave3_lookalike_distractor_zero_false_preempt_and_sam3_confirm_and_d07_
         host, subgoal_desc="grasp", verify_mode="grasp_verify", holding_now=False, sim_step=11, turn_id=2, generation=1
     )
     assert ok_empty_grasp is False
+
+    # Asymmetric Visual Anomaly Shield (Wave-3c):
+    # - When holding_now=True (proprioception confirmed) & JEV is mildly uncertain (0.45, FAIL=0.72 < 0.85) -> APPROVE!
+    def _uncertain_transport(url, headers, payload, timeout_s):
+        return 200, {}, json.dumps(
+            {
+                "answers": {
+                    "is_occluded": {"type": "noul", "noul": 0.08},
+                    "subgoal_achieved": {"type": "noul", "noul": 0.45},
+                    "state_changed": {"type": "noul", "noul": 0.70},
+                    "verdict": {"type": "choice", "choice": "FAIL", "probabilities": {"PASS": 0.28, "FAIL": 0.72}},
+                }
+            }
+        )
+
+    v_unc = AsyncSys1Verifier(Sys1Config(backend="jev", enable_silent_finish=True), transport_fn=_uncertain_transport)
+    hook_unc = LiveSimSys1Hook(PureRGBMotionMonitor(), None, sys1_verifier=v_unc, benchmark="liberopro2")
+    ok_grasp_unc, _ = hook_unc.verify_k2_standby_with_jev(
+        host, subgoal_desc="grasp", verify_mode="grasp_verify", holding_now=True, sim_step=12, turn_id=3, generation=1
+    )
+    assert ok_grasp_unc is True
+    # Placement STILL requires strict visual PASS >= 0.80 -> REJECT on uncertain JEV!
+    ok_place_unc, _ = hook_unc.verify_k2_standby_with_jev(
+        host, subgoal_desc="place", verify_mode="placement_verify", holding_now=False, sim_step=13, turn_id=3, generation=1
+    )
+    assert ok_place_unc is False
+
+    # High-confidence visual anomaly (p_subgoal=0.05, FAIL=0.95) -> REJECT even on motion_verify!
+    def _hard_fail_transport(url, headers, payload, timeout_s):
+        return 200, {}, json.dumps(
+            {
+                "answers": {
+                    "is_occluded": {"type": "noul", "noul": 0.05},
+                    "subgoal_achieved": {"type": "noul", "noul": 0.05},
+                    "state_changed": {"type": "noul", "noul": 0.10},
+                    "verdict": {"type": "choice", "choice": "FAIL", "probabilities": {"PASS": 0.05, "FAIL": 0.95}},
+                }
+            }
+        )
+
+    v_hf = AsyncSys1Verifier(Sys1Config(backend="jev", enable_silent_finish=True), transport_fn=_hard_fail_transport)
+    hook_hf = LiveSimSys1Hook(PureRGBMotionMonitor(), None, sys1_verifier=v_hf, benchmark="liberopro2")
+    ok_hf, _ = hook_hf.verify_k2_standby_with_jev(
+        host, subgoal_desc="move", verify_mode="motion_verify", holding_now=False, sim_step=14, turn_id=4, generation=1
+    )
+    assert ok_hf is False
     v_cap.close()
+    v_unc.close()
+    v_hf.close()
+
 
 
 

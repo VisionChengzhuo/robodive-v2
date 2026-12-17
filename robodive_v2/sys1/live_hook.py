@@ -686,7 +686,26 @@ class LiveSimSys1Hook:
             with self._lock:
                 self._telemetry["jev_k2_checks"] += 1
             verdict = v.verify_subgoal_sync(req)
-            approved = bool(verdict.silent_finish and verdict.status == "pass" and not verdict.stale_discarded)
+            # Asymmetric Authority Gate for K=2 standby swap:
+            # - `placement_verify` (open gripper: proprioception cannot prove object landed on target)
+            #   requires strict visual high-confidence `silent_finish` (`>= 0.80`) AND `!holding_now`.
+            # - `grasp_verify` (already physically confirmed `holding_now=True` by gripper sensor) and
+            #   `motion_verify` (already confirmed by FK reach + FrameValidityGate + 0 disturbance)
+            #   use JEV as a Visual Anomaly Shield: approve swap whenever JEV completes cleanly with
+            #   no occlusion (`p_occ < 0.60`) and no high-confidence visual failure (`FAIL >= 0.85`
+            #   or `p_subgoal <= 0.15`), while failing safe to normal System-2 `look()` on timeout/error.
+            if verdict.stale_discarded or verdict.status in ("timeout", "invalid", "loop_blocked"):
+                approved = False
+            elif eff_mode == "placement_verify":
+                approved = bool(verdict.silent_finish and verdict.status == "pass")
+            else:
+                raw_sig = verdict.raw_signals or {}
+                p_occ = float(raw_sig.get("p_occluded", 0.0) or 0.0)
+                p_sg = float(raw_sig.get("p_subgoal_achieved", 0.5) or 0.0)
+                ch = str(raw_sig.get("choice", "") or "").upper()
+                ch_conf = float(raw_sig.get("choice_conf", 0.0) or 0.0)
+                hard_visual_fail = (p_sg <= 0.15) or (ch == "FAIL" and ch_conf >= 0.85)
+                approved = bool((not hard_visual_fail) and p_occ < 0.60)
             with self._lock:
                 if approved:
                     self._telemetry["jev_k2_swaps_approved"] += 1
