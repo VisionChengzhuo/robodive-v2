@@ -53,6 +53,8 @@ class LiveMotionHookConfig:
     # Wave-3 v1-proven object-agnostic guards (directly targeting 8/11 sync48 failures):
     enable_corridor_obstruction_guard: bool = True  # T4j: repeated blocked/short corridor note (>=2 in 5cm XY)
     enable_loaded_lift_soft_breakaway: bool = True  # T5o: softer speed on pure vertical post-grasp lift
+    # Wave-5 zero-step IK unreachable nearby pitch/z hint (prevents NotExecuted -> home() 123-step burns)
+    enable_ik_unreachable_hint: bool = True
     corridor_cluster_xy_m: float = 0.05
     corridor_min_repeats: int = 2
     loaded_lift_speed_mps: float = 0.14
@@ -142,6 +144,7 @@ class Sys0LiveMotionHook:
         is_commit_locked_fn: Optional[Callable[[], bool]] = None,
         consume_pending_receipt_fn: Optional[Callable[[], Optional[Any]]] = None,
         is_tracking_armed_fn: Optional[Callable[[], bool]] = None,
+        get_frame_id_fn: Optional[Callable[[], int]] = None,
     ) -> None:
         self.engine = engine
         self.cfg = config if config is not None else LiveMotionHookConfig()
@@ -149,7 +152,9 @@ class Sys0LiveMotionHook:
         self._is_commit_locked_fn = is_commit_locked_fn
         self._consume_pending_receipt_fn = consume_pending_receipt_fn
         self._is_tracking_armed_fn = is_tracking_armed_fn
+        self._get_frame_id_fn = get_frame_id_fn
         self._frame_seq: int = 0
+        self._generation: int = 0
         self._lock = threading.Lock()
         # Per-pose once-only Pre-Close guard: if System-2 explicitly retries gripper("close")
         # within 3.5cm of an already-intercepted/chased pose, obey System-2 immediately (never loop!).
@@ -171,18 +176,39 @@ class Sys0LiveMotionHook:
             "k4_sequential_fallbacks": 0,
             "corridor_guard_notes": 0,
             "loaded_lift_soft_ramps": 0,
+            "ik_unreachable_hints": 0,
         }
 
     def reset_episode(self) -> None:
         """Clear all per-episode state and counters (zero cross-episode memory)."""
         with self._lock:
             self._frame_seq = 0
+            self._generation = 0
             self._last_pre_close_xy_by_arm.clear()
             self.corridor_tracker.reset()
+            self.engine.preempt_engine.reset()
             for k in self.stats:
                 self.stats[k] = 0
 
+    def on_generation_change(self, generation: int) -> None:
+        """Synchronize Sys0 preemption epoch with Duplex / Sys1 monotonic generation."""
+        gen = max(0, int(generation))
+        with self._lock:
+            self._generation = gen
+        arms = set(self.engine.dual_arm.channels.keys()) | {"single", "left", "right"}
+        for arm in arms:
+            self.engine.preempt_engine.set_generation(arm, gen)
+
     def _next_frame_id(self) -> int:
+        if self._get_frame_id_fn is not None:
+            try:
+                ext_fid = int(self._get_frame_id_fn())
+                if ext_fid > 0:
+                    with self._lock:
+                        self._frame_seq = max(self._frame_seq, ext_fid)
+                    return ext_fid
+            except Exception:
+                pass
         with self._lock:
             self._frame_seq += 1
             return self._frame_seq
@@ -302,6 +328,7 @@ class Sys0LiveMotionHook:
         self.stats["midmotion_rgb_polls"] += 1
         payload = {
             "frame_id": fid,
+            "generation": self._generation,
             "mono_ts": time.monotonic(),
             "sim_step": self._extract_step(state_obj),
             "rgb_by_cam": rgb_by_cam,
@@ -394,6 +421,55 @@ class Sys0LiveMotionHook:
                 self.stats["loaded_lift_soft_ramps"] += 1
         return out_kw
 
+    def _probe_nearby_reachable_hint(
+        self,
+        raw_dispatch: Callable[[str, tuple, dict], Any],
+        dispatch_lock: Any,
+        *,
+        arm: str,
+        p_goal: np.ndarray,
+        base_kwargs: Mapping[str, Any],
+    ) -> Optional[str]:
+        """Probe up to 4 zero-step `dry_run=True` nearby pitch/z candidates on `NotExecuted` (<5ms)."""
+        if not self.cfg.enable_ik_unreachable_hint:
+            return None
+        gx, gy, gz = float(p_goal[0]), float(p_goal[1]), float(p_goal[2])
+        cur_pitch = base_kwargs.get("pitch")
+        probes: List[Tuple[str, Tuple[float, float, float], Optional[float]]] = [
+            ("pitch=65", (gx, gy, gz), 65.0),
+            ("pitch=45", (gx, gy, gz), 45.0),
+            ("z+4cm", (gx, gy, gz + 0.04), None if cur_pitch is None else float(cur_pitch)),
+            ("z+4cm,pitch=65", (gx, gy, gz + 0.04), 65.0),
+        ]
+        found: List[str] = []
+        for label, probe_xyz, probe_pitch in probes:
+            if cur_pitch is not None and probe_pitch is not None and abs(float(cur_pitch) - probe_pitch) < 5.0 and "z+" not in label:
+                continue
+            kw = dict(base_kwargs)
+            kw.pop("xyz", None)
+            kw.pop("by", None)
+            kw.pop("arm", None)
+            kw["dry_run"] = True
+            if probe_pitch is not None:
+                kw["pitch"] = probe_pitch
+            try:
+                with dispatch_lock:
+                    probe_args = (arm, probe_xyz) if self.cfg.benchmark == "robodojo" else (probe_xyz,)
+                    res = raw_dispatch("goto", probe_args, kw)
+                if bool(getattr(res, "reached", False)):
+                    found.append(label)
+                    if len(found) >= 2:
+                        break
+            except Exception:
+                continue
+        if not found:
+            return None
+        self.stats["ik_unreachable_hints"] += 1
+        return (
+            f"[sys0_ik_hint] nearby reachable alternative(s) (0-step dry_run): {', '.join(found)}; "
+            "adjust pitch/clearance instead of calling home()"
+        )
+
     def _dispatch_preemptible_goto(
         self,
         raw_dispatch: Callable[[str, tuple, dict], Any],
@@ -446,8 +522,27 @@ class Sys0LiveMotionHook:
             or cur_at is None
             or p_goal_est is None
         ):
-            with dispatch_lock:
-                mv = raw_dispatch("goto", args, eff_kwargs)
+            try:
+                with dispatch_lock:
+                    mv = raw_dispatch("goto", args, eff_kwargs)
+            except Exception as exc:
+                if (
+                    p_goal_est is not None
+                    and getattr(exc, "kind", None) == "NotExecuted"
+                    and hasattr(exc, "text")
+                ):
+                    hint = self._probe_nearby_reachable_hint(
+                        raw_dispatch,
+                        dispatch_lock,
+                        arm=arm,
+                        p_goal=p_goal_est,
+                        base_kwargs=kw,
+                    )
+                    if hint:
+                        new_text = f"{exc.text}\n  {hint}"
+                        exc.text = new_text
+                        exc.args = (new_text,)
+                raise
             return self._annotate_corridor_guard(arm, mv, target_xyz=p_goal_est)
 
         p_cur = np.asarray(cur_at, dtype=np.float64)
