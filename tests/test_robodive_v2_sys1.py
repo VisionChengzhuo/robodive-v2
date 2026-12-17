@@ -617,5 +617,100 @@ def test_wave2b_live_hook_jev_k2_gate_and_one_shot_pre_descend():
     hook_off.sys1_verifier.close()
 
 
+def test_wave3_lookalike_distractor_zero_false_preempt_and_sam3_confirm_and_d07_note():
+    from types import SimpleNamespace
+
+    pose_gl = np.eye(4)
+    pose_gl[:3, 3] = [0.0, 0.0, 1.0]
+    cam = Camera("agentview", focal=320.0, pose=pose_gl, width=320, height=240)
+
+    def _two_bowl_scene(b1_uv: tuple[int, int], b2_uv: tuple[int, int], occlude_b1: bool = False) -> np.ndarray:
+        im = np.full((240, 320, 3), 145, dtype=np.uint8)
+        im[:35, :] = (65, 70, 80)
+        im[210:, :] = (90, 85, 75)
+        cv2.rectangle(im, (15, 50), (60, 110), (70, 120, 170), -1)
+        # Identical monochrome black bowls #1 and #2
+        for u, v in (b1_uv, b2_uv):
+            cv2.circle(im, (u, v), 14, (25, 25, 25), -1)
+            cv2.circle(im, (u, v), 7, (75, 75, 75), 2)
+        if occlude_b1:
+            # Arm shadow/body partially covers Bowl #1
+            cv2.rectangle(im, (b1_uv[0] - 12, b1_uv[1] - 12), (b1_uv[0] + 8, b1_uv[1] + 12), (210, 210, 210), -1)
+        return im
+
+    class _MockHost:
+        def __init__(self, img, rmask=None):
+            self.img = img
+            self.rmask = np.zeros((240, 320), dtype=bool) if rmask is None else rmask
+            self.depth = False
+
+        def views(self):
+            return {"agentview": SimpleNamespace(image=self.img, camera=cam, robot=self.rmask)}
+
+        def _tcp(self):
+            t = np.eye(4)
+            t[2, 3] = 0.4
+            return t
+
+    # Bowl #1 at (140, 120), identical static distractor Bowl #2 at (190, 120) (~15.6cm away)
+    im0 = _two_bowl_scene((140, 120), (190, 120), occlude_b1=False)
+    pt0 = tuple(float(v) for v in cam.on_plane([(140.0, 120.0)], 0.0)[0])
+    host = _MockHost(im0)
+
+    sam3_mode = {"kind": "accept"}
+
+    def _sam3_confirm(cam_name, uv, rmask):
+        m = np.zeros((240, 320), dtype=bool)
+        if sam3_mode["kind"] == "reject_empty":
+            return None
+        if sam3_mode["kind"] == "reject_robot":
+            m[105:135, 145:175] = True
+            return m
+        # Accurate SAM3 mask centered on real moved Bowl #1 at (168, 120)
+        cv2.circle(m.view(np.uint8), (168, 120), 14, 1, -1)
+        return m
+
+    emitted = []
+    hook = LiveSimSys1Hook(
+        PureRGBMotionMonitor(move_thresh_m=0.025),
+        None,
+        on_preempt=emitted.append,
+        sam3_confirm_fn=_sam3_confirm,
+        benchmark="liberopro2",
+    )
+    hook.on_after_dispatch("measure", ("bowl",), {}, SimpleNamespace(id=1, label="bowl", found=True, center_xyz=pt0, top=0.05), host=host, sim_step=1)
+    assert hook.measured_thing_count() == 1
+    hook.on_before_dispatch("goto", ((pt0[0], pt0[1], 0.08),), {}, host=host)
+    assert hook.has_active_track() is True
+
+    # 1. Arm occludes Bowl #1 -> MUST NOT jump to identical static distractor Bowl #2 (EVEN without robot_mask!)
+    host.img = _two_bowl_scene((140, 120), (190, 120), occlude_b1=True)
+    host.rmask = np.zeros((240, 320), dtype=bool)
+    rep_occ, sig_occ = hook.on_after_dispatch("goto", ((pt0[0], pt0[1], 0.02),), {}, SimpleNamespace(notes=[]), host=host, sim_step=2)
+    assert rep_occ is not None and rep_occ.valid is True
+    assert sig_occ is None and len(emitted) == 0
+
+    # 2. Real D01 move of Bowl #1 from (140,120) -> (168,120) (+8.75cm): Stage-2 SAM3 rejects when empty, accepts & refines when valid!
+    host.img = _two_bowl_scene((168, 120), (190, 120), occlude_b1=False)
+    sam3_mode["kind"] = "reject_empty"
+    _, sig_rej = hook.poll_host_frame(host, sim_step=3)
+    assert sig_rej is None and hook.telemetry_snapshot()["sam3_confirm_rejected"] == 1
+
+    sam3_mode["kind"] = "accept"
+    _, sig_ok = hook.poll_host_frame(host, sim_step=4)
+    assert sig_ok is not None and sig_ok.kind == "target_moved"
+    assert sig_ok.displacement_m >= 0.075
+    assert hook.telemetry_snapshot()["sam3_confirm_accepted"] == 1
+    assert len(emitted) == 1
+
+    # 3. D07 viewpoint shift attaches pure-RGB sensor-gate advisory note to Move.notes
+    host.img = np.flip(np.rot90(_textured_rgb(h=240, w=320, seed=123), 2), axis=1)
+    mv_res = SimpleNamespace(notes=[])
+    rep_d07, sig_d07 = hook.on_after_dispatch("goto", ((pt0[0], pt0[1], 0.08),), {}, mv_res, host=host, sim_step=5)
+    assert rep_d07 is not None and rep_d07.viewpoint_shift is True and sig_d07 is None
+    assert any("sys1_sensor_gate" in n and "viewpoint shifted" in n for n in mv_res.notes)
+
+
+
 
 

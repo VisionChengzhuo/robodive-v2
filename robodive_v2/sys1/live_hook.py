@@ -22,7 +22,7 @@ from typing import Any, Callable, Dict, Mapping, Optional, Sequence, Tuple
 
 import numpy as np
 
-from .motion_monitor import FrameValidityReport, PureRGBMotionMonitor
+from .motion_monitor import FrameValidityReport, PureRGBMotionMonitor, _ray_plane_world
 from .types import ActionCandidate, ArmName, FrameEnvelope, JevVerdict, PreemptSignal, SubgoalVerifyRequest
 
 
@@ -145,15 +145,19 @@ class LiveSimSys1Hook:
         *,
         sys1_verifier: Any = None,
         on_preempt: Optional[Callable[[PreemptSignal], Any]] = None,
+        sam3_confirm_fn: Optional[Callable[[str, Tuple[float, float], Optional[np.ndarray]], Optional[np.ndarray]]] = None,
         benchmark: str = "liberopro2",
         enable_motion_monitor: bool = True,
+        enable_sam3_preempt_confirm: bool = True,
     ) -> None:
         self.motion_monitor = motion_monitor
         self.perception_facade = perception_facade
         self.sys1_verifier = sys1_verifier
         self.on_preempt = on_preempt
+        self.sam3_confirm_fn = sam3_confirm_fn
         self.benchmark = str(benchmark or "liberopro2").strip().lower()
         self.enable_motion_monitor = bool(enable_motion_monitor)
+        self.enable_sam3_preempt_confirm = bool(enable_sam3_preempt_confirm)
         self._preferred_cams = ("agentview", "head") if self.benchmark == "liberopro2" else ("head", "agentview")
         self._default_arm: ArmName = "single" if self.benchmark == "liberopro2" else "left"
         self._lock = threading.Lock()
@@ -170,6 +174,8 @@ class LiveSimSys1Hook:
             "d10_frozen": 0,
             "d07_viewpoint": 0,
             "preempt_emitted": 0,
+            "sam3_confirm_accepted": 0,
+            "sam3_confirm_rejected": 0,
             "jev_k2_checks": 0,
             "jev_k2_swaps_approved": 0,
             "jev_k2_fallbacks": 0,
@@ -199,6 +205,11 @@ class LiveSimSys1Hook:
     def has_active_track(self) -> bool:
         """Whether `PureRGBMotionMonitor` currently has an armed target track."""
         return self.motion_monitor._target is not None
+
+    def measured_thing_count(self) -> int:
+        """Number of distinct Things measured in the current episode (for Wave-3 K=2 Scheme A gate)."""
+        with self._lock:
+            return len(self._measured_targets)
 
     def peek_pending_preempt(self) -> Optional[PreemptSignal]:
         """Inspect latest unconsumed pure-RGB `PreemptSignal` (e.g. tail of `goto` before `gripper`)."""
@@ -334,13 +345,33 @@ class LiveSimSys1Hook:
             if op not in ("goto", "wait", "both") or kwargs.get("dry_run"):
                 return None, None
 
-            return self.poll_host_frame(
+            val_rep, sig = self.poll_host_frame(
                 host,
                 sim_step=sim_step,
                 turn_id=turn_id,
                 generation=generation,
                 commit_locked=commit_locked,
             )
+            # Attach pure-RGB sensor-gate advisory note on Move/Wait results when D07/D08/D10 fires
+            # (100% object-agnostic, pure RGB, helps System-2 switch to wrist cam without wasting turns).
+            if val_rep is not None and not val_rep.valid and result is not None:
+                notes = getattr(result, "notes", None)
+                if isinstance(notes, list):
+                    cam_lbl = self.default_head_cam()
+                    if val_rep.viewpoint_shift:
+                        notes.append(
+                            f"[sys1_sensor_gate] {cam_lbl} viewpoint shifted mid-episode (background structure break): "
+                            f"{cam_lbl} calibration/to_world may be stale; verify with wrist camera."
+                        )
+                    elif val_rep.blackout_or_low_var:
+                        notes.append(
+                            f"[sys1_sensor_gate] {cam_lbl} frame blacked out/saturated; rely on alternate camera."
+                        )
+                    elif val_rep.frozen_frame:
+                        notes.append(
+                            f"[sys1_sensor_gate] {cam_lbl} frame appears frozen despite robot motion; treat pixels as stale."
+                        )
+            return val_rep, sig
         except Exception:
             with self._lock:
                 self._telemetry["hook_errors"] += 1
@@ -398,6 +429,11 @@ class LiveSimSys1Hook:
                 self.perception_facade.on_motion_or_disturbance(fid + 1, frozen_frame=True)
             return val_rep, None
 
+        if sig is not None and sig.kind == "target_moved" and self.enable_sam3_preempt_confirm:
+            sig = self._confirm_target_moved_with_sam3(
+                sig, host=host, cam=cam, rgb=rgb, camera=camera, robot_mask=robot_mask
+            )
+
         if sig is not None:
             with self._lock:
                 self._telemetry["preempt_emitted"] += 1
@@ -405,6 +441,106 @@ class LiveSimSys1Hook:
             if self.on_preempt is not None:
                 self.on_preempt(sig)
         return val_rep, sig
+
+    def _confirm_target_moved_with_sam3(
+        self,
+        sig: PreemptSignal,
+        *,
+        host: Any,
+        cam: str,
+        rgb: np.ndarray,
+        camera: Any,
+        robot_mask: Optional[np.ndarray],
+    ) -> Optional[PreemptSignal]:
+        """Stage-2 (~40ms) local SAM 3 non-robot mask confirmation & 3D refinement for `target_moved`."""
+        target_spec = self.motion_monitor._target
+        if target_spec is None or camera is None or sig.new_target_xyz is None:
+            return sig
+        scene = getattr(host, "scene", None) or getattr(self.perception_facade, "scene", None)
+        has_live_sam3 = scene is not None and hasattr(scene, "view") and hasattr(scene, "segment")
+        if self.sam3_confirm_fn is None and not has_live_sam3:
+            return sig
+
+        px = camera.pixel(sig.new_target_xyz) if hasattr(camera, "pixel") else None
+        if px is None:
+            return sig
+        u_c, v_c = float(px[0]), float(px[1])
+        h, w = rgb.shape[:2]
+        mask: Optional[np.ndarray] = None
+        try:
+            if self.sam3_confirm_fn is not None:
+                mask = self.sam3_confirm_fn(cam, (u_c, v_c), robot_mask)
+            elif has_live_sam3:
+                view = scene.view(cam)
+                segs = scene.segment(view, points=[(int(round(u_c)), int(round(v_c)))], labels=[1])
+                if segs:
+                    best_seg = max(segs, key=lambda s: float(getattr(s, "score", 0.0)))
+                    mask = np.asarray(best_seg.mask, dtype=bool)
+        except Exception:
+            # Never crash on SAM3 hiccup; fail-safe to rejecting uncertain candidate
+            with self._lock:
+                self._telemetry["sam3_confirm_rejected"] += 1
+            return None
+
+        if mask is None or mask.shape != (h, w):
+            with self._lock:
+                self._telemetry["sam3_confirm_rejected"] += 1
+            return None
+
+        raw_area = int(np.count_nonzero(mask))
+        if raw_area < 40 or raw_area > int(0.35 * h * w):
+            with self._lock:
+                self._telemetry["sam3_confirm_rejected"] += 1
+            return None
+
+        clean_mask = mask
+        if robot_mask is not None and robot_mask.shape == (h, w):
+            rm = np.asarray(robot_mask, dtype=bool)
+            rob_overlap = float(np.count_nonzero(mask & rm)) / float(max(1, raw_area))
+            if rob_overlap > 0.25:
+                with self._lock:
+                    self._telemetry["sam3_confirm_rejected"] += 1
+                return None
+            clean_mask = mask & ~rm
+
+        ys, xs = np.nonzero(clean_mask)
+        if xs.size < 25:
+            with self._lock:
+                self._telemetry["sam3_confirm_rejected"] += 1
+            return None
+
+        cu, cv = float(np.median(xs)), float(np.median(ys))
+        refined_pt = _ray_plane_world(camera, cu, cv, target_spec.plane_z)
+        if refined_pt is None or not np.all(np.isfinite(refined_pt)):
+            with self._lock:
+                self._telemetry["sam3_confirm_rejected"] += 1
+            return None
+
+        old_pt = np.asarray(target_spec.target_xyz, dtype=np.float64)
+        delta = refined_pt - old_pt
+        horiz_disp = math.hypot(float(delta[0]), float(delta[1]))
+        if horiz_disp < self.motion_monitor.move_thresh_m:
+            with self._lock:
+                self._telemetry["sam3_confirm_rejected"] += 1
+            return None
+
+        with self._lock:
+            self._telemetry["sam3_confirm_accepted"] += 1
+        return PreemptSignal(
+            event_id=sig.event_id,
+            kind=sig.kind,
+            arm=sig.arm,
+            frame_id=sig.frame_id,
+            mono_ts=sig.mono_ts,
+            generation=sig.generation,
+            anchor_id=sig.anchor_id,
+            new_target_xyz=(round(float(refined_pt[0]), 4), round(float(refined_pt[1]), 4), round(float(refined_pt[2]), 4)),
+            delta_xyz_m=(round(float(delta[0]), 4), round(float(delta[1]), 4), round(float(delta[2]), 4)),
+            displacement_m=round(horiz_disp, 4),
+            occluded=False,
+            obstacle_provenance="pure_rgb_triangulation",
+            confidence=round(min(0.99, max(sig.confidence, 0.85)), 4),
+        )
 
     def capture_cell_before_frame(
         self,

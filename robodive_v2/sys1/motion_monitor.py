@@ -218,7 +218,11 @@ class PureRGBMotionMonitor:
         move_thresh_m: float = 0.025,
         search_radius_px: int = 64,
         patch_half_px: int = 10,
-        min_zncc: float = 0.60,
+        min_zncc: float = 0.45,
+        origin_still_zncc_max: float = 0.50,
+        min_zncc_margin: float = 0.25,
+        min_spot_change_l1: float = 15.0,
+        max_origin_robot_frac: float = 0.15,
         obstacle_diff_thresh: float = 38.0,
         obstacle_min_area_frac: float = 0.015,
     ) -> None:
@@ -226,6 +230,10 @@ class PureRGBMotionMonitor:
         self.search_radius_px = int(search_radius_px)
         self.patch_half_px = int(patch_half_px)
         self.min_zncc = float(min_zncc)
+        self.origin_still_zncc_max = float(origin_still_zncc_max)
+        self.min_zncc_margin = float(min_zncc_margin)
+        self.min_spot_change_l1 = float(min_spot_change_l1)
+        self.max_origin_robot_frac = float(max_origin_robot_frac)
         self.obstacle_diff_thresh = float(obstacle_diff_thresh)
         self.obstacle_min_area_frac = float(obstacle_min_area_frac)
         self.validity_gate = FrameValidityGate()
@@ -319,6 +327,37 @@ class PureRGBMotionMonitor:
         if (x1 - x0) < (2 * r + 3) or (y1 - y0) < (2 * r + 3):
             return val_rep, None
 
+        # Guard A (Origin Occlusion): If the robot arm/gripper now overlaps the original target
+        # spot (u0, v0), never mistake self-occlusion for target teleportation!
+        orig_in_bounds = (u0 - r >= 0 and u0 + r < w and v0 - r >= 0 and v0 + r < h)
+        if not orig_in_bounds:
+            return val_rep, None
+        rm_bool = None
+        if robot_mask is not None and np.asarray(robot_mask).shape == (h, w):
+            # Dilate FK RobotPixels slightly (radius 5px) to shield arm edges & close cast shadows
+            rm_raw = np.asarray(robot_mask, dtype=np.uint8)
+            k_dil = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (11, 11))
+            rm_bool = cv2.dilate(rm_raw, k_dil) > 0
+        if rm_bool is not None:
+            orig_rm = rm_bool[v0 - r : v0 + r + 1, u0 - r : u0 + r + 1]
+            if float(np.mean(orig_rm)) > self.max_origin_robot_frac:
+                return val_rep, None
+
+        # Guard B (Origin Must Have Visually Changed): if the object truly moved away from
+        # (u0, v0), the original patch MUST differ visually from `_baseline_rgb`.
+        if self._baseline_rgb is not None and self._baseline_rgb.shape == rgb.shape:
+            orig_diff = np.abs(
+                rgb[v0 - r : v0 + r + 1, u0 - r : u0 + r + 1].astype(np.float32)
+                - self._baseline_rgb[v0 - r : v0 + r + 1, u0 - r : u0 + r + 1].astype(np.float32)
+            ).mean(axis=2)
+            if rm_bool is not None:
+                vis = ~rm_bool[v0 - r : v0 + r + 1, u0 - r : u0 + r + 1]
+                orig_l1 = float(orig_diff[vis].mean()) if int(np.count_nonzero(vis)) >= 16 else 0.0
+            else:
+                orig_l1 = float(orig_diff.mean())
+            if orig_l1 < self.min_spot_change_l1:
+                return val_rep, None
+
         lab = cv2.cvtColor(rgb, cv2.COLOR_RGB2LAB).astype(np.float32)
         roi = lab[y0:y1, x0:x1]
         # Template match on active-variance L/a/b channels via normalized cross-correlation (<1ms CPU).
@@ -333,19 +372,57 @@ class PureRGBMotionMonitor:
         for ch_i, wt in active:
             m_ch = cv2.matchTemplate(roi[:, :, ch_i], tpl[:, :, ch_i], cv2.TM_CCOEFF_NORMED)
             res_sum += float(wt / w_tot) * np.nan_to_num(m_ch, nan=0.0, posinf=0.0, neginf=0.0)
-        _, max_val, _, max_loc = cv2.minMaxLoc(res_sum)
+
+        # Guard C (Origin Still Present): check ZNCC within +-3px of original (u0, v0);
+        # if target is still sitting at origin, never jump to a lookalike distractor!
+        ox_c = max(0, min(res_sum.shape[1] - 1, (u0 - r) - x0))
+        oy_c = max(0, min(res_sum.shape[0] - 1, (v0 - r) - y0))
+        origin_patch_scores = res_sum[
+            max(0, oy_c - 3) : min(res_sum.shape[0], oy_c + 4),
+            max(0, ox_c - 3) : min(res_sum.shape[1], ox_c + 4),
+        ]
+        origin_zncc = float(np.max(origin_patch_scores)) if origin_patch_scores.size > 0 else 0.0
+        if origin_zncc >= self.origin_still_zncc_max:
+            return val_rep, None
+
+        # Guard E (Change-Masked Search): BEFORE finding the peak, mask out EVERY candidate
+        # location that did NOT visually change vs `_baseline_rgb` (or overlaps robot_mask).
+        # This mathematically prevents jumping to an identical static distractor (e.g., Bowl #2
+        # already sitting on the table in frame 0) while allowing real perspective-rotated moves!
+        res_search = res_sum.copy()
+        if self._baseline_rgb is not None and self._baseline_rgb.shape == rgb.shape:
+            diff_roi = np.abs(
+                rgb[y0:y1, x0:x1].astype(np.float32) - self._baseline_rgb[y0:y1, x0:x1].astype(np.float32)
+            ).mean(axis=2)
+            box_diff = cv2.blur(diff_roi, (2 * r + 1, 2 * r + 1))[r : roi.shape[0] - r, r : roi.shape[1] - r]
+            if box_diff.shape == res_search.shape:
+                res_search = np.where(box_diff >= self.min_spot_change_l1, res_search, -1.0)
+        if rm_bool is not None:
+            rm_roi = rm_bool[y0:y1, x0:x1].astype(np.float32)
+            box_rm = cv2.blur(rm_roi, (2 * r + 1, 2 * r + 1))[r : roi.shape[0] - r, r : roi.shape[1] - r]
+            if box_rm.shape == res_search.shape:
+                res_search = np.where(box_rm <= self.max_origin_robot_frac, res_search, -1.0)
+
+        _, max_val, _, max_loc = cv2.minMaxLoc(res_search)
         best_u = float(x0 + max_loc[0] + r)
         best_v = float(y0 + max_loc[1] + r)
 
-        # Reject matches falling on the robot's own pixels
-        if robot_mask is not None:
-            rm = np.asarray(robot_mask, dtype=bool)
-            bi, bj = max(0, min(w - 1, int(round(best_u)))), max(0, min(h - 1, int(round(best_v))))
-            if rm[bj, bi]:
+        # Guard D (Peak Dominance): new changed-region match must exceed min_zncc AND beat origin by margin
+        if float(max_val) < self.min_zncc or (float(max_val) - origin_zncc) < self.min_zncc_margin:
+            return val_rep, None
+
+        # Reject matches falling on the robot's own pixels (check full patch overlap)
+        bi, bj = max(0, min(w - 1, int(round(best_u)))), max(0, min(h - 1, int(round(best_v))))
+        if rm_bool is not None:
+            if rm_bool[bj, bi]:
+                return val_rep, None
+            nx0, nx1 = max(0, bi - r), min(w, bi + r + 1)
+            ny0, ny1 = max(0, bj - r), min(h, bj + r + 1)
+            if float(np.mean(rm_bool[ny0:ny1, nx0:nx1])) > self.max_origin_robot_frac:
                 return val_rep, None
 
         cam_model = envelope.camera_calib.get(cam)
-        if float(max_val) >= self.min_zncc and cam_model is not None:
+        if cam_model is not None:
             new_pt = _ray_plane_world(cam_model, best_u, best_v, self._target.plane_z)
             if new_pt is not None:
                 old_pt = np.asarray(self._target.target_xyz, dtype=np.float64)
