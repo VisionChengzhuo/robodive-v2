@@ -881,8 +881,12 @@ class DuplexEpisodeRunner:
                     return st
                 at = getattr(st, "at", None)
                 angles = getattr(st, "angles", None)
+                holding = getattr(st, "holding", None)
                 if at is not None:
-                    return {"at": tuple(at), "angles": tuple(angles) if angles is not None else ()}
+                    out_fk: Dict[str, Any] = {"at": tuple(at), "angles": tuple(angles) if angles is not None else ()}
+                    if holding is not None:
+                        out_fk["holding"] = bool(holding)
+                    return out_fk
             except Exception:
                 pass
             return {}
@@ -1411,12 +1415,55 @@ class DuplexEpisodeRunner:
                     and not disturbance_seen_in_turn[0]
                 ):
                     try:
-                        approved, _verdict = self.live_sys1_hook.verify_k2_standby_with_jev(
+                        cell_code = str(inflight_ctx.get("code") or "")
+                        has_grip_open = "gripper(" in cell_code and ("'open'" in cell_code or '"open"' in cell_code)
+                        has_grip_close = "gripper(" in cell_code and ("'close'" in cell_code or '"close"' in cell_code)
+                        if has_grip_open:
+                            sg_desc = (
+                                "Confirm the robot gripper opened cleanly at the commanded spot "
+                                "without colliding or knocking scene objects over."
+                            )
+                            v_mode = "placement_verify"
+                        elif has_grip_close:
+                            sg_desc = (
+                                "Confirm the robot executed its grasp and lift motion cleanly "
+                                "without collision, tip-over, or unexpected scene disturbance."
+                            )
+                            v_mode = "subgoal_verify"
+                        else:
+                            sg_desc = (
+                                "Confirm the robot arm smoothly moved to its commanded intermediate waypoint "
+                                "without collision or unexpected displacement of scene objects."
+                            )
+                            v_mode = "subgoal_verify"
+                        holding_now = None
+                        try:
+                            cur_fk_now = get_current_fk()
+                            if "holding" in cur_fk_now:
+                                holding_now = bool(cur_fk_now["holding"])
+                        except Exception:
+                            holding_now = None
+                        approved, verdict = self.live_sys1_hook.verify_k2_standby_with_jev(
                             getattr(ep.session, "host", None),
-                            subgoal_desc=f"Confirm motion completed cleanly for: {ep.session.instruction}",
+                            subgoal_desc=sg_desc,
+                            holding_now=holding_now,
+                            verify_mode=v_mode,
                             sim_step=int(ep.session.step or 0),
                             turn_id=ep.turns,
                             generation=self.safety.generation,
+                        )
+                        ep.rec.event(
+                            {
+                                "kind": "jev_k2_gate",
+                                "turn": ep.turns,
+                                "approved": bool(approved),
+                                "verify_mode": v_mode,
+                                "status": getattr(verdict, "status", None),
+                                "confidence": getattr(verdict, "confidence", None),
+                                "latency_s": getattr(verdict, "latency_s", None),
+                                "reason": getattr(verdict, "reason", None),
+                                "raw_signals": getattr(verdict, "raw_signals", None),
+                            }
                         )
                         if approved:
                             effective_barrier = False
