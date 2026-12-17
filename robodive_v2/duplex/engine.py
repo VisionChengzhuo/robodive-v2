@@ -149,6 +149,8 @@ ROBODIVE_V2_TWO_HANDS_API_NOTE = """
   - Set `together=True` when both arms should start and finish on the same step (synchronized bimanual motion); leave `together=False` for independent parallel motions.
   - Returns `Both` with `.left`, `.right` (`Move` or `Grip`), and `.steps`.
   - Prefer `robot.both(...)` whenever two arms can approach, grasp, lift, transit, or retract independently and collision-free in parallel, instead of executing serial single-arm moves across separate turns.
+  - Pure kinematic envelope note: at elevated `z >= 0.98m` or far forward reach, steep downward `pitch=90` often hits wrist/elbow limits (prefer `pitch=45..65` or lower `z` and verify boundary poses with `dry_run=True`); maximum jaw opening is `~88mm` (grip across the narrower axis).
+  - Workspace hygiene: retract an idle arm cleanly when it obstructs the active arm's transit or camera view, and avoid releasing while the gripper is still moving.
 """
 
 
