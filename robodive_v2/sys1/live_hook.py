@@ -216,7 +216,9 @@ class LiveSimSys1Hook:
             if matched is None:
                 return
             target_xyz = matched["center_xyz"]
-            plane_z = float(matched.get("top_z", target_xyz[2]))
+            # Align ray-plane intersection plane_z with projected target_xyz[2] so static tall
+            # objects (top_z != center_z) have zero monocular parallax / Z-offset bias.
+            plane_z = float(target_xyz[2])
             px = camera.pixel(target_xyz) if hasattr(camera, "pixel") else None
             if px is None:
                 return

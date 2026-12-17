@@ -259,10 +259,15 @@ class PureRGBMotionMonitor:
         r = self.patch_half_px
         if u - r < 0 or u + r >= w or v - r < 0 or v + r >= h:
             return False
+        if robot_mask is not None and np.asarray(robot_mask).ndim == 2:
+            rm_patch = np.asarray(robot_mask, dtype=bool)[v - r : v + r + 1, u - r : u + r + 1]
+            if rm_patch.size > 0 and float(np.mean(rm_patch)) > 0.35:
+                return False
+        val_rep = self.validity_gate.check(cam, arr, robot_mask=robot_mask, tcp_xyz=tcp_xyz, is_heartbeat=False)
+        if not val_rep.valid:
+            return False
         lab = cv2.cvtColor(arr, cv2.COLOR_RGB2LAB).astype(np.float32)
         patch = lab[v - r : v + r + 1, u - r : u + r + 1].copy()
-        self.validity_gate.reset()
-        self.validity_gate.check(cam, arr, robot_mask=robot_mask, tcp_xyz=tcp_xyz, is_heartbeat=False)
         self._baseline_rgb = arr.copy()
         self._target = TrackedTargetSpec(
             anchor_id=str(anchor_id),
@@ -283,19 +288,21 @@ class PureRGBMotionMonitor:
         corridor_uv_roi: Optional[Tuple[int, int, int, int]] = None,
     ) -> Tuple[FrameValidityReport, Optional[PreemptSignal]]:
         """Evaluate an incoming pure-RGB frame; returns `(validity_report, optional PreemptSignal)`."""
-        if self._target is None or self._target.cam not in envelope.rgb_by_cam:
-            return FrameValidityReport(valid=True, reason="no_active_track"), None
+        if not envelope.rgb_by_cam:
+            return FrameValidityReport(valid=True, reason="no_rgb_frame"), None
 
-        cam = self._target.cam
+        cam = self._target.cam if (self._target is not None and self._target.cam in envelope.rgb_by_cam) else next(iter(envelope.rgb_by_cam.keys()))
         rgb = np.asarray(envelope.rgb_by_cam[cam], dtype=np.uint8)[:, :, :3]
         robot_mask = envelope.robot_masks_by_cam.get(cam)
         tcp_xyz = envelope.fk_state.get("tcp_xyz")
 
-        # Mandatory 4-Item Frame-Validity Gate before any disturbance detection!
+        # Mandatory 4-Item Frame-Validity Gate ALWAYS runs (even when no track is armed yet)!
         val_rep = self.validity_gate.check(
             cam, rgb, robot_mask=robot_mask, tcp_xyz=tcp_xyz, is_heartbeat=envelope.is_heartbeat
         )
         if not val_rep.valid:
+            return val_rep, None
+        if self._target is None or self._target.cam != cam:
             return val_rep, None
         # Never preempt an active commit_lock contact phase from visual tracking
         if commit_locked:
@@ -314,13 +321,18 @@ class PureRGBMotionMonitor:
 
         lab = cv2.cvtColor(rgb, cv2.COLOR_RGB2LAB).astype(np.float32)
         roi = lab[y0:y1, x0:x1]
-        # Template match on L + a + b channels via normalized cross-correlation (fast <1ms CPU!)
+        # Template match on active-variance L/a/b channels via normalized cross-correlation (<1ms CPU).
+        # Redistribute weights off flat monochrome channels (e.g., white mug / black bowl where a/b std ~ 0).
         tpl = self._target.ref_lab_patch
         res_sum = np.zeros((roi.shape[0] - tpl.shape[0] + 1, roi.shape[1] - tpl.shape[1] + 1), dtype=np.float32)
-        weights = (0.3, 0.35, 0.35)
-        for ch_i, wt in enumerate(weights):
+        base_weights = (0.30, 0.35, 0.35)
+        active = [(i, w_i) for i, w_i in enumerate(base_weights) if float(np.std(tpl[:, :, i])) >= 1.5]
+        if not active:
+            active = [(0, 1.0)]
+        w_tot = sum(w_i for _, w_i in active)
+        for ch_i, wt in active:
             m_ch = cv2.matchTemplate(roi[:, :, ch_i], tpl[:, :, ch_i], cv2.TM_CCOEFF_NORMED)
-            res_sum += float(wt) * m_ch
+            res_sum += float(wt / w_tot) * np.nan_to_num(m_ch, nan=0.0, posinf=0.0, neginf=0.0)
         _, max_val, _, max_loc = cv2.minMaxLoc(res_sum)
         best_u = float(x0 + max_loc[0] + r)
         best_v = float(y0 + max_loc[1] + r)
