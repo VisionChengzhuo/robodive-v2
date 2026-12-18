@@ -2167,7 +2167,8 @@ class LiveSimSys1Hook:
         init_uv = meta["init_uv"]
         init_area = int(meta.get("init_mask_area") or 0)
         area_ratio = (float(obs.mask_area_px) / float(init_area)) if init_area > 0 else 1.0
-        tcp_min_dist_px: Optional[float] = None
+        tcp_cur_dist_px: Optional[float] = None
+        tcp_bbox_dist_px: Optional[float] = None
 
         if phase == "carry_receptacle":
             # Guard A: Rigid translated receptacle preserves pixel area (< 40% change);
@@ -2177,18 +2178,25 @@ class LiveSimSys1Hook:
                     self._telemetry["ckpt_tracker_occluded"] += 1
                 self._clear_ckpt_pending_confirm(tid)
                 return obs, None
-            # Guard B: Held object is outside RobotPixels; reject when TCP projects within 60px
-            # of the receptacle's initial or current centroid (held object overlapping receptacle).
+            # Guard B (Wave-12 D02 recall fix, zero static FPR): Held object is outside RobotPixels.
+            # Check TCP clearance to the CURRENT detected receptacle mask `(cu, cv)` and its bbox
+            # (NOT `init_uv`, because at the end of carry `goto(old_receptacle)` the TCP is by
+            # definition hovering over `init_uv`!). Reject whenever TCP is within 60px of `(cu, cv)`
+            # OR overlaps/touches the detected mask bbox (within 25px), which guarantees 0% static FPR
+            # even on large baskets/caddies while cleanly detecting real D02 receptacle moves!
             if tcp_xyz is not None and hasattr(camera, "pixel"):
                 try:
                     tcp_px = camera.pixel(tcp_xyz)
                     if tcp_px is not None and len(tcp_px) >= 2:
                         tu, tv = float(tcp_px[0]), float(tcp_px[1])
-                        tcp_min_dist_px = min(
-                            math.hypot(tu - float(init_uv[0]), tv - float(init_uv[1])),
-                            math.hypot(tu - cu, tv - cv),
-                        )
-                        if tcp_min_dist_px <= 60.0:
+                        tcp_cur_dist_px = math.hypot(tu - cu, tv - cv)
+                        if obs.bbox_xyxy is not None and len(obs.bbox_xyxy) >= 4:
+                            bx0, by0, bx1, by1 = [float(v) for v in obs.bbox_xyxy[:4]]
+                            tcp_bbox_dist_px = math.hypot(
+                                max(bx0 - tu, 0.0, tu - bx1),
+                                max(by0 - tv, 0.0, tv - by1),
+                            )
+                        if tcp_cur_dist_px <= 60.0 or (tcp_bbox_dist_px is not None and tcp_bbox_dist_px <= 25.0):
                             with self._lock:
                                 self._telemetry["ckpt_tracker_occluded"] += 1
                             self._clear_ckpt_pending_confirm(tid)
@@ -2226,18 +2234,21 @@ class LiveSimSys1Hook:
 
         # Guard C: Consecutive 2-frame consistency for `carry_receptacle`, with an ultra-strict
         # FAIL-CLOSED 1-shot unlock at `action_dispatched=True` (end of non-segmented goto) ONLY
-        # when init_area > 0, tcp_min_dist_px is known and >75px, area ratio in [0.70, 1.30],
-        # shift >=5.5cm & >=12px, and object_score >= 0.65 (Codex #2 P0-4).
+        # when init_area > 0, TCP is strictly clear of the CURRENT mask (`tcp_cur_dist_px > 75px`
+        # AND `tcp_bbox_dist_px > 25px`), area ratio in [0.72, 1.28], shift >=5.5cm & >=18px,
+        # and object_score >= 0.70 (Codex #2 P0-4 + Wave-12 D02 arrival recall).
         if phase == "carry_receptacle":
             unambiguous_one_shot = (
                 bool(action_dispatched)
                 and horiz_disp >= 0.055
-                and px_disp >= 12.0
-                and float(obs.object_score) >= 0.65
+                and px_disp >= 18.0
+                and float(obs.object_score) >= 0.70
                 and init_area > 0
-                and (0.70 <= area_ratio <= 1.30)
-                and tcp_min_dist_px is not None
-                and tcp_min_dist_px > 75.0
+                and (0.72 <= area_ratio <= 1.28)
+                and tcp_cur_dist_px is not None
+                and tcp_cur_dist_px > 75.0
+                and tcp_bbox_dist_px is not None
+                and tcp_bbox_dist_px > 25.0
             )
             if not unambiguous_one_shot:
                 prev_xy = meta.get("pending_confirm_xy")

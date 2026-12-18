@@ -1643,7 +1643,9 @@ def test_wave8_live_hook_checkpoint_tracker_carry_receptacle_and_async_silent_fi
     _, sig_shrink = hook.poll_host_frame(host, sim_step=14, generation=2)
     assert sig_shrink is None
     state["rad"] = 14
-    host.tcp = (p_rec[0], p_rec[1], 0.12)  # TCP directly above receptacle (<60px) -> held-object occlusion, 0 false preempt!
+    # TCP directly above current detected mask `(240, 120)` (<60px / overlapping bbox) -> held-object occlusion, 0 false preempt!
+    p_moved_cur = tuple(float(v) for v in cam.on_plane([(240.0, 120.0)], 0.0)[0])
+    host.tcp = (p_moved_cur[0], p_moved_cur[1], 0.12)
     im_carry_near = im_carry.copy()
     cv2.circle(im_carry_near, (150, 120), 10, (70, 70, 80), -1)
     host.img = im_carry_near
@@ -2293,6 +2295,86 @@ def test_wave11_codex5_p0e_sidecar_and_p0c_capture_binding_refusal():
     real_open_move = SimpleNamespace(ok=True, notes=[])
     hook.on_after_dispatch("goto", ((p_rec[0], p_rec[1], 0.12),), {"grip": True}, real_open_move, host=host, sim_step=26, generation=4)
     assert hook._is_holding is False and hook._ckpt_track_meta is None
+
+
+def test_wave12_carry_receptacle_arrival_d02_recall_and_static_bbox_guard():
+    """Verify Wave-12 D02 carry_receptacle recall when TCP arrives at old `init_uv`
+    while receptacle moved cleanly outside the TCP cone, AND 0% static FPR on overlapping bbox."""
+    from types import SimpleNamespace
+    from robodive_v2.sys1 import LocalCallableCheckpointTracker
+
+    pose_gl = np.eye(4)
+    pose_gl[:3, 3] = [0.0, 0.0, 1.0]
+    cam = Camera("agentview", focal=320.0, pose=pose_gl, width=320, height=240)
+    im_base = _textured_rgb(240, 320, seed=83)
+    p_obj = tuple(float(v) for v in cam.on_plane([(70.0, 120.0)], 0.0)[0])
+    p_rec = tuple(float(v) for v in cam.on_plane([(150.0, 120.0)], 0.0)[0])
+
+    class _Host:
+        def __init__(self, img, step=1):
+            self.img = img
+            self.rmask = np.zeros((240, 320), dtype=bool)
+            self.tcp = (p_obj[0], p_obj[1], 0.04)
+            self.session = SimpleNamespace(step=step)
+        def views(self):
+            return {"agentview": SimpleNamespace(image=self.img, camera=cam, robot=self.rmask)}
+        def _tcp(self):
+            t = np.eye(4)
+            t[:3, 3] = self.tcp
+            return t
+
+    st = {"cx": 150, "rad": 16}
+    def _mk_c(cx, cy=120, rad=16):
+        mk = np.zeros((240, 320), dtype=bool)
+        yy, xx = np.ogrid[:240, :320]
+        mk[((xx - cx) ** 2 + (yy - cy) ** 2) <= rad ** 2] = True
+        return mk
+
+    tracker = LocalCallableCheckpointTracker(
+        lambda tid, rgb, init_uv=None, **kw: (_mk_c(int(round(init_uv[0])) if init_uv else 150, rad=16), 0.96, 0.95),
+        lambda tid, rgb, **kw: (_mk_c(st["cx"], rad=st["rad"]), 0.94, 0.93),
+        lambda tid: None,
+    )
+    host = _Host(im_base, step=5)
+    hook = LiveSimSys1Hook(
+        PureRGBMotionMonitor(),
+        None,
+        checkpoint_tracker=tracker,
+        enable_checkpoint_mask_tracker=True,
+        enable_carry_receptacle_tracking=True,
+    )
+    hook.on_after_dispatch("measure", ("obj",), {}, SimpleNamespace(id=1, label="obj", found=True, center_xyz=p_obj, top=0.05, views=["agentview"], notes=[]), host=host, sim_step=1)
+    hook.on_after_dispatch("measure", ("basket",), {}, SimpleNamespace(id=2, label="basket", found=True, center_xyz=p_rec, top=0.08, views=["agentview"], notes=[]), host=host, sim_step=2)
+    hook.on_after_dispatch("gripper", ("close",), {}, SimpleNamespace(holding=True, notes=[]), host=host, sim_step=5)
+    host.session.step = 6
+    hook.on_before_dispatch("goto", ((p_rec[0], p_rec[1], 0.14),), {}, host=host)
+    assert hook.telemetry_snapshot()["carry_receptacle_tracks"] == 1
+
+    # 1. Static large-basket partial-occlusion guard: TCP arrives at old `init_uv=(150,120)` and
+    #    stationary basket's centroid nudges slightly to `172` (still within 60px / bbox overlaps TCP!) -> 0 FPR!
+    host.tcp = (p_rec[0], p_rec[1], 0.14)  # directly above init_uv=(150,120)
+    st["cx"] = 172
+    st["rad"] = 18
+    host.session.step = 15
+    mv_static = SimpleNamespace(ok=True, holding=True, notes=[])
+    _, sig_static = hook.on_after_dispatch("goto", ((p_rec[0], p_rec[1], 0.14),), {}, mv_static, host=host, sim_step=15, generation=2)
+    assert sig_static is None and len(mv_static.notes) == 0
+
+    # 2. Real D02 arrival case (`object_t8_D02`): TCP arrives at old `init_uv=(150,120)`,
+    #    meanwhile intact basket moved cleanly to `cx=250` (tcp_cur_dist=100px > 75px,
+    #    tcp_bbox_dist=84px > 25px, area_ratio=1.0) -> CLEANLY DETECTED AT ARRIVAL!
+    st["cx"] = 250
+    st["rad"] = 16
+    im_d02 = im_base.copy()
+    cv2.circle(im_d02, (250, 120), 16, (230, 70, 50), -1)
+    host.img = im_d02
+    host.session.step = 25
+    mv_d02 = SimpleNamespace(ok=True, holding=True, notes=[])
+    _, sig_d02 = hook.on_after_dispatch("goto", ((p_rec[0], p_rec[1], 0.14),), {}, mv_d02, host=host, sim_step=25, generation=3)
+    assert sig_d02 is not None and sig_d02.kind == "target_moved" and sig_d02.anchor_id == "thing_2_basket"
+    assert hook.telemetry_snapshot()["carry_receptacle_preempts"] == 1
+    assert any("[sys1_target_drift]" in n for n in mv_d02.notes)
+
 
 
 
