@@ -2463,6 +2463,152 @@ def test_wave11_codex5_hardening_all_p0_p1() -> None:
         assert forbidden not in add_w11.lower()
 
 
+def test_wave12_bugfix_tiered_lock_and_surgical_unlocalized() -> None:
+    """Wave-12 (#885/#886/#896):
+    1) Move 25mm hard-fail boundary in DuplexToolInterceptor (`err_mm<=25` mild short vs `>25`/blocked/not-moved hard).
+    2) `adaptive_fast_w12`: holding_now strictly HIGH, m<2 strictly HIGH, single mild short 1-turn cooldown,
+       2 consecutive mild shorts -> LOCKED_BASE, hard anomaly -> immediate LOCKED_BASE.
+    3) `classify_stdout_hard_unlocalized_v2`: fixes `100 mm above the table` & `"through"` false matches,
+       separates primary `Thing#1` 1-view (HIGH) vs secondary `Thing#2+` 1-view (exempt when primary is 2-view).
+    4) `w5_light_inline` Bucket A (`robot.home()`) & Bucket B (no same-cell close+transit+open) guardrails.
+    """
+    from types import SimpleNamespace
+    from robodive_v2.duplex.contracts import DuplexConfig
+    from robodive_v2.duplex.effort_router import (
+        AdaptiveEffortRouter,
+        EffortRoutingContext,
+        classify_stdout_hard_unlocalized_v2,
+    )
+    from robodive_v2.duplex.engine import (
+        ROBODIVE_V2_PROMPT_W5_LIGHT,
+        ROBODIVE_V2_PROMPT_W5_LIGHT_INLINE,
+        DuplexDispatchInterceptor,
+    )
+    from robodive_v2.duplex.latency import LatencyBreakdownTracker
+    from robodive_v2.duplex.safety_boundary import SafetyBoundaryController
+    from robodive_v2.eval.xpl_policy import build_robodojo_integrated_config
+    from robodive_v2.integrated import build_arg_parser, config_from_args
+
+    # 1) DuplexDispatchInterceptor 25mm short_of_target boundary
+    def _run_mv(mv_obj):
+        ic = DuplexDispatchInterceptor(
+            raw_dispatch=lambda name, args, kwargs: mv_obj,
+            config=DuplexConfig(mode="robodive_v2"),
+            tracker=LatencyBreakdownTracker(),
+            safety=SafetyBoundaryController(DuplexConfig(mode="robodive_v2")),
+            get_current_fk=lambda: {"holding": False},
+        )
+        ic("goto", ((0.3, 0.0, 0.2),), {})
+        return ic.last_motion_clean, ic.last_turn_hard_anomaly
+
+    # Mild <=25mm short of target: moved=True, not blocked/dropped -> motion_clean=False, hard_anomaly=False
+    c_mild, h_mild = _run_mv(SimpleNamespace(reached=False, blocked=False, dropped=False, moved=True, ok=False, err_mm=18.0, notes=[]))
+    assert (c_mild, h_mild) == (False, False)
+    # >25mm short of target -> hard_anomaly=True
+    c_big, h_big = _run_mv(SimpleNamespace(reached=False, blocked=False, dropped=False, moved=True, ok=False, err_mm=32.0, notes=[]))
+    assert (c_big, h_big) == (False, True)
+    # Missing err_mm (fail-closed) -> hard_anomaly=True
+    c_none, h_none = _run_mv(SimpleNamespace(reached=False, blocked=False, dropped=False, moved=True, ok=False, notes=[]))
+    assert (c_none, h_none) == (False, True)
+    # BLOCKED / NOT executed / dropped -> hard_anomaly=True
+    assert _run_mv(SimpleNamespace(reached=False, blocked=True, dropped=False, moved=True, ok=False, err_mm=5.0, notes=[])) == (False, True)
+    assert _run_mv(SimpleNamespace(reached=False, blocked=False, dropped=False, moved=False, ok=False, err_mm=5.0, notes=[])) == (False, True)
+    assert _run_mv(SimpleNamespace(reached=True, blocked=False, dropped=True, moved=True, ok=False, err_mm=2.0, notes=[])) == (False, True)
+
+    # 2) `adaptive_fast_w12`: holding_now strictly HIGH, m<2 strictly HIGH, tiered short lock
+    r12 = AdaptiveEffortRouter(mode="adaptive_fast_w12", base_effort="high")
+    clean_ctx = EffortRoutingContext(turn_index=2, measured_thing_count=2, holding_now=False)
+    assert r12.select_effort(EffortRoutingContext(turn_index=0, measured_thing_count=0)).effort == "high"
+    # holding_now MUST STAY HIGH (clean_holding_low permanently banned!)
+    d_hold = r12.select_effort(EffortRoutingContext(turn_index=2, measured_thing_count=2, holding_now=True, is_bimanual=False))
+    assert d_hold.effort == "high" and d_hold.reason == "holding_precision_base"
+    # m < 2 MUST STAY HIGH
+    d_m1 = r12.select_effort(EffortRoutingContext(turn_index=2, measured_thing_count=1, holding_now=False))
+    assert d_m1.effort == "high" and d_m1.reason == "explore_unmeasured_scene"
+    # Single mild short (<=25mm) -> 1-turn high cooldown, does NOT permanently lock!
+    d_s1 = r12.select_effort(EffortRoutingContext(turn_index=2, measured_thing_count=2, prev_motion_not_clean=True, prev_hard_anomaly=False))
+    assert d_s1.effort == "high" and d_s1.reason == "recover_single_short_cooldown"
+    assert r12.telemetry_dict()["final_phase"] != "locked_base"
+    # Clean recovery turn resets streak and returns to low!
+    d_rec = r12.select_effort(clean_ctx)
+    assert d_rec.effort == "low" and d_rec.reason == "clean_localized_low"
+    # 2 consecutive mild shorts -> permanent LOCKED_BASE
+    assert r12.select_effort(EffortRoutingContext(turn_index=3, measured_thing_count=2, prev_motion_not_clean=True)).reason == "recover_single_short_cooldown"
+    d_s2 = r12.select_effort(EffortRoutingContext(turn_index=4, measured_thing_count=2, prev_motion_not_clean=True))
+    assert d_s2.effort == "high" and d_s2.reason == "recover_repeated_short_of_target"
+    assert r12.telemetry_dict()["final_phase"] == "locked_base"
+    assert r12.select_effort(clean_ctx).effort == "high"
+
+    # Hard anomaly immediately locks LOCKED_BASE
+    r12_hard = AdaptiveEffortRouter(mode="adaptive_fast_w12", base_effort="high")
+    d_ha = r12_hard.select_effort(EffortRoutingContext(turn_index=2, measured_thing_count=2, prev_hard_anomaly=True))
+    assert d_ha.effort == "high" and r12_hard.telemetry_dict()["final_phase"] == "locked_base"
+    assert r12_hard.select_effort(clean_ctx).effort == "high"
+
+    # Classic `adaptive_fast` unchanged: single prev_motion_not_clean STILL locks immediately
+    r_v1 = AdaptiveEffortRouter(mode="adaptive_fast", base_effort="high")
+    r_v1.select_effort(EffortRoutingContext(turn_index=2, measured_thing_count=2, prev_motion_not_clean=True))
+    assert r_v1.telemetry_dict()["final_phase"] == "locked_base"
+
+    # 3) `classify_stdout_hard_unlocalized_v2` bug fixes + primary/secondary 1-view split
+    # Fixes false match on `100 mm above the table` + `"through"` + secondary Thing#2 1-view
+    ok_secondary_1view = (
+        "Thing#1 'target_a'  center (0.50, 0.10, 0.04)  2 views (agentview, wrist) ±2mm\n"
+        "  note: rests on something 100 mm above the table; passed through clearance\n"
+        "Thing#2 'target_b'  ⚠ 1 view (agentview): height guessed - take its size as rough"
+    )
+    assert classify_stdout_hard_unlocalized_v2(ok_secondary_1view) is False
+    # Router routes clean Turn 2 with secondary Thing#2 1-view to `low` even if old flag was True
+    r12_u = AdaptiveEffortRouter(mode="adaptive_fast_w12", base_effort="high")
+    assert r12_u.select_effort(
+        EffortRoutingContext(
+            turn_index=1,
+            measured_thing_count=2,
+            holding_now=False,
+            prev_had_unlocalized_or_rough=True,
+            prev_stdout=ok_secondary_1view,
+        )
+    ).effort == "low"
+
+    # Primary Thing#1 1-view MUST stay HIGH!
+    bad_primary_1view = (
+        "Thing#1 'target_a'  ⚠ 1 view (agentview): height guessed\n"
+        "Thing#2 'target_b'  center (0.30, -0.10, 0.05)  2 views (agentview, wrist) ±1mm"
+    )
+    assert classify_stdout_hard_unlocalized_v2(bad_primary_1view) is True
+    # Hard tokens & true ray disagreement >=20mm MUST stay HIGH!
+    for must_high in (
+        "Thing#1 'a'  2 views ±1mm\nThing#2 'b'  NOT FOUND",
+        "Thing#1 'a'  2 views ±1mm\nThing#2 'b'  ⚠ partly hidden",
+        "Thing#1 'a'  ⚠ the cameras agree only roughly (66%)",
+        "Thing#1 'a'  ⚠ mask appears on the robot",
+        "Spot (0.4, -0.1, 0.06)  rays 26.0 mm apart  ⚠ the rays pass 26 mm apart",
+        "Thing#1 'a'  2 views ±25mm",
+        "Spot (0.5, -0.2, 0.0)  1 view  ⚠ 1 view (agentview): height guessed",
+    ):
+        assert classify_stdout_hard_unlocalized_v2(must_high) is True, f"must escalate: {must_high}"
+
+    # 4) `w5_light_inline` Bucket A & Bucket B generic guardrails (w5_light untouched, zero #179 words)
+    assert "Never chain `gripper('close')`, transit, and `gripper('open')` in the same cell" in ROBODIVE_V2_PROMPT_W5_LIGHT_INLINE
+    assert "prefer a small local lift (`by=(0,0,+0.10)`) or pitch/approach change over `robot.home()`" in ROBODIVE_V2_PROMPT_W5_LIGHT_INLINE
+    assert "robot.home()" not in ROBODIVE_V2_PROMPT_W5_LIGHT
+    for forbidden in ("book", "caddy", "bowl", "drawer", "basket", "libero", "robodojo", "target.ok"):
+        assert forbidden not in ROBODIVE_V2_PROMPT_W5_LIGHT_INLINE.lower()
+
+    # 5) CLI + RoboDojo config + sync_baseline hard lock
+    ap = build_arg_parser()
+    cfg_w12 = config_from_args(
+        ap.parse_args(["--bench", "liberopro2", "--task", "t0", "--seed", "1", "--out", "/tmp/x", "--adaptive-effort", "adaptive_fast_w12"])
+    )
+    assert cfg_w12.effort_routing_mode == "adaptive_fast_w12"
+    cfg_sync = config_from_args(
+        ap.parse_args(["--bench", "liberopro2", "--task", "t0", "--seed", "1", "--out", "/tmp/x", "--mode", "sync_baseline", "--adaptive-effort", "adaptive_fast_w12"])
+    )
+    assert cfg_sync.to_duplex_config().effort_routing_mode == "fixed"
+    assert build_robodojo_integrated_config({"robodive_effort_routing_mode": "adaptive_fast_w12"}).effort_routing_mode == "adaptive_fast_w12"
+
+
+
 
 
 

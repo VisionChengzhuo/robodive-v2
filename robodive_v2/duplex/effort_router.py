@@ -32,7 +32,14 @@ import threading
 from typing import Any, Deque, Dict, Literal, Optional, Tuple
 
 EffortLevel = Literal["low", "medium", "high", "xhigh"]
-EffortRoutingMode = Literal["fixed", "adaptive_safe", "adaptive_fast", "adaptive_v2_safe", "adaptive_med_escalate"]
+EffortRoutingMode = Literal[
+    "fixed",
+    "adaptive_safe",
+    "adaptive_fast",
+    "adaptive_fast_w12",
+    "adaptive_v2_safe",
+    "adaptive_med_escalate",
+]
 
 _EFFORT_RANK: Dict[str, int] = {
     "low": 0,
@@ -44,6 +51,18 @@ _RANK_TO_EFFORT: Dict[int, EffortLevel] = {v: k for k, v in _EFFORT_RANK.items()
 
 _RAY_DEV_MM_RE = re.compile(r"(\d+(?:\.\d+)?)\s*mm\b", re.IGNORECASE)
 _RAY_DEV_CM_RE = re.compile(r"(\d+(?:\.\d+)?)\s*cm\b", re.IGNORECASE)
+_TRUE_RAY_DEV_MM_RE = re.compile(
+    r"(?:rays?\s+(?:pass\s+)?(\d+(?:\.\d+)?)\s*mm\s+apart|±\s*(\d+(?:\.\d+)?)\s*mm\b)",
+    re.IGNORECASE,
+)
+_TRUE_RAY_DEV_CM_RE = re.compile(
+    r"(?:rays?\s+(?:pass\s+)?(\d+(?:\.\d+)?)\s*cm\s+apart|±\s*(\d+(?:\.\d+)?)\s*cm\b)",
+    re.IGNORECASE,
+)
+_WORD_ROUGH_RE = re.compile(r"\brough\b", re.IGNORECASE)
+_THING_HDR_RE = re.compile(r"Thing#(\d+)\b", re.IGNORECASE)
+_MULTI_VIEW_RE = re.compile(r"\b[2-9]\s+views?\b", re.IGNORECASE)
+_SINGLE_VIEW_WARN_RE = re.compile(r"(?:1\s+view\s*\(|height\s+guessed|take\s+its\s+size\s+as\s+rough)", re.IGNORECASE)
 _SELF_CORR_RE = re.compile(
     r"\b(wait|actually|mistake|wrong|re-check|recheck|let me check|failed|didn't work|did not work)\b",
     re.IGNORECASE,
@@ -95,6 +114,97 @@ def classify_stdout_unlocalized(stdout: str, *, ray_mm_thresh: float = 20.0) -> 
             except ValueError:
                 pass
     return False
+
+
+def classify_stdout_hard_unlocalized_v2(stdout: str, *, ray_mm_thresh: float = 20.0) -> bool:
+    """Wave-12 surgical unlocalized classifier (`adaptive_fast_w12`, #885/#886).
+
+    Fixes two false-escalation bugs in `classify_stdout_unlocalized`:
+    1. Matches ONLY genuine ray/stereo disagreement (`rays ... mm apart`, `±...mm`) instead of
+       unrelated height/size notes like `100 mm above the table`.
+    2. Uses word-boundary `\\brough\\b` (never matching `"through"`), and separates primary vs
+       secondary 1-view notices: always escalates on `NOT FOUND`, `partly hidden`,
+       `cameras agree only roughly`, `on the robot`, hard execution failures, ray dev `>=20mm`,
+       or when `Thing#1` (or all localized entities) has a 1-view/rough warning; exempts ONLY
+       when a clean `>=2 views` primary entity is localized and only secondary `Thing#2+` has a
+       benign `1 view (...): height guessed` notice.
+    """
+    txt = str(stdout or "")
+    if not txt:
+        return False
+    low = txt.lower()
+    if any(
+        tok in low
+        for tok in (
+            "not found",
+            "partly hidden",
+            "cameras agree only roughly",
+            "on the robot",
+            "notexecuted",
+            "no effect",
+            "blocked",
+        )
+    ):
+        return True
+    for m in _TRUE_RAY_DEV_MM_RE.finditer(txt):
+        raw_v = m.group(1) or m.group(2)
+        if raw_v is not None:
+            try:
+                if float(raw_v) >= ray_mm_thresh:
+                    return True
+            except ValueError:
+                pass
+    for m in _TRUE_RAY_DEV_CM_RE.finditer(txt):
+        raw_v = m.group(1) or m.group(2)
+        if raw_v is not None:
+            try:
+                if float(raw_v) * 10.0 >= ray_mm_thresh:
+                    return True
+            except ValueError:
+                pass
+
+    has_rough_or_1view = bool(_WORD_ROUGH_RE.search(txt) or _SINGLE_VIEW_WARN_RE.search(txt))
+    if not has_rough_or_1view:
+        return False
+
+    # Group lines by `Thing#<k>` header (continuation note/warning lines attach to preceding Thing)
+    blocks: list[tuple[Optional[int], str]] = []
+    cur_idx: Optional[int] = None
+    cur_lines: list[str] = []
+    for ln in txt.splitlines():
+        hm = _THING_HDR_RE.search(ln)
+        if hm is not None:
+            if cur_lines:
+                blocks.append((cur_idx, "\n".join(cur_lines)))
+            cur_idx = int(hm.group(1))
+            cur_lines = [ln]
+        else:
+            cur_lines.append(ln)
+    if cur_lines:
+        blocks.append((cur_idx, "\n".join(cur_lines)))
+
+    has_clean_primary_multi_view = False
+    for b_idx, b_txt in blocks:
+        b_has_warn = bool(_WORD_ROUGH_RE.search(b_txt) or _SINGLE_VIEW_WARN_RE.search(b_txt) or ("⚠" in b_txt))
+        b_multi = bool(_MULTI_VIEW_RE.search(b_txt))
+        if b_idx == 1:
+            if b_has_warn:
+                return True
+            if b_multi:
+                has_clean_primary_multi_view = True
+        elif b_idx is None:
+            # Non-Thing# line (e.g. Spot or raw diagnostic) with rough/1-view -> fail-closed high
+            if b_has_warn:
+                return True
+            if b_multi:
+                has_clean_primary_multi_view = True
+        else:
+            # Secondary Thing#2+: only benign `1 view (...): height guessed` / size-rough allowed
+            # (other unknown `⚠` without `1 view` stays high)
+            if ("⚠" in b_txt) and (not _SINGLE_VIEW_WARN_RE.search(b_txt)):
+                return True
+
+    return not has_clean_primary_multi_view
 
 
 class OnlineLatencyWindow:
@@ -175,7 +285,14 @@ class AdaptiveEffortRouter:
         k2_max_consecutive_rejects: int = 2,
     ) -> None:
         clean_mode = str(mode or "fixed").strip().lower()
-        if clean_mode not in ("fixed", "adaptive_safe", "adaptive_fast", "adaptive_v2_safe", "adaptive_med_escalate"):
+        if clean_mode not in (
+            "fixed",
+            "adaptive_safe",
+            "adaptive_fast",
+            "adaptive_fast_w12",
+            "adaptive_v2_safe",
+            "adaptive_med_escalate",
+        ):
             raise ValueError(f"Unknown effort_routing_mode={mode!r}")
         self.mode: EffortRoutingMode = clean_mode  # type: ignore[assignment]
         self.base_effort: EffortLevel = normalize_effort(base_effort)
@@ -195,6 +312,7 @@ class AdaptiveEffortRouter:
         self._consecutive_downshifted: int = 0
         self._phase: RouterPhase = RouterPhase.BASE_WARM
         self._clean_streak: int = 0
+        self._mild_short_streak: int = 0
         self._short_code_streak: int = 0
         self._cooldown_left: int = 0
         self._backoff_stage: int = 0
@@ -215,6 +333,7 @@ class AdaptiveEffortRouter:
             self._consecutive_downshifted = 0
             self._phase = RouterPhase.BASE_WARM
             self._clean_streak = 0
+            self._mild_short_streak = 0
             self._short_code_streak = 0
             self._cooldown_left = 0
             self._backoff_stage = 0
@@ -346,8 +465,22 @@ class AdaptiveEffortRouter:
             return _lock_base("recover_disturbance")
         if ctx.prev_instruction_changed:
             return _lock_base("recover_instruction_change")
-        if ctx.prev_hard_anomaly or ctx.prev_motion_not_clean:
+        if ctx.prev_hard_anomaly:
             return _lock_base("recover_blocked_or_no_effect")
+        if ctx.prev_motion_not_clean:
+            if self.mode == "adaptive_fast_w12":
+                # Wave-12 (#885/#886): single mild `short of target` (<=25mm, no BLOCKED/dropped/slip)
+                # gets 1-turn high cooldown; 2 consecutive mild shorts permanently lock LOCKED_BASE.
+                with self._lock:
+                    self._mild_short_streak += 1
+                    ms = self._mild_short_streak
+                if ms >= 2:
+                    return _lock_base("recover_repeated_short_of_target")
+                return EffortDecision(effort=self.base_effort, reason="recover_single_short_cooldown", escalated=True)
+            return _lock_base("recover_blocked_or_no_effect")
+        if self.mode == "adaptive_fast_w12":
+            with self._lock:
+                self._mild_short_streak = 0
         if ctx.prev_grasp_empty:
             return _lock_base("recover_empty_grasp")
         with self._lock:
@@ -356,9 +489,16 @@ class AdaptiveEffortRouter:
             return EffortDecision(effort=self.base_effort, reason="locked_base_for_episode", escalated=False)
         if ctx.prev_had_contact_zoom:
             return EffortDecision(effort=self.base_effort, reason="recover_contact_zoom", escalated=True)
-        unloc = ctx.prev_had_unlocalized_or_rough or (
-            classify_stdout_unlocalized(ctx.prev_stdout) if ctx.prev_stdout else False
-        )
+        if self.mode == "adaptive_fast_w12":
+            unloc = (
+                classify_stdout_hard_unlocalized_v2(ctx.prev_stdout)
+                if ctx.prev_stdout
+                else ctx.prev_had_unlocalized_or_rough
+            )
+        else:
+            unloc = ctx.prev_had_unlocalized_or_rough or (
+                classify_stdout_unlocalized(ctx.prev_stdout) if ctx.prev_stdout else False
+            )
         if unloc:
             return EffortDecision(effort=self.base_effort, reason="recover_unlocalized_or_rough", escalated=True)
         if ctx.measured_thing_count < 2:

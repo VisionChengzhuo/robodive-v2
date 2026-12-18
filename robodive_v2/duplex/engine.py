@@ -191,8 +191,8 @@ ROBODIVE_V2_PROMPT_W5_LIGHT_INLINE = """
 This runtime executes top-level Python statements incrementally as you stream them and prefetches perception queries concurrently with streaming:
 
 1. **Move-First on localized targets**: Place `robot.measure(...)` calls near the top of the cell so they prefetch while streaming. Check `Thing` validity with `t.found` (never `t.ok`; only `Move` has `.ok`/`.reached` and `Grip` has `.holding`). Rather than ending Turn 1 with zero motion, gate your initial approach on `if t.found and dest.found:` (or `if t.found:` when there is no separate destination) to execute at least the safe approach `robot.goto(...)` to the pick target in the same cell—whenever `dest.found` is True (even with a 1-view `dest.warning`), NEVER detour empty-handed to the destination; only when `not dest.found`, move empty-handed to an unobstructed vantage above the destination region first before approaching or grasping the pick target.
-2. **Inline `dry_run=True` & preserve precision on tight contacts/releases**: Never spend an entire reply solely on `dry_run=True`—when verifying reachability with `dry_run=True`, execute the real move inline in the same cell (`if robot.goto(p, dry_run=True).ok: robot.goto(p)`). Call `robot.look()` before tight/articulated contact or an unverified release (`t.warning` or `not t.found`), and avoid standalone `look()`-only turns when target geometry is already clear. Keep wrist orientation consistent across consecutive moves to conserve step budget.
-3. **Avoid redundant confirmation turns**: Skip `look()`-only turns after clean, proprioceptively verified free-space moves (`m.ok` / `g.holding`). If a motion returns `BLOCKED`, `short of target`, or `NotExecuted`, read its `notes` and adjust clearance or approach angle rather than repeating the identical move.
+2. **Inline `dry_run=True` & preserve precision on tight contacts/releases**: Never spend an entire reply solely on `dry_run=True`—when verifying reachability with `dry_run=True`, execute the real move inline in the same cell (`if robot.goto(p, dry_run=True).ok: robot.goto(p)`). Never chain `gripper('close')`, transit, and `gripper('open')` in the same cell—confirm the grasp and observe the destination before releasing. Call `robot.look()` before tight/articulated contact or an unverified release (`t.warning` or `not t.found`), and avoid standalone `look()`-only turns when target geometry is already clear. Keep wrist orientation consistent across consecutive moves to conserve step budget.
+3. **Avoid redundant confirmation turns**: Skip `look()`-only turns after clean, proprioceptively verified free-space moves (`m.ok` / `g.holding`). If a motion returns `BLOCKED`, `short of target`, or `NotExecuted`, read its `notes` and adjust clearance or approach angle rather than repeating the identical move—prefer a small local lift (`by=(0,0,+0.10)`) or pitch/approach change over `robot.home()`, which burns step budget.
 """
 
 ROBODIVE_V2_PROMPT_W5_LIGHT = """
@@ -1144,12 +1144,27 @@ class DuplexDispatchInterceptor:
                     if sub_l is not None or sub_r is not None:
                         moves_to_check = [m for m in (sub_l, sub_r) if m is not None]
                 for mv_r in moves_to_check:
+                    mv_blocked = bool(getattr(mv_r, "blocked", False))
+                    mv_dropped = bool(getattr(mv_r, "dropped", False))
+                    mv_moved = getattr(mv_r, "moved", True) is not False
+                    mv_reached = getattr(mv_r, "reached", True) is not False
+                    mv_ok = getattr(mv_r, "ok", True) is not False
+                    mv_err_raw = getattr(mv_r, "err_mm", None)
+                    try:
+                        mv_err_mm = float(mv_err_raw) if mv_err_raw is not None else 999.0
+                    except (TypeError, ValueError):
+                        mv_err_mm = 999.0
+                    # Wave-12 (#885/#886): upstream Move.ok is `reached and not blocked and not dropped`,
+                    # so mild `short of target` (<=25mm, moved=True, not blocked/dropped) must set ONLY
+                    # `last_motion_clean=False`, while >25mm / blocked / dropped / not moved is hard_anomaly.
                     is_hard_fail = (
-                        bool(getattr(mv_r, "blocked", False))
-                        or bool(getattr(mv_r, "dropped", False))
-                        or getattr(mv_r, "ok", True) is False
+                        mv_blocked
+                        or mv_dropped
+                        or (not mv_moved)
+                        or ((not mv_reached) and mv_err_mm > 25.0)
+                        or ((not mv_ok) and mv_reached)
                     )
-                    if is_hard_fail or getattr(mv_r, "reached", True) is False:
+                    if is_hard_fail or (not mv_reached):
                         self.last_motion_clean = False
                         if is_hard_fail:
                             self.last_turn_hard_anomaly = True
@@ -1163,6 +1178,8 @@ class DuplexDispatchInterceptor:
                             break
                         if "short of target" in nl:
                             self.last_motion_clean = False
+                            if mv_err_raw is not None and mv_err_mm > 25.0:
+                                self.last_turn_hard_anomaly = True
                             break
             if self._on_motion_completed_fid is not None:
                 end_fid = int(self._on_motion_completed_fid())
