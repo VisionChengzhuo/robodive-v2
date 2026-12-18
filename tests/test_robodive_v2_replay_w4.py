@@ -2484,7 +2484,7 @@ def test_wave12_bugfix_tiered_lock_and_surgical_unlocalized() -> None:
         ROBODIVE_V2_PROMPT_W5_LIGHT_INLINE,
         DuplexDispatchInterceptor,
     )
-    from robodive_v2.duplex.latency import LatencyBreakdownTracker
+    from robodive_v2.duplex.latency_tracker import LatencyBreakdownTracker
     from robodive_v2.duplex.safety_boundary import SafetyBoundaryController
     from robodive_v2.eval.xpl_policy import build_robodojo_integrated_config
     from robodive_v2.integrated import build_arg_parser, config_from_args
