@@ -37,6 +37,7 @@ EffortRoutingMode = Literal[
     "adaptive_safe",
     "adaptive_fast",
     "adaptive_fast_w12",
+    "adaptive_med_w12",
     "adaptive_v2_safe",
     "adaptive_med_escalate",
 ]
@@ -319,6 +320,7 @@ class AdaptiveEffortRouter:
             "adaptive_safe",
             "adaptive_fast",
             "adaptive_fast_w12",
+            "adaptive_med_w12",
             "adaptive_v2_safe",
             "adaptive_med_escalate",
         ):
@@ -332,7 +334,7 @@ class AdaptiveEffortRouter:
         self.k2_max_consecutive_rejects: int = max(1, int(k2_max_consecutive_rejects))
         self.cruise_effort: EffortLevel = (
             clamp_effort_downward("medium", ceiling=self.base_effort)
-            if self.mode in ("adaptive_safe", "adaptive_v2_safe", "adaptive_med_escalate")
+            if self.mode in ("adaptive_safe", "adaptive_med_w12", "adaptive_v2_safe", "adaptive_med_escalate")
             else clamp_effort_downward("low", ceiling=self.base_effort)
         )
         self._enter_clean_streak: int = 1 if self.base_effort == "xhigh" else 2
@@ -499,9 +501,9 @@ class AdaptiveEffortRouter:
         if ctx.prev_grasp_empty:
             return _lock_base("recover_empty_grasp")
         if ctx.prev_motion_not_clean:
-            if self.mode == "adaptive_fast_w12":
+            if self.mode in ("adaptive_fast_w12", "adaptive_med_w12"):
                 # Wave-12 (#885/#886): single mild `short of target` (<=25mm, no BLOCKED/dropped/slip)
-                # gets 1-turn high cooldown; 2 consecutive mild shorts permanently lock LOCKED_BASE.
+                # gets 1-turn high/xhigh cooldown; 2 consecutive mild shorts permanently lock LOCKED_BASE.
                 with self._lock:
                     self._mild_short_streak += 1
                     ms = self._mild_short_streak
@@ -509,7 +511,7 @@ class AdaptiveEffortRouter:
                     return _lock_base("recover_repeated_short_of_target")
                 return EffortDecision(effort=self.base_effort, reason="recover_single_short_cooldown", escalated=True)
             return _lock_base("recover_blocked_or_no_effect")
-        if self.mode == "adaptive_fast_w12":
+        if self.mode in ("adaptive_fast_w12", "adaptive_med_w12"):
             with self._lock:
                 self._mild_short_streak = 0
         with self._lock:
@@ -518,7 +520,7 @@ class AdaptiveEffortRouter:
             return EffortDecision(effort=self.base_effort, reason="locked_base_for_episode", escalated=False)
         if ctx.prev_had_contact_zoom:
             return EffortDecision(effort=self.base_effort, reason="recover_contact_zoom", escalated=True)
-        if self.mode == "adaptive_fast_w12":
+        if self.mode in ("adaptive_fast_w12", "adaptive_med_w12"):
             unloc = (
                 classify_stdout_hard_unlocalized_v2(ctx.prev_stdout)
                 if ctx.prev_stdout
@@ -547,6 +549,9 @@ class AdaptiveEffortRouter:
         if self.mode == "adaptive_safe":
             eff = clamp_effort_downward("medium", ceiling=self.base_effort)
             return EffortDecision(effort=eff, reason="clean_routine_medium", escalated=False)
+        if self.mode == "adaptive_med_w12":
+            eff = clamp_effort_downward("medium", ceiling=self.base_effort)
+            return EffortDecision(effort=eff, reason="clean_localized_medium", escalated=False)
 
         eff = clamp_effort_downward("low", ceiling=self.base_effort)
         return EffortDecision(effort=eff, reason="clean_localized_low", escalated=False)

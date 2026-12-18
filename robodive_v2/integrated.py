@@ -1423,7 +1423,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
         "--adaptive-effort",
         dest="effort_routing_mode",
         default="fixed",
-        choices=("off", "fixed", "adaptive_safe", "adaptive_fast", "adaptive_fast_w12", "adaptive_v2_safe", "adaptive_med_escalate"),
+        choices=("off", "fixed", "adaptive_safe", "adaptive_fast", "adaptive_fast_w12", "adaptive_med_w12", "adaptive_v2_safe", "adaptive_med_escalate"),
         help="rev 439 downward-only adaptive reasoning effort router (off/fixed = 100%% same-effort ablation; adaptive_v2_safe = cache-aware monotonic 2-tier; strictly fixed in sync_baseline)",
     )
     ap.add_argument("--late-turn-frac", type=float, default=0.50, help="Fraction of max_turns where effort_router enters late-turn urgency (default 0.50; Phase-2 ablation e.g. 0.80)")

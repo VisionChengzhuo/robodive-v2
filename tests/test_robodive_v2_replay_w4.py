@@ -2650,6 +2650,77 @@ def test_wave12_bugfix_tiered_lock_and_surgical_unlocalized() -> None:
     assert build_robodojo_integrated_config({"robodive_effort_routing_mode": "adaptive_fast_w12"}).effort_routing_mode == "adaptive_fast_w12"
 
 
+def test_rd_phase2_bimanual_adaptive_med_and_fast_w12() -> None:
+    """RoboDojo Phase-2 (#940-3): verify `adaptive_med_w12` (`xhigh->medium`) vs `adaptive_fast_w12` (`xhigh->low`)
+    on bimanual (`is_bimanual=True`), preserving sticky LOCKED_BASE, 25mm short cooldown, Thing#2 1-view fix,
+    and tightened `w8d_rd_concise` parallel `robot.both(...)` prompt (zero LIBERO profile edits)."""
+    from robodive_v2.duplex.effort_router import AdaptiveEffortRouter, EffortRoutingContext
+    from robodive_v2.duplex.engine import ROBODIVE_V2_PROMPT_W8D_RD_CONCISE
+    from robodive_v2.eval.xpl_policy import build_robodojo_integrated_config
+    from robodive_v2.integrated import build_arg_parser, config_from_args
+
+    # 1) `adaptive_med_w12` on RoboDojo (`base_effort=xhigh`, `is_bimanual=True`)
+    rm = AdaptiveEffortRouter(mode="adaptive_med_w12", base_effort="xhigh")
+    assert rm.cruise_effort == "medium"
+    assert rm.select_effort(EffortRoutingContext(turn_index=0, measured_thing_count=0, is_bimanual=True)).effort == "xhigh"
+    bi_clean_free = EffortRoutingContext(turn_index=2, measured_thing_count=2, holding_now=False, is_bimanual=True)
+    bi_clean_hold = EffortRoutingContext(turn_index=3, measured_thing_count=2, holding_now=True, is_bimanual=True)
+    d_free = rm.select_effort(bi_clean_free)
+    d_hold = rm.select_effort(bi_clean_hold)
+    assert d_free.effort == "medium" and d_free.reason == "clean_localized_medium"
+    assert d_hold.effort == "medium" and d_hold.reason == "clean_localized_medium"
+    # Single-arm holding remains strictly locked to ceiling!
+    assert rm.select_effort(EffortRoutingContext(turn_index=3, measured_thing_count=2, holding_now=True, is_bimanual=False)).effort == "xhigh"
+    # Mild short <=25mm gets 1-turn xhigh cooldown, recovers to medium, 2nd consecutive locks LOCKED_BASE
+    assert rm.select_effort(EffortRoutingContext(turn_index=4, measured_thing_count=2, prev_motion_not_clean=True, is_bimanual=True)).reason == "recover_single_short_cooldown"
+    assert rm.select_effort(bi_clean_hold).effort == "medium"
+    assert rm.select_effort(EffortRoutingContext(turn_index=5, measured_thing_count=2, prev_motion_not_clean=True, is_bimanual=True)).reason == "recover_single_short_cooldown"
+    assert rm.select_effort(EffortRoutingContext(turn_index=6, measured_thing_count=2, prev_motion_not_clean=True, is_bimanual=True)).reason == "recover_repeated_short_of_target"
+    assert rm.telemetry_dict()["final_phase"] == "locked_base"
+    assert rm.select_effort(bi_clean_hold).effort == "xhigh"
+
+    # Empty grasp + mild short in same cell immediately locks LOCKED_BASE
+    rm2 = AdaptiveEffortRouter(mode="adaptive_med_w12", base_effort="xhigh")
+    d_eg = rm2.select_effort(
+        EffortRoutingContext(turn_index=2, measured_thing_count=2, prev_motion_not_clean=True, prev_grasp_empty=True, is_bimanual=True)
+    )
+    assert d_eg.effort == "xhigh" and d_eg.reason == "recover_empty_grasp"
+    assert rm2.telemetry_dict()["final_phase"] == "locked_base"
+
+    # Secondary Thing#2 1-view ±37mm exempted -> medium
+    ok_sec = "Thing#1 'a'  2 views ±2mm\nThing#2 'b'  ⚠ 1 view (agentview) ±37mm: height guessed"
+    rm3 = AdaptiveEffortRouter(mode="adaptive_med_w12", base_effort="xhigh")
+    assert rm3.select_effort(EffortRoutingContext(turn_index=2, measured_thing_count=2, prev_stdout=ok_sec, is_bimanual=True)).effort == "medium"
+
+    # 2) `adaptive_fast_w12` on RoboDojo (`base_effort=xhigh`, `is_bimanual=True`) routes clean bimanual turns to `low`
+    rf = AdaptiveEffortRouter(mode="adaptive_fast_w12", base_effort="xhigh")
+    assert rf.select_effort(bi_clean_hold).effort == "low"
+    assert rf.select_effort(EffortRoutingContext(turn_index=2, measured_thing_count=2, prev_hard_anomaly=True, is_bimanual=True)).effort == "xhigh"
+    assert rf.select_effort(bi_clean_hold).effort == "xhigh"
+
+    # 3) `w8d_rd_concise` tightened same-cell parallel `robot.both` + local retract, zero #179 forbidden tokens
+    assert "combine them into a single `robot.both(left=..., right=...)` call" in ROBODIVE_V2_PROMPT_W8D_RD_CONCISE
+    assert "prefer a small local lift (`by=(0,0,+0.10)`)" in ROBODIVE_V2_PROMPT_W8D_RD_CONCISE
+    for forbidden in ("laptop", "headphone", "egg", "clothes", "coin", "book", "caddy", "libero", "robodojo", "target.ok"):
+        assert forbidden not in ROBODIVE_V2_PROMPT_W8D_RD_CONCISE.lower()
+
+    # 4) CLI + RoboDojo XPL config loader + sync_baseline hard lock
+    ap = build_arg_parser()
+    cfg_m = config_from_args(
+        ap.parse_args(["--bench", "robodojo", "--task", "t0", "--seed", "1", "--out", "/tmp/x", "--adaptive-effort", "adaptive_med_w12"])
+    )
+    assert cfg_m.effort_routing_mode == "adaptive_med_w12"
+    cfg_s = config_from_args(
+        ap.parse_args(["--bench", "robodojo", "--task", "t0", "--seed", "1", "--out", "/tmp/x", "--mode", "sync_baseline", "--adaptive-effort", "adaptive_med_w12"])
+    )
+    assert cfg_s.to_duplex_config().effort_routing_mode == "fixed"
+    rd_cfg = build_robodojo_integrated_config(
+        {"robodive_effort_routing_mode": "adaptive_med_w12", "robodive_prompt_profile": "w8d_rd_concise", "robodive_late_turn_frac": "0.80"}
+    )
+    assert rd_cfg.effort_routing_mode == "adaptive_med_w12" and rd_cfg.effort_late_turn_frac == 0.80
+
+
+
 
 
 

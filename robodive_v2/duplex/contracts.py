@@ -38,6 +38,7 @@ EffortRoutingMode = Literal[
     "adaptive_safe",
     "adaptive_fast",
     "adaptive_fast_w12",
+    "adaptive_med_w12",
     "adaptive_v2_safe",
     "adaptive_med_escalate",
 ]
@@ -272,6 +273,7 @@ class DuplexConfig:
             "adaptive_safe",
             "adaptive_fast",
             "adaptive_fast_w12",
+            "adaptive_med_w12",
             "adaptive_v2_safe",
             "adaptive_med_escalate",
         ):
