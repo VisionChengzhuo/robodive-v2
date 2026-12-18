@@ -65,15 +65,18 @@ All headline results use **strict paired same-window evaluation** comparing Robo
   - *Holding-phase effort ablation (`n=96` paired)*: dropping `holding` turns to `low` degrades SR by `-12.50pp` (`Static -25.00pp`); `holding` turns must remain at `high`.
   - *3-seed crossover tracker ablation (`192×2` paired)*: disabling the heavy SAM3 checkpoint tracker while retaining 0-VRAM `FrameValidityGate + PureRGBMotionMonitor` achieved **161/192 (83.85%)** vs **151/192 (78.65%)** (`Dynamic +8.33pp, p = 0.0386`) and lower latency.
 
-### 2. RoboDojo — Official 170-Episode Paired Evaluation (Finishing Final Shards)
+### 2. RoboDojo — Official 170-Episode Paired Evaluation
 
 - **34-Task Fast Screen (`34×2` paired, completed)**:
   - **Adaptive**: **30/34 (88.24%)** vs sync **28/34 (82.35%)** (**+5.88pp**), Success Wall **1.19×** Mean (Common **P50 1.49× / Mean 1.24×**), turns `-38.4%`.
   - **Fixed `xhigh`**: **29/34 (85.29%)** vs **28/34 (82.35%)** (**+2.94pp**), turns `-11.5%`.
-- **Official Full `170×2` Paired Evaluation (Live Snapshot: `152/170 [89.4%]` vs `135/170 [79.4%]`, `0` policy errors)**:
-  - **Paired `n=135` SR**: **113/135 (83.70%)** vs sync **111/135 (82.22%)** (**+1.48pp, 15W/13L**).
-  - **End-to-End Wall Clock**: All-Success **P50 1.34× / Mean 1.22× / P90 1.11×**; Common-Success (`n=98`) `341.2s → 289.0s` (**P50 1.24× / Mean 1.18× / P90 1.13×**), turns `19.24 → 13.03` (**-32.3%**).
-- A pre-audited Phase-2 bimanual speedup branch (`adaptive_med_w12` + stricter `robot.both()` parallelization) is also archived on branch `feat/robodojo-phase2-ready`.
+- **Official Full `170×2` Paired Evaluation (`169/170` paired completed, `0` policy errors; 1 layout `fill_egg_holder_s0_l11` symmetrically absent on both sides)**:
+  - **Paired SR (`n=169`)**: **146/169 (86.39%)** vs sync **145/169 (85.80%)** (**+0.59pp, 15W/14L**, Bootstrap 95% CI **`[-5.92, +7.10]pp`**, passes both point-estimate `≥ -1.0pp` and 95% CI lower-bound `≥ -6.0pp` gates).
+  - **Conservative 170-Episode Official Denominator**: **146/170 (85.88%)** vs **145/170 (85.29%)** (**+0.59pp**).
+  - **End-to-End Full Wall Clock (`P50 / Mean / P90`)**:
+    - All Successes (`145 vs 146`): `286.2s / 307.2s / 502.4s → 230.0s / 266.6s / 484.4s` (**P50 1.24× / Mean 1.15× / P90 1.04×**), turns `18.38 → 12.59` (**-31.5%**).
+    - Common Successes (`n=131`): `255.1s / 297.6s / 500.7s → 198.4s / 254.0s / 471.5s` (**P50 1.29× / Mean 1.17× / P90 1.06×**), turns `17.96 → 11.93` (**-33.6%**).
+- A pre-audited Phase-2 bimanual speedup branch (`adaptive_med_w12` + stricter `robot.both()` parallelization) is archived on branch `feat/robodojo-phase2-ready`.
 
 ---
 
