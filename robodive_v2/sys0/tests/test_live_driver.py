@@ -2516,6 +2516,46 @@ class TestSys0LiveMotionHook(unittest.TestCase):
         hook._annotate_corridor_guard("single", mv_oh3, target_xyz=(0.68, -0.12, 0.17), pitch_deg=90.0)
         self.assertEqual(hook.consume_cell_abort_reason(), "repeated_overhead_block:single")
 
+    def test_wave12_first_block_local_retract_hint(self) -> None:
+        """Wave-12 Bucket-A (#896): emit local-retract hint on 1st hard BLOCKED (not on short-of-target or elbow-lock)."""
+        eng = build_liberopro2_panda_sys0_engine()
+        hook = Sys0LiveMotionHook(eng, config=LiveMotionHookConfig(benchmark="liberopro2"))
+
+        # 1. Pure short-of-target (blocked=False) -> MUST NOT fire first-block retract hint!
+        mv_short = _MockMove(at=(0.64, -0.10, 0.12), steps=20, reached=False, blocked=False)
+        mv_short.err_mm = 16.0
+        hook._annotate_corridor_guard("single", mv_short, target_xyz=(0.64, -0.10, 0.10), pitch_deg=90.0)
+        self.assertEqual(hook.stats["first_block_retract_notes"], 0)
+        self.assertFalse(any("sys0_first_block_retract" in n for n in mv_short.notes))
+
+        # 2. 1st hard BLOCKED (fresh episode) -> emits [sys0_first_block_retract] preferring local retract over home()!
+        hook.reset_episode()
+        mv_blk1 = _MockMove(at=(0.68, -0.09, 0.27), steps=55, reached=False, blocked=True)
+        hook._annotate_corridor_guard("single", mv_blk1, target_xyz=(0.64, -0.10, 0.12), pitch_deg=90.0)
+        self.assertEqual(hook.stats["first_block_retract_notes"], 1)
+        self.assertEqual(hook.stats["blocked_inventory_notes"], 0)
+        self.assertTrue(any("sys0_first_block_retract" in n and "by=(0,0,+0.10)" in n and "robot.home()" in n for n in mv_blk1.notes))
+
+        # 3. 2nd consecutive BLOCKED -> falls into [sys0_blocked_inventory], ZERO duplicate first_block_retract!
+        mv_blk2 = _MockMove(at=(0.68, -0.09, 0.27), steps=30, reached=False, blocked=True)
+        hook._annotate_corridor_guard("single", mv_blk2, target_xyz=(0.64, -0.10, 0.12), pitch_deg=90.0)
+        self.assertEqual(hook.stats["first_block_retract_notes"], 1)
+        self.assertEqual(hook.stats["blocked_inventory_notes"], 1)
+        self.assertFalse(any("sys0_first_block_retract" in n for n in mv_blk2.notes))
+
+        # 4. Hard elbow-lock ("stretched almost straight now") -> MUST NOT contradict upstream home() requirement!
+        hook.reset_episode()
+        mv_lock = _MockMove(
+            at=(0.74, -0.13, 0.12),
+            steps=59,
+            reached=False,
+            blocked=True,
+            notes=["the arm is stretched almost straight now; call robot.home()"],
+        )
+        hook._annotate_corridor_guard("single", mv_lock, target_xyz=(0.64, -0.10, 0.12), pitch_deg=90.0)
+        self.assertEqual(hook.stats["first_block_retract_notes"], 0)
+        self.assertFalse(any("sys0_first_block_retract" in n for n in mv_lock.notes))
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

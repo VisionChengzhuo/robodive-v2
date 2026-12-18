@@ -399,6 +399,7 @@ class Sys0LiveMotionHook:
             "ik_unreachable_hints": 0,
             "release_floor_guards": 0,
             "blocked_inventory_notes": 0,
+            "first_block_retract_notes": 0,
             "wrist_headroom_notes": 0,
             "yaw_flip_probes_ok": 0,
             "yaw_flip_auto_retries": 0,
@@ -1224,6 +1225,20 @@ class Sys0LiveMotionHook:
                                 self._pending_cell_abort_reason = f"repeated_overhead_block:{arm}"
                 notes_list.append(inv_note)
                 self.stats["blocked_inventory_notes"] += 1
+            elif (
+                blocked
+                and notes_list is not None
+                and not any("stretched almost straight now" in str(x).lower() for x in notes_list)
+            ):
+                # Wave-12 Bucket-A first-block recovery hint (#883/#896): on the very first hard
+                # BLOCKED collision (never on harmless short-of-target, never contradicting hard
+                # elbow-lock), nudge local retract / pitch adjustment before the agent panics into
+                # a 90-121 step `robot.home()` burn!
+                notes_list.append(
+                    "[sys0_first_block_retract] arm blocked on approach; prefer local retract "
+                    "by=(0,0,+0.10) or adjusted pitch/approach angle over robot.home() to preserve step budget"
+                )
+                self.stats["first_block_retract_notes"] += 1
         hr_note = self._check_wrist_headroom_note(arm)
         if hr_note and notes_list is not None:
             notes_list.append(hr_note)
