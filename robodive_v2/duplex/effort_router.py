@@ -467,6 +467,8 @@ class AdaptiveEffortRouter:
             return _lock_base("recover_instruction_change")
         if ctx.prev_hard_anomaly:
             return _lock_base("recover_blocked_or_no_effect")
+        if ctx.prev_grasp_empty:
+            return _lock_base("recover_empty_grasp")
         if ctx.prev_motion_not_clean:
             if self.mode == "adaptive_fast_w12":
                 # Wave-12 (#885/#886): single mild `short of target` (<=25mm, no BLOCKED/dropped/slip)
@@ -481,8 +483,6 @@ class AdaptiveEffortRouter:
         if self.mode == "adaptive_fast_w12":
             with self._lock:
                 self._mild_short_streak = 0
-        if ctx.prev_grasp_empty:
-            return _lock_base("recover_empty_grasp")
         with self._lock:
             is_locked_base = self._phase == RouterPhase.LOCKED_BASE
         if is_locked_base:

@@ -2545,6 +2545,21 @@ def test_wave12_bugfix_tiered_lock_and_surgical_unlocalized() -> None:
     assert d_ha.effort == "high" and r12_hard.telemetry_dict()["final_phase"] == "locked_base"
     assert r12_hard.select_effort(clean_ctx).effort == "high"
 
+    # V-W12-HOLD (#906): mild short + empty grasp in the same cell MUST immediately lock LOCKED_BASE!
+    r12_sg = AdaptiveEffortRouter(mode="adaptive_fast_w12", base_effort="high")
+    d_sg = r12_sg.select_effort(
+        EffortRoutingContext(
+            turn_index=2,
+            measured_thing_count=2,
+            prev_motion_not_clean=True,
+            prev_hard_anomaly=False,
+            prev_grasp_empty=True,
+        )
+    )
+    assert d_sg.effort == "high" and d_sg.reason == "recover_empty_grasp"
+    assert r12_sg.telemetry_dict()["final_phase"] == "locked_base"
+    assert r12_sg.select_effort(clean_ctx).effort == "high"
+
     # Classic `adaptive_fast` unchanged: single prev_motion_not_clean STILL locks immediately
     r_v1 = AdaptiveEffortRouter(mode="adaptive_fast", base_effort="high")
     r_v1.select_effort(EffortRoutingContext(turn_index=2, measured_thing_count=2, prev_motion_not_clean=True))
