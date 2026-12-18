@@ -61,6 +61,8 @@ _TRUE_RAY_DEV_CM_RE = re.compile(
 )
 _WORD_ROUGH_RE = re.compile(r"\brough\b", re.IGNORECASE)
 _THING_HDR_RE = re.compile(r"Thing#(\d+)\b", re.IGNORECASE)
+_NON_THING_HDR_RE = re.compile(r"(?:\bSpot\s*\(|^\s*(?:Move|Grip|Both)\b)", re.IGNORECASE)
+_SPOT_RE = re.compile(r"\bSpot\s*\(", re.IGNORECASE)
 _MULTI_VIEW_RE = re.compile(r"\b[2-9]\s+views?\b", re.IGNORECASE)
 _SINGLE_VIEW_WARN_RE = re.compile(r"(?:1\s+view\s*\(|height\s+guessed|take\s+its\s+size\s+as\s+rough)", re.IGNORECASE)
 _SELF_CORR_RE = re.compile(
@@ -165,7 +167,9 @@ def classify_stdout_hard_unlocalized_v2(stdout: str, *, ray_mm_thresh: float = 2
                     pass
         return False
 
-    # Group lines by `Thing#<k>` header (continuation note/warning lines attach to preceding Thing)
+    # Group lines by `Thing#<k>` header; reset `cur_idx = None` on any non-Thing entity (`Spot (`,
+    # `Move`, `Grip`, `Both`) so manual triangulation `Spot (...) rays >=20mm apart` is NEVER
+    # swallowed into a preceding secondary `Thing#2+ (1 view)` block (#948 ER-67).
     blocks: list[tuple[Optional[int], str]] = []
     cur_idx: Optional[int] = None
     cur_lines: list[str] = []
@@ -176,12 +180,17 @@ def classify_stdout_hard_unlocalized_v2(stdout: str, *, ray_mm_thresh: float = 2
                 blocks.append((cur_idx, "\n".join(cur_lines)))
             cur_idx = int(hm.group(1))
             cur_lines = [ln]
+        elif _NON_THING_HDR_RE.search(ln) is not None:
+            if cur_lines:
+                blocks.append((cur_idx, "\n".join(cur_lines)))
+            cur_idx = None
+            cur_lines = [ln]
         else:
             cur_lines.append(ln)
     if cur_lines:
         blocks.append((cur_idx, "\n".join(cur_lines)))
 
-    # Wave-12b (#924/#930): check >=20mm ray/uncertainty per block so secondary `Thing#2+ (1 view) ±37mm`
+    # Wave-12b/c (#924/#930/#948): check >=20mm ray/uncertainty per block so secondary `Thing#2+ (1 view) ±37mm`
     # does not short-circuit before primary/secondary 1-view filtering, while Thing#1 / Spot / >=2 views
     # blocks still strictly escalate on >=20mm.
     for b_idx, b_txt in blocks:
@@ -197,6 +206,11 @@ def classify_stdout_hard_unlocalized_v2(stdout: str, *, ray_mm_thresh: float = 2
     has_rough_or_1view = bool(_WORD_ROUGH_RE.search(txt) or _SINGLE_VIEW_WARN_RE.search(txt))
     if not has_rough_or_1view:
         return False
+
+    # Wave-12c (#948 ER-67): if manual pixel triangulation (`Spot (`) co-occurs with a 1-view/rough
+    # notice in the same turn, keep `high` precision (0% impact on clean multi-view `measure()` turns).
+    if _SPOT_RE.search(txt) is not None:
+        return True
 
     has_clean_primary_multi_view = False
     for b_idx, b_txt in blocks:

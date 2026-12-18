@@ -2585,6 +2585,19 @@ def test_wave12_bugfix_tiered_lock_and_surgical_unlocalized() -> None:
         "Thing#2 'target_b'  center (0.30, -0.10, 0.05)  2 views (agentview, wrist) ±2mm"
     )
     assert classify_stdout_hard_unlocalized_v2(bad_primary_1view_pm) is True
+    # Wave-12c (#948 ER-67): `Spot (` after `Thing#2 (1 view)` MUST NEVER be swallowed into Thing#2!
+    bad_spot_after_t2_ray = (
+        "Thing#1 'target_a'  center (0.50, 0.10, 0.04)  2 views (agentview, wrist) ±2mm\n"
+        "Thing#2 'target_b'  ⚠ 1 view (agentview) ±37mm: height guessed\n"
+        "Spot (0.284, -0.204, 0.139) from agentview (132, 170)  rays 52.7 mm apart"
+    )
+    assert classify_stdout_hard_unlocalized_v2(bad_spot_after_t2_ray) is True
+    bad_spot_after_t2_plane = (
+        "Thing#1 'target_a'  center (0.50, 0.10, 0.04)  2 views (agentview, wrist) ±2mm\n"
+        "Thing#2 'target_b'  ⚠ 1 view (agentview): height guessed\n"
+        "Spot (0.284, -0.204, 0.139) on plane z=0.14"
+    )
+    assert classify_stdout_hard_unlocalized_v2(bad_spot_after_t2_plane) is True
     # Router routes clean Turn 2 with secondary Thing#2 1-view to `low` even if old flag was True
     r12_u = AdaptiveEffortRouter(mode="adaptive_fast_w12", base_effort="high")
     assert r12_u.select_effort(
@@ -2615,8 +2628,9 @@ def test_wave12_bugfix_tiered_lock_and_surgical_unlocalized() -> None:
     ):
         assert classify_stdout_hard_unlocalized_v2(must_high) is True, f"must escalate: {must_high}"
 
-    # 4) `w5_light_inline` Bucket A & Bucket B + Wave-12b T2+ Move-First generic guardrails (w5_light untouched, zero #179 words)
+    # 4) `w5_light_inline` Bucket A & Bucket B + Wave-12c measure-only T2+ Move-First generic guardrails (w5_light untouched, zero #179 words)
     assert "This Move-First rule applies on EVERY turn (not just Turn 1)" in ROBODIVE_V2_PROMPT_W5_LIGHT_INLINE
+    assert "robot.to_world" not in ROBODIVE_V2_PROMPT_W5_LIGHT_INLINE
     assert "Never chain `gripper('close')`, transit, and `gripper('open')` in the same cell" in ROBODIVE_V2_PROMPT_W5_LIGHT_INLINE
     assert "prefer a small local lift (`by=(0,0,+0.10)`) or pitch/approach change over `robot.home()`" in ROBODIVE_V2_PROMPT_W5_LIGHT_INLINE
     assert "robot.home()" not in ROBODIVE_V2_PROMPT_W5_LIGHT
