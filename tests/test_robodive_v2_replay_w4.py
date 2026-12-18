@@ -2498,7 +2498,7 @@ def test_wave12_bugfix_tiered_lock_and_surgical_unlocalized() -> None:
             safety=SafetyBoundaryController(DuplexConfig(mode="robodive_v2")),
             get_current_fk=lambda: {"holding": False},
         )
-        ic("goto", ((0.3, 0.0, 0.2),), {})
+        ic.dispatch("goto", ((0.3, 0.0, 0.2),), {})
         return ic.last_motion_clean, ic.last_turn_hard_anomaly
 
     # Mild <=25mm short of target: moved=True, not blocked/dropped -> motion_clean=False, hard_anomaly=False
