@@ -21,8 +21,8 @@ Standard turn-based robot coding agents suffer from a stop-and-wait loop: the ro
   - **Adaptive Reasoning Effort with Sticky Anomaly Lock (`effort_router.py`)**: Uses lightweight reasoning effort on clean, well-localized routine turns and immediately locks back to full baseline reasoning effort (`LOCKED_BASE`) for the remainder of the episode upon the first runtime error, obstacle block, target drift, slip, empty grasp, or verification escalation.
   - **Zero-Wait Real-Time Safety Boundary (`safety_boundary.py`, `stuck_detector.py`, `double_buffer.py`)**: Enforces capture-time observation bindings, fresh-observation open locks, and deadline guards so stale commands never execute after a disturbance.
 
-- **System 1 — Continuous Online Visual Tracking (`robodive_v2/sys1/`, `robodive_v2/perception/`)**
-  - **SAM3 Checkpoint Tracker Sidecar (`sam3_tracker_sidecar.py`, `checkpoint_tracker.py`)**: Runs a dedicated GPU tracking sidecar to monitor target object drift and carried-object presence across motion checkpoints using pure RGB observations (`use_depth=False`).
+- **System 1 — Continuous Online Visual Monitoring (`robodive_v2/sys1/`, `robodive_v2/perception/`)**
+  - **Pure-RGB Motion & Frame Validity Monitoring (`motion_monitor.py`, `frame_tracker.py`, `sam3_tracker_sidecar.py`, `checkpoint_tracker.py`)**: Monitors frame validity, scene motion, and optional SAM3 tracking checkpoints using pure RGB observations (`use_depth=False`).
   - **Active Perception & Geometry Guard (`active_look.py`, `geometry_t3j.py`, `thing_cache.py`)**: Preserves pure-RGB multi-view triangulation while avoiding redundant view sweeps when target and destination are already localized.
 
 - **System 0 — Reactive Physical Control & Bimanual Coordination (`robodive_v2/sys0/`)**
@@ -39,33 +39,41 @@ All headline results use **strict paired same-window evaluation** comparing Robo
 |---|---|---|---|---|
 | **LIBERO-Pro 2.0** | MuJoCo, single-arm Franka Panda (front + wrist RGB, no depth) | **339 episodes** across 8 tasks (8 Base + 172 Static + 159 Dynamic; 330 runnable + 9 symmetric upstream simulator errors retained in the 339 denominator) | `high` (100% turns) | Official SR (95% Bootstrap & Newcombe-Wilson CI), Dynamic SR, end-to-end wall clock (`P50 / Mean / P90`), turns |
 | **LIBERO-Pro 2.0 Real-Time Stress** | MuJoCo with unified **20 Hz `hold_still` real-time clock** (`stress_max_steps=4000`) | **32 episodes** (paired same-window) | `high` (100% turns) | SR under live world ticking during cloud waits, end-to-end wall clock, 20 Hz tick fidelity |
-| **RoboDojo** | Isaac Sim, dual-arm ARX X5 (head + dual-wrist RGB, no depth, agent-track rules, no skills) | **170 episodes** (17 tasks × 10 official episodes) | `xhigh` (100% turns) | Official SR (95% CI), end-to-end wall clock (`P50 / Mean / P90`), turns |
+| **RoboDojo** | Isaac Sim, dual-arm ARX X5 (head + dual-wrist RGB, no depth, agent-track rules, no skills) | **170 episodes** (34 tasks × 5 layouts, seed 0, layouts 10–14) | `xhigh` (100% turns) | Official SR (95% CI), end-to-end wall clock (`P50 / Mean / P90`), turns |
 
 ---
 
 ## Verified Benchmark Results
 
-### 1. LIBERO-Pro 2.0 — Official Full 339-Episode Paired Evaluation
+### 1. LIBERO-Pro 2.0 — Official Full 339-Episode Paired Pareto Frontier
 
-| Configuration | Official SR (339 eps) | Runnable SR (330 eps) | Static SR (172) | Dynamic SR (159) | Success Wall Clock `P50 / Mean / P90` | Common-Success Speedup | All-Valid Speedup | Avg Turns |
-|---|---:|---:|---:|---:|---:|---:|---:|---:|
-| Sync `HexaShell` (`100% high`, Round 7 paired) | 270/339 (79.65%) | 270/330 (81.82%) | 143/172 (83.14%) | 119/159 (74.84%) | 45.07s / 52.60s / 85.62s | 1.00× | 1.00× | 7.10 |
-| **RoboDive v2 (`16fe4f2`, Sticky Lock Adaptive)** | **271/339 (79.94%)** (+0.29pp, 95% CI `[-2.95, +3.54]pp`) | **271/330 (82.12%)** | **145/172 (84.30%)** (+1.16pp) | **119/159 (74.84%)** (0.00pp, `D13–D16 +3.12pp`) | **34.08s / 44.91s / 81.71s** (**1.32× / 1.17× / 1.05×**) | **1.18×** (`[1.11×, 1.26×]`) | **1.21×** (`P50 1.25×, P90 1.27×`) | **5.28** (**-25.6%**) |
+| Variant | Official SR (339 eps) | Runnable SR (330 eps) | Static (172) / Dynamic (159) | Success Wall Clock `P50 / Mean / P90` | Common-Success Speedup | All-Valid Speedup | Avg Turns |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| Sync `HexaShell` (`100% high`, Round 7 paired) | 270/339 (79.65%) | 270/330 (81.82%) | 83.14% / 74.84% | 45.07s / 52.60s / 85.62s | 1.00× | 1.00× | 7.10 |
+| **Best Balanced (`main`, `16fe4f2`, Sticky Lock)** | **271/339 (79.94%)** (+0.29pp, 95% CI `[-2.95, +3.54]pp`) | **271/330 (82.12%)** | **84.30% (+1.16pp)** / 74.84% (`goal_t3 9/42 vs 4/42`) | **34.08s / 44.91s / 81.71s** (**1.32× / 1.17× / 1.05×**) | **1.18×** (`[1.11×, 1.26×]`) | **1.21×** (`P50 1.25×, P90 1.27×`) | **5.28** (**-25.6%**) |
+| Highest SR (`100% high` same-effort, Round 4) | **276/339 (81.42%)** (+0.88pp, 95% CI `[-2.06, +3.83]pp`) | **276/330 (83.64%)** | **+1.74pp** / -0.63pp | **1.28× / 1.11×** | **1.13×** | — | **-17.4%** |
+| Fastest Speed (Relaxed Adaptive, Round 5) | 268/339 (79.06%) (-3.24pp vs 279/339) | 268/330 (81.21%) | — | **1.39× / 1.38× / 1.38×** | **1.35×** (`[1.26×, 1.44×]`) | **1.31×** | **-29.7%** |
+| Tiered-Short Adaptive (Round 8) | 263/339 (77.58%) (-3.24pp vs 274/339) | 263/330 (79.70%) | -4.65pp / -1.26pp | **1.39× / 1.28× / 1.18×** | **1.26×** (`[1.20×, 1.31×]`) | **1.24×** (`P90 1.31×`) | **-28.4%** |
 
-- On the hardest dynamic perturbation task `goal_t3`, RoboDive v2 achieves **9/42** vs sync baseline **4/42** (**+5 episodes**, 9W/4L).
-- **20 Hz Real-Time Clock Stress Test (`32×2` paired, `16fe4f2`)**:
+- **20 Hz Real-Time Clock Stress Test (`32×2` paired, `main` `16fe4f2`)**:
   - **SR**: **31/32 (96.88%)** vs sync **29/32 (90.62%)** (**+6.25pp, 2W/0L**, zero losses).
   - **End-to-End Wall Clock (All 32)**: **1.14×** Mean / **1.20×** P90, turns `-20.9%`, with `96.1%–96.9%` wall-expected 20 Hz tick fidelity (`0` errors).
-- **Earlier Full 339-Episode Tradeoff Reference Points** (all zero-drift paired):
-  - *Full-`high` baseline-matched variant*: **276/339 (81.42%)** vs **273/339 (80.53%)** (**+0.88pp**, 95% CI `[-2.06, +3.83]pp`), Success Wall `P50 1.28× / Mean 1.11×`.
-  - *Aggressive stateless adaptive variant*: Success Wall **`P50 1.39× / Mean 1.38× / P90 1.38×`** (Common `1.35×`, turns `-29.7%`), SR `268/339 (79.06%)` vs `279/339 (82.30%)` (which motivated the sticky anomaly lock in `16fe4f2`).
+- **Pure-Architecture Control (No Prompt Edits, `128×2` paired)**:
+  - **SR**: **112/128 (87.50%)** vs sync **104/128 (81.25%)** (**+6.25pp, `p = 0.0386`**); **Dynamic 53/64 vs 48/64 (+7.81pp, 5W/0L, both 95% CIs strictly > 0)**.
+- **Key Ablation Findings**:
+  - *Same-effort control (`100% high`, 64×2)*: disabling adaptive routing drops speedup to `1.09×` with no SR gain.
+  - *Holding-phase effort ablation (`n=96` paired)*: dropping `holding` turns to `low` degrades SR by `-12.50pp` (`Static -25.00pp`); `holding` turns must remain at `high`.
+  - *3-seed crossover tracker ablation (`192×2` paired)*: disabling the heavy SAM3 checkpoint tracker while retaining 0-VRAM `FrameValidityGate + PureRGBMotionMonitor` achieved **161/192 (83.85%)** vs **151/192 (78.65%)** (`Dynamic +8.33pp, p = 0.0386`) and lower latency.
 
-### 2. RoboDojo — Official 170-Episode Paired Evaluation (In Progress)
+### 2. RoboDojo — Official 170-Episode Paired Evaluation (Finishing Final Shards)
 
-- **Latest Paired Snapshot (`n=92` paired episodes completed on identical window)**:
-  - **SR**: **76/92 (82.61%)** vs sync **74/92 (80.43%)** (**+2.17pp, 13W/11L**).
-  - **Common-Success End-to-End Wall Clock (`n=63`)**: `396.8s → 334.0s` (**1.19×** Mean, `P50 1.12×`, `P90 1.16×`), turns `20.41 → 14.14` (**-30.7%**).
-- Full `170×2` final audited results will be updated here upon completion.
+- **34-Task Fast Screen (`34×2` paired, completed)**:
+  - **Adaptive**: **30/34 (88.24%)** vs sync **28/34 (82.35%)** (**+5.88pp**), Success Wall **1.19×** Mean (Common **P50 1.49× / Mean 1.24×**), turns `-38.4%`.
+  - **Fixed `xhigh`**: **29/34 (85.29%)** vs **28/34 (82.35%)** (**+2.94pp**), turns `-11.5%`.
+- **Official Full `170×2` Paired Evaluation (Live Snapshot: `152/170 [89.4%]` vs `135/170 [79.4%]`, `0` policy errors)**:
+  - **Paired `n=135` SR**: **113/135 (83.70%)** vs sync **111/135 (82.22%)** (**+1.48pp, 15W/13L**).
+  - **End-to-End Wall Clock**: All-Success **P50 1.34× / Mean 1.22× / P90 1.11×**; Common-Success (`n=98`) `341.2s → 289.0s` (**P50 1.24× / Mean 1.18× / P90 1.13×**), turns `19.24 → 13.03` (**-32.3%**).
+- A pre-audited Phase-2 bimanual speedup branch (`adaptive_med_w12` + stricter `robot.both()` parallelization) is also archived on branch `feat/robodojo-phase2-ready`.
 
 ---
 
@@ -97,7 +105,7 @@ All headline results use **strict paired same-window evaluation** comparing Robo
 python3 -m pytest -q tests/test_robodive_v2*.py robodive_v2/
 ```
 
-### 2. Start the SAM3 Visual Tracking Sidecar (Optional / Recommended for Dynamic Tasks)
+### 2. Start the Optional SAM3 Visual Tracking Sidecar
 
 ```bash
 python3 -m robodive_v2.sys1.sam3_tracker_sidecar --host 127.0.0.1 --port 8100
