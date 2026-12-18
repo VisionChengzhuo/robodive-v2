@@ -2628,8 +2628,8 @@ def test_wave12_bugfix_tiered_lock_and_surgical_unlocalized() -> None:
     ):
         assert classify_stdout_hard_unlocalized_v2(must_high) is True, f"must escalate: {must_high}"
 
-    # 4) `w5_light_inline` Bucket A & Bucket B + Wave-12c measure-only T2+ Move-First generic guardrails (w5_light untouched, zero #179 words)
-    assert "This Move-First rule applies on EVERY turn (not just Turn 1)" in ROBODIVE_V2_PROMPT_W5_LIGHT_INLINE
+    # 4) `w5_light_inline` Bucket A & Bucket B (100% restored to 6d95ea6 without T2+ Move-First, zero #179 words)
+    assert "This Move-First rule applies on EVERY turn" not in ROBODIVE_V2_PROMPT_W5_LIGHT_INLINE
     assert "robot.to_world" not in ROBODIVE_V2_PROMPT_W5_LIGHT_INLINE
     assert "Never chain `gripper('close')`, transit, and `gripper('open')` in the same cell" in ROBODIVE_V2_PROMPT_W5_LIGHT_INLINE
     assert "prefer a small local lift (`by=(0,0,+0.10)`) or pitch/approach change over `robot.home()`" in ROBODIVE_V2_PROMPT_W5_LIGHT_INLINE
