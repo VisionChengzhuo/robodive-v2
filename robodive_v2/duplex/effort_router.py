@@ -330,21 +330,30 @@ class AdaptiveEffortRouter:
         if self.mode == "adaptive_med_escalate":
             return self._select_med_escalate(ctx)
 
-        # Classic `adaptive_safe` / `adaptive_fast` (upgraded with surgical benign-`⚠` filter)
+        # Classic `adaptive_safe` / `adaptive_fast` (Wave-11d #843/#844: sticky LOCKED_BASE on first runtime anomaly)
+        def _lock_base(reason: str) -> EffortDecision:
+            with self._lock:
+                self._phase = RouterPhase.LOCKED_BASE
+            return EffortDecision(effort=self.base_effort, reason=reason, escalated=True)
+
         if ctx.verify_finish_escalation:
-            return EffortDecision(effort=self.base_effort, reason="verify_finish_high_effort", escalated=True)
+            return _lock_base("verify_finish_high_effort")
         if ctx.turn_index <= 0:
             return EffortDecision(effort=self.base_effort, reason="turn1_initial_explore", escalated=True)
         if ctx.prev_had_error:
-            return EffortDecision(effort=self.base_effort, reason="recover_prev_error", escalated=True)
+            return _lock_base("recover_prev_error")
         if ctx.prev_disturbance:
-            return EffortDecision(effort=self.base_effort, reason="recover_disturbance", escalated=True)
+            return _lock_base("recover_disturbance")
         if ctx.prev_instruction_changed:
-            return EffortDecision(effort=self.base_effort, reason="recover_instruction_change", escalated=True)
+            return _lock_base("recover_instruction_change")
         if ctx.prev_hard_anomaly or ctx.prev_motion_not_clean:
-            return EffortDecision(effort=self.base_effort, reason="recover_blocked_or_no_effect", escalated=True)
+            return _lock_base("recover_blocked_or_no_effect")
         if ctx.prev_grasp_empty:
-            return EffortDecision(effort=self.base_effort, reason="recover_empty_grasp", escalated=True)
+            return _lock_base("recover_empty_grasp")
+        with self._lock:
+            is_locked_base = self._phase == RouterPhase.LOCKED_BASE
+        if is_locked_base:
+            return EffortDecision(effort=self.base_effort, reason="locked_base_for_episode", escalated=False)
         if ctx.prev_had_contact_zoom:
             return EffortDecision(effort=self.base_effort, reason="recover_contact_zoom", escalated=True)
         unloc = ctx.prev_had_unlocalized_or_rough or (

@@ -780,6 +780,9 @@ def test_wave6b_adaptive_effort_router_and_dual_protocol_override() -> None:
     assert r_safe.select_effort(EffortRoutingContext(turn_index=1, measured_thing_count=2, prev_had_unlocalized_or_rough=True)).effort == "xhigh"
     assert r_safe.select_effort(EffortRoutingContext(turn_index=1, measured_thing_count=2, low_budget_urgency=True)).effort == "xhigh"
     assert r_safe.select_effort(EffortRoutingContext(turn_index=1, measured_thing_count=2, verify_finish_escalation=True)).effort == "xhigh"
+    # Wave-11d (#843/#844): anomaly/disturbance/error/empty-grasp/verify_finish locks episode in LOCKED_BASE until reset_episode()
+    assert r_safe.select_effort(EffortRoutingContext(turn_index=2, measured_thing_count=2, holding_now=False)).effort == "xhigh"
+    r_safe.reset_episode()
 
     # Clean localized turns downshift to medium and trigger periodic full-effort check after interval;
     # Wave-8c P1-6: holding lock decoupled to arm capability (`not is_bimanual`) rather than effort tier!
@@ -802,9 +805,35 @@ def test_wave6b_adaptive_effort_router_and_dual_protocol_override() -> None:
     assert tel["effort_latency_mean_s"]["low"] == 1.2
     assert tel["verify_finish_intercepts"] == 1
 
-    # 4) adaptive_fast routes clean localized turns to low
+    # 4) adaptive_fast routes clean localized turns to low, and locks sticky LOCKED_BASE after first anomaly (#843/#844)
     r_fast = AdaptiveEffortRouter(mode="adaptive_fast", base_effort="high")
+    # Turn 1 normal explore stays high WITHOUT locking LOCKED_BASE
+    assert r_fast.select_effort(EffortRoutingContext(turn_index=0, measured_thing_count=0)).effort == "high"
     assert r_fast.select_effort(clean_ctx).effort == "low"
+    # First BLOCKED / disturbance / hard_anomaly / grasp_empty / error / instruction_change locks LOCKED_BASE
+    for trigger_name, trig_kwargs in (
+        ("prev_motion_not_clean", {"prev_motion_not_clean": True}),
+        ("prev_hard_anomaly", {"prev_hard_anomaly": True}),
+        ("prev_disturbance", {"prev_disturbance": True}),
+        ("prev_grasp_empty", {"prev_grasp_empty": True}),
+        ("prev_had_error", {"prev_had_error": True}),
+        ("prev_instruction_changed", {"prev_instruction_changed": True}),
+        ("verify_finish_escalation", {"verify_finish_escalation": True}),
+    ):
+        rf = AdaptiveEffortRouter(mode="adaptive_fast", base_effort="high")
+        assert rf.select_effort(EffortRoutingContext(turn_index=0, measured_thing_count=0)).effort == "high"
+        assert rf.select_effort(clean_ctx).effort == "low", f"{trigger_name}: clean turn before anomaly should be low"
+        dec_trig = rf.select_effort(EffortRoutingContext(turn_index=2, measured_thing_count=2, **trig_kwargs))
+        assert dec_trig.effort == "high" and dec_trig.escalated, f"{trigger_name}: trigger turn must be high"
+        # Next turn after clean look() / retract MUST remain locked at high (no snap-back to low!)
+        dec_after = rf.select_effort(EffortRoutingContext(turn_index=3, measured_thing_count=2, holding_now=False))
+        assert dec_after.effort == "high" and dec_after.reason == "locked_base_for_episode", f"{trigger_name}: must stay locked"
+        assert rf.telemetry_dict()["final_phase"] == "locked_base"
+        # K=2 standby also respects LOCKED_BASE
+        assert rf.select_effort(EffortRoutingContext(turn_index=4, is_k2_standby=True)).effort == "high"
+        # reset_episode() restores clean routing
+        rf.reset_episode()
+        assert rf.select_effort(clean_ctx).effort == "low"
 
     # 5) StreamingGatewayAdapter thread-safe effort override on BOTH Chat Completions & Responses payloads
     seen_bodies: List[Dict[str, Any]] = []
