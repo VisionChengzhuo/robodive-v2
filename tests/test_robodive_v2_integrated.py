@@ -411,6 +411,7 @@ def test_integrated_frame_validity_gate_and_sys0_subms_preempt_and_commit_lock()
         assert rep_lk.valid is True and rec_lk is None  # MotionMonitor respects commit_lock!
 
     # Same genuine D01 displacement during async_cruise -> sub-ms Sys0 SmoothHotSwapOTG preempt!
+    rt.runner.active_session = type("_Sess", (), {"step": 6})()
     snap_moved_free = FrameObsSnapshot(
         frame_id=6,
         mono_ts=1.25,
@@ -1198,6 +1199,7 @@ def test_live_sys0_hook_real_urdf_segmented_preempt_and_pre_close_gate() -> None
             tgt = tuple(float(v) for v in args[0])
             sent_gotos.append(tgt)
             host.tcp = list(tgt)
+            rt.runner.active_session.step = len(sent_gotos) * 5
             # Trigger 6cm D01 shift right after segment 1!
             if len(sent_gotos) == 1:
                 host.cur_img = img_d01_small
@@ -1455,14 +1457,14 @@ def test_wave2_semicolon_ast_point_prompt_prefetch_k2_barrier_guard_and_d01_prec
         if name == "measure":
             return _FakeThing()
         if name == "state":
-            return _MockState(at=tuple(host.tcp), step=50 + len(sent_gotos) * 5)
+            return _MockState(at=tuple(host.tcp), step=50 + len(sent_gotos) * 10)
         if name == "image":
             return host.cur_img
         if name == "goto":
             tgt = tuple(float(v) for v in args[0])
             sent_gotos.append(tgt)
             host.tcp = list(tgt)
-            rt.runner.active_session.step = 50 + len(sent_gotos) * 5
+            rt.runner.active_session.step = 50 + len(sent_gotos) * 10
             if len(sent_gotos) == 1:
                 host.cur_img = img_d01_8cm  # D01 bowl shifts +8.25cm right as descent finishes!
             return _MockMove(at=tgt)

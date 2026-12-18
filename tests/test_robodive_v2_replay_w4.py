@@ -1663,6 +1663,7 @@ def test_wave9_codex2_hardening_all_p0_p1() -> None:
     rt = RoboDiveV2Runtime(IntegratedConfig(benchmark="liberopro2", mode="robodive_v2"))
     try:
         # Arm a synthetic track so has_active_track() and _get_active_anchor_id() are live
+        rt.runner.active_session = SimpleNamespace(step=12)
         rt.live_sys1_hook._ckpt_track_meta = {"anchor_id": "target_A", "active": True}
         rt.motion_monitor._target = SimpleNamespace(anchor_id="target_A")
         sig = SimpleNamespace(
@@ -1789,6 +1790,7 @@ def test_wave9_codex2_hardening_all_p0_p1() -> None:
     # (a) Valid pending `abort_replan` receipt MUST survive K=2 `invalidate_all()` generation bump!
     rt3 = RoboDiveV2Runtime(IntegratedConfig(benchmark="liberopro2", mode="robodive_v2"))
     try:
+        rt3.runner.active_session = SimpleNamespace(step=20)
         rt3.live_sys1_hook._ckpt_track_meta = {"anchor_id": "target_X", "active": True}
         rt3.motion_monitor._target = SimpleNamespace(anchor_id="target_X")
         sig3 = SimpleNamespace(
@@ -2348,6 +2350,37 @@ def test_wave11_codex5_hardening_all_p0_p1() -> None:
         assert "invalid_capture_provenance" in rec_bad.reason
         assert rt_c.runner.safety.generation == gen_before, "Invalid signal MUST NOT bump generation!"
         assert tuple(float(v) for v in ch.shared_state._snapshot.target_tcp) == tgt_before, "Invalid signal MUST NOT move Sys0 target!"
+
+        # 4b) P0-C (#764-4): Valid pending `abort_replan` receipt MUST survive short (<8cm) carry move
+        # clearing `_ckpt_track_meta = None` so 6cm loaded embedded `goto(..., grip='open')` is STILL gated!
+        rt_c.runner.active_session = SimpleNamespace(step=12)
+        rt_c.live_sys1_hook._ckpt_track_meta = {"anchor_id": "receptacle_R", "active": True}
+        good_sig = SimpleNamespace(
+            kind="target_moved",
+            arm="single",
+            frame_id=6,
+            sim_step=12,
+            generation=rt_c.runner.safety.generation,
+            mono_ts=time.monotonic(),
+            anchor_id="receptacle_R",
+            displacement_m=0.14,
+            delta_xyz_m=(0.14, 0.0, 0.0),
+            new_target_xyz=None,
+            occluded=False,
+            obstacle_aabb_world=None,
+            obstacle_provenance="pure_rgb_triangulation",
+            confidence=0.95,
+            capture_binding=(rt_c.live_sys0_hook._episode_uid, "single", 0, "receptacle_R", 0, 12, rt_c.runner.safety.generation),
+        )
+        rec_good = rt_c._on_live_preempt(good_sig)
+        assert rec_good is not None and rec_good.accepted is True
+        # Simulate short (<8cm) carry `on_before_dispatch` clearing `_ckpt_track_meta = None`
+        rt_c.live_sys1_hook._ckpt_track_meta = None
+        rt_c.motion_monitor._target = None
+        assert rt_c.live_sys1_hook.has_active_track() is False
+        # Receipt MUST STILL be consumed cleanly while `(grasp_rev, goal_rev)` are unchanged!
+        popped_6cm = rt_c._consume_pending_live_receipt(arm="single")
+        assert popped_6cm is not None and popped_6cm.anchor_id == "receptacle_R"
     finally:
         rt_c.close()
 
@@ -2374,6 +2407,26 @@ def test_wave11_codex5_hardening_all_p0_p1() -> None:
     er_lb = AdaptiveEffortRouter(mode="adaptive_v2_safe", base_effort="high")
     er_lb._phase = RouterPhase.LOCKED_BASE
     assert er_lb.select_effort(EffortRoutingContext(turn_index=3, is_k2_standby=True)).effort == "high"
+
+    # 7) Wave-11 `w5_light_inline` prompt profile: verbatim w5_light Rule 1/3 + inline dry_run Rule 2, zero #179 forbidden tokens
+    from robodive_v2.duplex.engine import ROBODIVE_V2_PROMPT_W5_LIGHT_INLINE, build_robodive_v2_harness_addendum
+    from robodive_v2.integrated import build_arg_parser, config_from_args
+
+    ap_w11 = build_arg_parser()
+    a_w11 = config_from_args(
+        ap_w11.parse_args(["--bench", "liberopro2", "--task", "t0", "--seed", "1", "--out", "/tmp/x", "--prompt-profile", "w5_light_inline"])
+    )
+    assert a_w11.prompt_profile == "w5_light_inline"
+    add_w11 = build_robodive_v2_harness_addendum(
+        prompt_profile="w5_light_inline",
+        enable_compound_cell_prompt=True,
+        two_hands=False,
+    )
+    assert add_w11 == ROBODIVE_V2_PROMPT_W5_LIGHT_INLINE
+    assert "execute at least the safe approach" in add_w11
+    assert "if robot.goto(p, dry_run=True).ok: robot.goto(p)" in add_w11
+    for forbidden in ("book", "caddy", "bowl", "drawer", "libero", "robodojo", "target.ok"):
+        assert forbidden not in add_w11.lower()
 
 
 

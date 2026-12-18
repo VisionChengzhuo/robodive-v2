@@ -821,9 +821,13 @@ class LiveSimSys1Hook:
         if kwargs.get("dry_run") or kwargs.get("contact") or kwargs.get("gentle"):
             return
         cur_step = _extract_host_sim_step(host, sim_step)
+        emb_grip_cmd = _classify_embedded_grip(kwargs.get("grip"))
         with self._lock:
-            self._pending_preempt = None
             is_holding = self._is_holding
+            # Codex #5 P0-C (#764-4): preserve pending preempt signal on loaded embedded
+            # `goto(..., grip='open'|True)` so Pre-Open Gate inspects it before release!
+            if not (is_holding and emb_grip_cmd == "open"):
+                self._pending_preempt = None
             self._goal_rev += 1
             self._frame_seq = max(self._frame_seq + 1, cur_step if cur_step > 0 else 0)
             init_fid = self._frame_seq
@@ -923,8 +927,21 @@ class LiveSimSys1Hook:
                         with self._lock:
                             self._ckpt_track_meta = None
                 else:
+                    # Codex #5 P0-C (#764-4): on a short (<8cm) loaded final placement move or
+                    # loaded embedded `goto(..., grip='open'|True)`, preserve an existing active
+                    # `carry_receptacle` track for the same receptacle so `has_active_track()` does
+                    # NOT drop pending Pre-Open receipts right before release!
                     with self._lock:
-                        self._ckpt_track_meta = None
+                        keep_carry = False
+                        if self._ckpt_track_meta is not None and self._ckpt_track_meta.get("phase") == "carry_receptacle":
+                            if emb_grip_cmd == "open":
+                                keep_carry = True
+                            else:
+                                tx, ty = self._ckpt_track_meta["target_xyz"][:2]
+                                if math.hypot(goal_xyz[0] - float(tx), goal_xyz[1] - float(ty)) <= 0.15:
+                                    keep_carry = True
+                        if not keep_carry:
+                            self._ckpt_track_meta = None
                 return
 
             # Match nearest measured target within 12cm XY of goto target (object-agnostic!)

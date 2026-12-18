@@ -737,7 +737,7 @@ class RoboDiveV2Runtime:
             is_tracking_armed_fn=self.live_sys1_hook.has_active_track,
             get_frame_id_fn=lambda: self.runner.current_frame_seq,
             get_active_anchor_fn=self._get_active_anchor_id,
-            get_sim_step_fn=lambda: int(getattr(self.runner.active_session, "step", None) or 0),
+            get_sim_step_fn=self._get_live_sim_step,
             # ER-4 (#246): disable ReleaseFloorGuard by default so elevated receptacles
             # (drawers, stands, racks >18cm above tabletop cache) are never falsely blocked!
             get_support_surface_z_fn=None,
@@ -750,6 +750,7 @@ class RoboDiveV2Runtime:
         if hasattr(self.live_sys1_hook, "set_binding_provider"):
             self.live_sys1_hook.set_binding_provider(self.live_sys0_hook.get_binding_tuple)
 
+        self._last_tracked_anchor_by_arm: Dict[str, Tuple[str, int, int]] = {}
         self.runner = DuplexEpisodeRunner(
             self.duplex_cfg,
             sys1_perception=self.perc_bridge,
@@ -760,9 +761,17 @@ class RoboDiveV2Runtime:
             clock=clock,
         )
 
+    def _get_live_sim_step(self) -> int:
+        """Return authoritative live simulator step (`active_session.step`, updated during live mid-motion polls)."""
+        raw_step = getattr(self.runner.active_session, "step", None)
+        cur = int(raw_step) if isinstance(raw_step, int) and raw_step >= 0 else 0
+        if self._active_poll_obs_step >= 0:
+            cur = max(cur, int(self._active_poll_obs_step))
+        return cur
+
     def _get_active_anchor_id(self, arm: str = "single") -> str:
         """Resolve the currently active pure-RGB tracked target/receptacle anchor_id for provenance binding."""
-        _ = arm
+        arm_k = str(arm or "single").strip().lower()
         ckpt_meta = getattr(self.live_sys1_hook, "_ckpt_track_meta", None)
         if isinstance(ckpt_meta, Mapping):
             aid = str(ckpt_meta.get("anchor_id") or "").strip()
@@ -773,6 +782,15 @@ class RoboDiveV2Runtime:
             aid = str(getattr(tgt, "anchor_id", "") or "").strip()
             if aid:
                 return aid
+        # Wave-11 Codex #5 P0-C (#764-4): preserve last tracked anchor across short (<8cm) loaded
+        # pre-open descent moves ONLY while `(grasp_rev, goal_rev)` remain unchanged!
+        saved = self._last_tracked_anchor_by_arm.get(arm_k)
+        if saved is not None:
+            s_aid, s_grev, s_golev = saved
+            cur_grev = int(getattr(self.live_sys0_hook, "_grasp_rev_by_arm", {}).get(arm_k, 0))
+            cur_golev = int(getattr(self.live_sys0_hook, "_goal_rev_by_arm", {}).get(arm_k, 0))
+            if s_aid and cur_grev == s_grev and cur_golev == s_golev:
+                return s_aid
         return ""
 
     def _validate_preempt_provenance(
@@ -864,10 +882,11 @@ class RoboDiveV2Runtime:
 
     def _consume_pending_live_receipt(self, arm: Optional[str] = None) -> Optional[DuplexPreemptReceipt]:
         """Pop any fresh post-goto `PreemptReceipt` strictly bound to `(episode_uid, arm, grasp_rev, anchor_id, goal_rev, obs_step)`."""
-        if not self.live_sys1_hook.has_active_track():
-            self._pending_pre_commit_receipts.clear()
-            return None
         if not self._pending_pre_commit_receipts:
+            return None
+        has_live_track = bool(self.live_sys1_hook.has_active_track())
+        if not has_live_track and not self._last_tracked_anchor_by_arm:
+            self._pending_pre_commit_receipts.clear()
             return None
         if arm is not None:
             req_arm = str(arm).strip().lower()
@@ -1070,6 +1089,12 @@ class RoboDiveV2Runtime:
             self.perception.on_motion_or_disturbance(event.frame_id + 1, anchor_id=event.anchor_id)
             if not in_motion:
                 self._pending_pre_commit_receipts[arm_str] = (receipt, time.monotonic())
+                if receipt.anchor_id:
+                    self._last_tracked_anchor_by_arm[b_arm] = (
+                        str(receipt.anchor_id),
+                        int(receipt.grasp_rev),
+                        int(receipt.goal_rev),
+                    )
         return receipt
 
     def _on_sys0_rgb_frame(self, payload: Mapping[str, Any]) -> Tuple[Any, Optional[DuplexPreemptReceipt]]:
@@ -1152,6 +1177,7 @@ class RoboDiveV2Runtime:
         self.live_sys1_hook.reset_episode()
         self._last_live_receipt = None
         self._pending_pre_commit_receipts.clear()
+        self._last_tracked_anchor_by_arm.clear()
         if hasattr(self.live_sys0_hook, "reset_episode"):
             self.live_sys0_hook.reset_episode()
         else:
@@ -1382,7 +1408,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
     ap.add_argument(
         "--prompt-profile",
         default="w5b_sweet",
-        choices=("off", "arm_a", "arm_b", "arm_c", "w4b_safe", "w4b_fast", "w5_light", "w5_med", "w5_safe", "w5_fast", "w5b_sweet", "w5b_gold", "w6b_gold", "w8_fast", "w8d_concise", "w8d_rd_concise", "w9_concise_safe", "w9b_concise_fast", "w9c_two_phase", "w9g_gold_inline"),
+        choices=("off", "arm_a", "arm_b", "arm_c", "w4b_safe", "w4b_fast", "w5_light", "w5_light_inline", "w5_med", "w5_safe", "w5_fast", "w5b_sweet", "w5b_gold", "w6b_gold", "w8_fast", "w8d_concise", "w8d_rd_concise", "w9_concise_safe", "w9b_concise_fast", "w9c_two_phase", "w9g_gold_inline"),
         help="Static RoboDive v2 streaming execution harness profile (ignored in sync_baseline)",
     )
     ap.add_argument(

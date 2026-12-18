@@ -147,6 +147,7 @@ class MidMotionPreemptEngine:
         self.cfg = config if config is not None else PreemptConfig()
         self._on_replan_request = on_replan_request
         self._reachability_fn = reachability_fn
+        self._binding_validator: Optional[Callable[[PreemptSignal], Tuple[bool, str]]] = None
         self._lock = threading.Lock()
         self._mailbox_by_arm: Dict[str, Deque[PreemptSignal]] = {}
         self._deferred_by_arm: Dict[str, PreemptSignal] = {}
@@ -160,6 +161,14 @@ class MidMotionPreemptEngine:
     def set_generation(self, arm: str, generation: int) -> None:
         with self._lock:
             self._active_generation_by_arm[str(arm)] = int(generation)
+
+    def set_binding_validator(
+        self,
+        validator: Optional[Callable[[PreemptSignal], Tuple[bool, str]]],
+    ) -> None:
+        """Register fail-closed pre-mutation provenance validator (Codex #5 P0-C)."""
+        with self._lock:
+            self._binding_validator = validator
 
     def reset(self, arm: Optional[str] = None) -> None:
         with self._lock:
@@ -231,7 +240,7 @@ class MidMotionPreemptEngine:
             anchor_id="" if sig.anchor_id is None else str(sig.anchor_id),
             goal_rev=sig.goal_rev,
             obs_step=sig.obs_step,
-            generation=max(int(sig.generation), int(active_gen)),
+            generation=max(int(sig.generation), int(active_gen)) if accepted else int(sig.generation),
         )
 
     def evaluate_signal(
@@ -257,10 +266,12 @@ class MidMotionPreemptEngine:
         snap = shared_state.snapshot()
         goal_arr = np.asarray(snap.target_tcp[:6], dtype=np.float64)
 
-        # 1. Monotonic frame_id & generation staleness filter (never let stale signals preempt!)
+        # 1. Monotonic frame_id & generation staleness filter + pre-mutation provenance validation
+        #    (Codex #5 P0-C: reject invalid signals BEFORE mutating _last_frame_by_arm, shared_state, or OTG!)
         with self._lock:
             active_gen = self._active_generation_by_arm.get(sig.arm, 0)
             last_fid = self._last_frame_by_arm.get(sig.arm, -1)
+            validator = self._binding_validator
             if sig.kind != "hard_stop":
                 if sig.generation > 0 and active_gen > 0 and sig.generation < active_gen:
                     self.telemetry.stale_dropped_count += 1
@@ -292,11 +303,30 @@ class MidMotionPreemptEngine:
                         reason=f"stale_frame:{sig.frame_id}<{last_fid}",
                         active_gen=active_gen,
                     )
-            if sig.frame_id > last_fid:
-                self._last_frame_by_arm[sig.arm] = sig.frame_id
+
+        if sig.kind != "hard_stop" and validator is not None:
+            valid_ok, valid_reason = validator(sig)
+            if not valid_ok:
+                self.telemetry.stale_dropped_count += 1
+                self.telemetry.ignored_count += 1
+                dt_ms = (time.perf_counter() - t0) * 1000.0
+                self.telemetry.latencies_ms.append(dt_ms)
+                return self._build_receipt(
+                    sig,
+                    accepted=False,
+                    deferred_commit_lock=False,
+                    action_taken="ignored",
+                    preempt_latency_ms=dt_ms,
+                    actual_fk=actual_fk,
+                    reason=valid_reason or "invalid_binding_provenance",
+                    active_gen=active_gen,
+                )
 
         # 2. Hard safety stop ALWAYS executes bounded-jerk stop immediately (even under commit_lock)
         if sig.kind == "hard_stop":
+            with self._lock:
+                if sig.frame_id > self._last_frame_by_arm.get(sig.arm, -1):
+                    self._last_frame_by_arm[sig.arm] = sig.frame_id
             otg.latch_safety_stop("preempt_hard_stop")
             self.telemetry.abort_replan_count += 1
             req = PreemptReplanRequest(
@@ -329,16 +359,20 @@ class MidMotionPreemptEngine:
             self.telemetry.ignored_count += 1
             dt_ms = (time.perf_counter() - t0) * 1000.0
             self.telemetry.latencies_ms.append(dt_ms)
-            return PreemptReceipt(
+            return self._build_receipt(
+                sig,
                 accepted=False,
                 deferred_commit_lock=False,
                 action_taken="ignored",
                 preempt_latency_ms=dt_ms,
-                arm=sig.arm,
                 actual_fk=actual_fk,
-                fresh_frame_id=sig.frame_id,
+                active_gen=active_gen,
                 reason=f"low_confidence:{sig.confidence:.2f}<{self.cfg.min_confidence:.2f}",
             )
+
+        with self._lock:
+            if sig.frame_id > self._last_frame_by_arm.get(sig.arm, -1):
+                self._last_frame_by_arm[sig.arm] = sig.frame_id
 
         # 4. Strict `commit_lock` barrier: never clobber active grasp/release/contact commit
         rem_dist_m = float(np.linalg.norm(goal_arr[:3] - cur_arr[:3]))

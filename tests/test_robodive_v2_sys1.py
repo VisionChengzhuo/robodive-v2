@@ -2277,7 +2277,14 @@ def test_wave11_codex5_p0e_sidecar_and_p0c_capture_binding_refusal():
     hook.on_after_dispatch("gripper", ("open",), {}, libero_floor_grip, host=host, sim_step=19)
     assert hook._is_holding is True and hook._ckpt_track_meta is saved_carry
 
-    # (c) Loaded embedded `goto(..., grip='open')` stripped by Sys0 Pre-Open Gate
+    # (c) Codex #5 #764-4: 6cm short loaded embedded `goto(..., grip='open')` on_before_dispatch
+    #     MUST preserve existing `carry_receptacle` track & pending preempt so Pre-Open Gate fires!
+    host.tcp = (p_rec[0] - 0.06, p_rec[1], 0.14)  # 6cm (<8cm) horizontal distance to receptacle
+    hook._pending_preempt = sig_frozen
+    hook.on_before_dispatch("goto", ((p_rec[0], p_rec[1], 0.12),), {"grip": "open"}, host=host)
+    assert hook.has_active_track() is True and hook._ckpt_track_meta is saved_carry
+    assert hook.peek_pending_preempt() is sig_frozen
+    #     And when Sys0 strips embedded grip, on_after_dispatch preserves holding + carry track!
     stripped_move = SimpleNamespace(ok=True, notes=["[sys0_pre_commit_gate] embedded release blocked before goto(..., grip='open'): shift"])
     hook.on_after_dispatch("goto", ((p_rec[0], p_rec[1], 0.12),), {"grip": "open"}, stripped_move, host=host, sim_step=22, generation=4)
     assert hook._is_holding is True and hook._grasped_anchor_id == "thing_1_obj" and hook._ckpt_track_meta is saved_carry
