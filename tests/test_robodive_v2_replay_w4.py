@@ -2423,9 +2423,12 @@ def test_wave11_codex5_hardening_all_p0_p1() -> None:
         two_hands=False,
     )
     assert add_w11 == ROBODIVE_V2_PROMPT_W5_LIGHT_INLINE
+    assert "if t.found and dest.found:" in add_w11
     assert "execute at least the safe approach" in add_w11
     assert "when `not dest.found`" in add_w11
     assert "or `dest.warning`" not in add_w11
+    assert "not dest.warning" not in add_w11
+    assert "NEVER detour empty-handed to the destination" in add_w11
     assert "if robot.goto(p, dry_run=True).ok: robot.goto(p)" in add_w11
     for forbidden in ("book", "caddy", "bowl", "drawer", "libero", "robodojo", "target.ok"):
         assert forbidden not in add_w11.lower()
