@@ -2566,13 +2566,25 @@ def test_wave12_bugfix_tiered_lock_and_surgical_unlocalized() -> None:
     assert r_v1.telemetry_dict()["final_phase"] == "locked_base"
 
     # 3) `classify_stdout_hard_unlocalized_v2` bug fixes + primary/secondary 1-view split
-    # Fixes false match on `100 mm above the table` + `"through"` + secondary Thing#2 1-view
+    # Fixes false match on `100 mm above the table` + `"through"` + secondary Thing#2 1-view (incl. `±37mm`, #924/#930)
     ok_secondary_1view = (
         "Thing#1 'target_a'  center (0.50, 0.10, 0.04)  2 views (agentview, wrist) ±2mm\n"
         "  note: rests on something 100 mm above the table; passed through clearance\n"
-        "Thing#2 'target_b'  ⚠ 1 view (agentview): height guessed - take its size as rough"
+        "Thing#2 'target_b'  ⚠ 1 view (agentview) ±37mm: height guessed - take its size as rough"
     )
     assert classify_stdout_hard_unlocalized_v2(ok_secondary_1view) is False
+    # Secondary Thing#2 with 2 views and ±25mm MUST STILL stay HIGH!
+    bad_secondary_2view_ray = (
+        "Thing#1 'target_a'  center (0.50, 0.10, 0.04)  2 views (agentview, wrist) ±2mm\n"
+        "Thing#2 'target_b'  center (0.30, -0.10, 0.05)  2 views (agentview, wrist) ±25mm"
+    )
+    assert classify_stdout_hard_unlocalized_v2(bad_secondary_2view_ray) is True
+    # Primary Thing#1 with 1 view ±37mm MUST STILL stay HIGH!
+    bad_primary_1view_pm = (
+        "Thing#1 'target_a'  ⚠ 1 view (agentview) ±37mm\n"
+        "Thing#2 'target_b'  center (0.30, -0.10, 0.05)  2 views (agentview, wrist) ±2mm"
+    )
+    assert classify_stdout_hard_unlocalized_v2(bad_primary_1view_pm) is True
     # Router routes clean Turn 2 with secondary Thing#2 1-view to `low` even if old flag was True
     r12_u = AdaptiveEffortRouter(mode="adaptive_fast_w12", base_effort="high")
     assert r12_u.select_effort(
@@ -2603,7 +2615,8 @@ def test_wave12_bugfix_tiered_lock_and_surgical_unlocalized() -> None:
     ):
         assert classify_stdout_hard_unlocalized_v2(must_high) is True, f"must escalate: {must_high}"
 
-    # 4) `w5_light_inline` Bucket A & Bucket B generic guardrails (w5_light untouched, zero #179 words)
+    # 4) `w5_light_inline` Bucket A & Bucket B + Wave-12b T2+ Move-First generic guardrails (w5_light untouched, zero #179 words)
+    assert "This Move-First rule applies on EVERY turn (not just Turn 1)" in ROBODIVE_V2_PROMPT_W5_LIGHT_INLINE
     assert "Never chain `gripper('close')`, transit, and `gripper('open')` in the same cell" in ROBODIVE_V2_PROMPT_W5_LIGHT_INLINE
     assert "prefer a small local lift (`by=(0,0,+0.10)`) or pitch/approach change over `robot.home()`" in ROBODIVE_V2_PROMPT_W5_LIGHT_INLINE
     assert "robot.home()" not in ROBODIVE_V2_PROMPT_W5_LIGHT

@@ -146,25 +146,23 @@ def classify_stdout_hard_unlocalized_v2(stdout: str, *, ray_mm_thresh: float = 2
         )
     ):
         return True
-    for m in _TRUE_RAY_DEV_MM_RE.finditer(txt):
-        raw_v = m.group(1) or m.group(2)
-        if raw_v is not None:
-            try:
-                if float(raw_v) >= ray_mm_thresh:
-                    return True
-            except ValueError:
-                pass
-    for m in _TRUE_RAY_DEV_CM_RE.finditer(txt):
-        raw_v = m.group(1) or m.group(2)
-        if raw_v is not None:
-            try:
-                if float(raw_v) * 10.0 >= ray_mm_thresh:
-                    return True
-            except ValueError:
-                pass
-
-    has_rough_or_1view = bool(_WORD_ROUGH_RE.search(txt) or _SINGLE_VIEW_WARN_RE.search(txt))
-    if not has_rough_or_1view:
+    def _has_large_ray_dev(s: str) -> bool:
+        for m in _TRUE_RAY_DEV_MM_RE.finditer(s):
+            raw_v = m.group(1) or m.group(2)
+            if raw_v is not None:
+                try:
+                    if float(raw_v) >= ray_mm_thresh:
+                        return True
+                except ValueError:
+                    pass
+        for m in _TRUE_RAY_DEV_CM_RE.finditer(s):
+            raw_v = m.group(1) or m.group(2)
+            if raw_v is not None:
+                try:
+                    if float(raw_v) * 10.0 >= ray_mm_thresh:
+                        return True
+                except ValueError:
+                    pass
         return False
 
     # Group lines by `Thing#<k>` header (continuation note/warning lines attach to preceding Thing)
@@ -182,6 +180,23 @@ def classify_stdout_hard_unlocalized_v2(stdout: str, *, ray_mm_thresh: float = 2
             cur_lines.append(ln)
     if cur_lines:
         blocks.append((cur_idx, "\n".join(cur_lines)))
+
+    # Wave-12b (#924/#930): check >=20mm ray/uncertainty per block so secondary `Thing#2+ (1 view) ±37mm`
+    # does not short-circuit before primary/secondary 1-view filtering, while Thing#1 / Spot / >=2 views
+    # blocks still strictly escalate on >=20mm.
+    for b_idx, b_txt in blocks:
+        b_is_secondary_1view = (
+            b_idx is not None
+            and b_idx >= 2
+            and bool(_SINGLE_VIEW_WARN_RE.search(b_txt))
+            and (not bool(_MULTI_VIEW_RE.search(b_txt)))
+        )
+        if (not b_is_secondary_1view) and _has_large_ray_dev(b_txt):
+            return True
+
+    has_rough_or_1view = bool(_WORD_ROUGH_RE.search(txt) or _SINGLE_VIEW_WARN_RE.search(txt))
+    if not has_rough_or_1view:
+        return False
 
     has_clean_primary_multi_view = False
     for b_idx, b_txt in blocks:
