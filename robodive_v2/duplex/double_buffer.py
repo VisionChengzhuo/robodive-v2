@@ -102,16 +102,23 @@ def _extract_pos_rot(fk: Mapping[str, Any]) -> Tuple[Optional[Tuple[float, float
 
 
 def _holding_state_matches(predicted_fk: Mapping[str, Any], actual_fk: Mapping[str, Any]) -> Tuple[bool, str]:
-    """Verify gripper holding state matches across ALL reported arms (even for approx_compound plans)."""
+    """Verify gripper holding state matches across ALL reported arms (fail-closed on missing arm)."""
     act_arms = actual_fk.get("arms") if isinstance(actual_fk.get("arms"), Mapping) else None
     pred_arms = predicted_fk.get("arms") if isinstance(predicted_fk.get("arms"), Mapping) else None
-    if act_arms and pred_arms:
+    if pred_arms:
         for arm_name, p_sub in pred_arms.items():
-            if arm_name in act_arms and isinstance(p_sub, Mapping) and isinstance(act_arms[arm_name], Mapping):
-                ph = p_sub.get("holding")
-                ah = act_arms[arm_name].get("holding")
-                if ph is not None and ah is not None and bool(ph) != bool(ah):
-                    return False, f"holding_state_changed:{arm_name}({bool(ph)}->{bool(ah)})"
+            if not isinstance(p_sub, Mapping):
+                continue
+            ph = p_sub.get("holding")
+            if ph is None:
+                continue
+            if not act_arms or arm_name not in act_arms or not isinstance(act_arms[arm_name], Mapping):
+                return False, f"missing_actual_holding_arm:{arm_name}"
+            ah = act_arms[arm_name].get("holding")
+            if ah is None:
+                return False, f"missing_actual_holding_value:{arm_name}"
+            if bool(ph) != bool(ah):
+                return False, f"holding_state_changed:{arm_name}({bool(ph)}->{bool(ah)})"
     ph_top = predicted_fk.get("holding")
     ah_top = actual_fk.get("holding")
     if ph_top is not None and ah_top is not None and bool(ph_top) != bool(ah_top):
@@ -298,7 +305,7 @@ class DoubleBufferCoordinator:
         frozen_fk = copy.deepcopy(dict(predicted_start_fk))
         frozen_3d = dict(tracked_3d_snapshot or {})
 
-        def _worker() -> Optional[StandbyCandidate]:
+        def _worker_inner() -> Optional[StandbyCandidate]:
             feedback: Optional[str] = None
             max_tries = 1 + max(0, int(self.cfg.k2_max_dry_run_rewrites))
             for attempt in range(max_tries):
@@ -369,6 +376,26 @@ class DoubleBufferCoordinator:
                     f"[{dry.reason_code}] {dry.reason}. Revise before execution."
                 )
             return None
+
+        def _worker() -> Optional[StandbyCandidate]:
+            res_cand: Optional[StandbyCandidate] = None
+            try:
+                res_cand = _worker_inner()
+            except Exception:
+                res_cand = None
+            if res_cand is None:
+                should_account = False
+                with self._lock:
+                    if self._active_job_id == job_id and self._inflight_future is not None:
+                        self._inflight_future = None
+                        self._inflight_cancel = None
+                        self._inflight_started_mono = 0.0
+                        self._active_predicted_fk = None
+                        should_account = True
+                if should_account:
+                    self.tracker.record_background_cloud_span(t_start, mono_now(self._clock), committed=False)
+                    self.tracker.record_k2_discard()
+            return res_cand
 
         fut = self._executor.submit(_worker)
         with self._lock:

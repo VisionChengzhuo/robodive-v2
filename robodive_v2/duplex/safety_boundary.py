@@ -34,19 +34,35 @@ from .contracts import (
 )
 
 
+def _to_vec3(val: Any) -> Optional[Tuple[float, float, float]]:
+    if val is None or isinstance(val, (str, bytes, Mapping)):
+        return None
+    try:
+        if len(val) >= 3:
+            x, y, z = float(val[0]), float(val[1]), float(val[2])
+            if math.isfinite(x) and math.isfinite(y) and math.isfinite(z):
+                return (x, y, z)
+    except Exception:
+        return None
+    return None
+
+
 def _extract_xyz_from_fk(fk_state: Optional[Mapping[str, Any]], arm: Optional[str] = None) -> Optional[Tuple[float, float, float]]:
     if not fk_state:
         return None
-    if arm and arm in fk_state and isinstance(fk_state[arm], Mapping):
-        sub = fk_state[arm]
-        for key in ("tcp_xyz", "xyz", "pos", "at"):
-            val = sub.get(key)
-            if isinstance(val, (list, tuple)) and len(val) >= 3:
-                return (float(val[0]), float(val[1]), float(val[2]))
+    arm_k = str(arm).strip().lower() if arm else None
+    arms_map = fk_state.get("arms") if isinstance(fk_state.get("arms"), Mapping) else None
+    if arm_k:
+        sub = fk_state.get(arm_k) if isinstance(fk_state.get(arm_k), Mapping) else (arms_map.get(arm_k) if arms_map and isinstance(arms_map.get(arm_k), Mapping) else None)
+        if sub is not None:
+            for key in ("tcp_xyz", "xyz", "pos", "at"):
+                vec = _to_vec3(sub.get(key))
+                if vec is not None:
+                    return vec
     for key in ("tcp_xyz", "xyz", "pos", "at"):
-        val = fk_state.get(key)
-        if isinstance(val, (list, tuple)) and len(val) >= 3:
-            return (float(val[0]), float(val[1]), float(val[2]))
+        vec = _to_vec3(fk_state.get(key))
+        if vec is not None:
+            return vec
     return None
 
 
@@ -131,17 +147,19 @@ def classify_call_safety(
         by = kw.get("by")
         cur_xyz = _extract_xyz_from_fk(current_fk, arm=arm)
 
-        # Compute displacement vector if known
+        # Compute displacement vector if known (supports list, tuple, and np.ndarray safely)
         delta: Optional[Tuple[float, float, float]] = None
-        if xyz is not None and isinstance(xyz, (list, tuple)) and len(xyz) >= 3 and cur_xyz is not None:
-            tx, ty, tz = float(xyz[0]), float(xyz[1]), float(xyz[2])
-            if by is not None and isinstance(by, (list, tuple)) and len(by) >= 3:
-                tx += float(by[0])
-                ty += float(by[1])
-                tz += float(by[2])
+        xyz_v = _to_vec3(xyz)
+        by_v = _to_vec3(by)
+        if xyz_v is not None and cur_xyz is not None:
+            tx, ty, tz = xyz_v
+            if by_v is not None:
+                tx += by_v[0]
+                ty += by_v[1]
+                tz += by_v[2]
             delta = (tx - cur_xyz[0], ty - cur_xyz[1], tz - cur_xyz[2])
-        elif xyz is None and by is not None and isinstance(by, (list, tuple)) and len(by) >= 3:
-            delta = (float(by[0]), float(by[1]), float(by[2]))
+        elif xyz is None and by_v is not None:
+            delta = by_v
 
         if delta is not None:
             dx, dy, dz = delta

@@ -2075,6 +2075,220 @@ def test_wave10_codex4_p0e_p0c_p13_and_dynamic_root_cause2():
     assert hook.telemetry_snapshot()["measure_miscal_notes"] == 1
 
 
+def test_wave11_codex5_p0e_sidecar_and_p0c_capture_binding_refusal():
+    """Verify every Codex #5 P0-E and P0-C probe (based cleanly on Wave-10, zero w10b)."""
+    from contextlib import nullcontext
+    import json
+    import threading
+    from types import SimpleNamespace
+    from robodive_v2.sys1 import LocalCallableCheckpointTracker
+    from robodive_v2.sys1.sam3_tracker_sidecar import (
+        Sam3TrackerEngine,
+        validate_tracker_mask_for_memory,
+    )
+
+    # 1. P0-E: NaN / +Inf / -Inf object_score_logits MUST be rejected before memory admission!
+    m_ok = np.zeros((100, 100), dtype=bool)
+    m_ok[30:50, 30:50] = True
+    rm_ok = np.zeros((100, 100), dtype=bool)
+    for bad_logit in (float("nan"), float("inf"), float("-inf")):
+        assert validate_tracker_mask_for_memory(m_ok, h=100, w=100, obj_logit=bad_logit, robot_mask=rm_ok) == (
+            False,
+            "non_finite_object_score",
+        )
+
+    # 2. P0-E: Mocked Sam3TrackerEngine CPU probe for NaN logit, missing stamps & stale re-init (1,1) after (30,30)!
+    class _Scalar:
+        def __init__(self, val):
+            self._v = val
+        def reshape(self, *a):
+            return [self]
+        def item(self):
+            return self._v
+
+    class _FakeTorch:
+        float32 = np.float32
+        int32 = np.int32
+        class cuda:
+            @staticmethod
+            def synchronize():
+                pass
+        @staticmethod
+        def inference_mode():
+            return nullcontext()
+        @staticmethod
+        def tensor(x, **kw):
+            return np.asarray(x)
+
+    eng = object.__new__(Sam3TrackerEngine)
+    eng._torch = _FakeTorch
+    eng._lock = threading.Lock()
+    eng._tracks = {}
+    eng._track_high_water = {}
+    eng._trunk_cache = {}
+    eng.image_size = 100
+    eng.min_area_px = 25
+    eng.max_area_frac = 0.35
+    eng.max_robot_overlap_for_mem = 0.35
+    eng.occlusion_logit_thresh = 0.0
+    eng.stale_track_ttl_s = 600.0
+    eng.max_active_tracks = 128
+    eng.max_non_cond_mem = 6
+    eng.max_obj_ptrs_keep = 16
+    eng._autocast = lambda: nullcontext()
+    eng._encode_backbone_features = lambda rgb, image_id=None: ([], [], [], int(rgb.shape[0]), int(rgb.shape[1]), 1.0)
+    eng._decode_pred_mask = lambda pm, h, w: m_ok.copy()
+    eng._compact_mem_entry = lambda out, keep_spatial_mem=True: {"ok": True}
+    eng._prune_track_memory = lambda st, fidx: None
+
+    logit_box = {"val": 2.0}
+    eng.tracker = SimpleNamespace(
+        track_step=lambda **kw: {
+            "pred_masks": None,
+            "object_score_logits": _Scalar(logit_box["val"]),
+            "iou_score": _Scalar(0.95),
+        }
+    )
+
+    rgb100 = _textured_rgb(100, 100, seed=71)
+
+    # (a) NaN logit on init_track rejected before committing to _tracks
+    logit_box["val"] = float("nan")
+    r_nan_init = eng.init_track("t_nan", rgb100, point_uv=[40.0, 40.0], robot_mask=rm_ok, frame_id=1, sim_step=1)
+    assert r_nan_init["ok"] is False and "non_finite_object_score" in r_nan_init["error"]
+    assert "t_nan" not in eng._tracks
+
+    # (b) Valid init at (27, 28) -> missing frame_id / sim_step on step_track MUST be rejected!
+    logit_box["val"] = 2.0
+    r_init_ok = eng.init_track("t_seq", rgb100, point_uv=[40.0, 40.0], robot_mask=rm_ok, frame_id=27, sim_step=28)
+    assert r_init_ok["ok"] is True and "t_seq" in eng._tracks
+    for bad_kw in (
+        {"frame_id": None, "sim_step": 29},
+        {"frame_id": 28, "sim_step": None},
+        {"frame_id": None, "sim_step": None},
+        {"frame_id": 28, "sim_step": 0},
+        {"frame_id": True, "sim_step": 29},
+    ):
+        r_bad = eng.step_track("t_seq", rgb100, robot_mask=rm_ok, **bad_kw)
+        assert r_bad["ok"] is False
+    assert len(eng._tracks["t_seq"].output_dict["non_cond_frame_outputs"]) == 0
+
+    # (c) NaN logit on step_track MUST NOT write non_cond_frame_outputs and must stay JSON-clean
+    logit_box["val"] = float("nan")
+    r_nan_step = eng.step_track("t_seq", rgb100, robot_mask=rm_ok, frame_id=29, sim_step=29)
+    assert r_nan_step["ok"] is True and r_nan_step["mem_admitted"] is False and r_nan_step["mem_reason"] == "non_finite_object_score"
+    assert len(eng._tracks["t_seq"].output_dict["non_cond_frame_outputs"]) == 0
+    json.dumps(r_nan_step, allow_nan=False)  # strict valid JSON!
+
+    # (d) Advance to (30, 30), then same-ID re-init at (1, 1) MUST be rejected & preserve (30, 30) memory!
+    logit_box["val"] = 2.0
+    r_step30 = eng.step_track("t_seq", rgb100, robot_mask=rm_ok, frame_id=30, sim_step=30)
+    assert r_step30["ok"] is True and r_step30["mem_admitted"] is True
+    assert len(eng._tracks["t_seq"].output_dict["non_cond_frame_outputs"]) == 1
+    r_stale_reinit = eng.init_track("t_seq", rgb100, point_uv=[40.0, 40.0], robot_mask=rm_ok, frame_id=1, sim_step=1)
+    assert r_stale_reinit["ok"] is False and r_stale_reinit["error"] == "stale_reinit_non_monotonic"
+    assert eng._tracks["t_seq"].last_frame_id == 30 and eng._tracks["t_seq"].last_sim_step == 30
+    assert len(eng._tracks["t_seq"].output_dict["non_cond_frame_outputs"]) == 1
+    # Explicit reset clears high-water mark so fresh (1, 1) init succeeds cleanly!
+    eng.reset_track("t_seq")
+    r_after_reset = eng.init_track("t_seq", rgb100, point_uv=[40.0, 40.0], robot_mask=rm_ok, frame_id=1, sim_step=1)
+    assert r_after_reset["ok"] is True
+
+    # 3. P0-C: Pre-inference capture_binding freeze (goal_rev 7 -> 17 during inference)
+    #          AND LIBERO refused BenchGrip (no `.refused` attr) + stripped embedded grip preservation!
+    pose_gl = np.eye(4)
+    pose_gl[:3, 3] = [0.0, 0.0, 1.0]
+    cam = Camera("agentview", focal=320.0, pose=pose_gl, width=320, height=240)
+    im_base = _textured_rgb(240, 320, seed=72)
+    p_obj = tuple(float(v) for v in cam.on_plane([(80.0, 120.0)], 0.0)[0])
+    p_rec = tuple(float(v) for v in cam.on_plane([(190.0, 120.0)], 0.0)[0])
+
+    class _Host:
+        def __init__(self, img, step=5):
+            self.img = img
+            self.rmask = np.zeros((240, 320), dtype=bool)
+            self.tcp = (p_obj[0], p_obj[1], 0.20)
+            self.session = SimpleNamespace(step=step)  # mirrors HexaShell ArmHost.session.step
+            self.depth = False
+        def views(self):
+            return {"agentview": SimpleNamespace(image=self.img, camera=cam, robot=self.rmask)}
+        def _tcp(self):
+            t = np.eye(4)
+            t[:3, 3] = self.tcp
+            return t
+
+    rev_state = {"goal_rev": 7, "cx": 225}
+    def _mk_c(cx, cy=120, rad=14):
+        mk = np.zeros((240, 320), dtype=bool)
+        yy, xx = np.ogrid[:240, :320]
+        mk[((xx - cx) ** 2 + (yy - cy) ** 2) <= rad ** 2] = True
+        return mk
+
+    def _mutating_step(tid, rgb, **kw):
+        # Mutate goal_rev 7 -> 17 MID-INFERENCE (exact Codex #5 late-binding probe!)
+        rev_state["goal_rev"] = 17
+        return _mk_c(rev_state["cx"]), 0.94, 0.92
+
+    tracker = LocalCallableCheckpointTracker(
+        lambda tid, rgb, init_uv=None, **kw: (_mk_c(int(round(init_uv[0])) if init_uv else 80), 0.96, 0.95),
+        _mutating_step,
+        lambda tid: None,
+    )
+    host = _Host(im_base, step=5)
+    hook = LiveSimSys1Hook(
+        PureRGBMotionMonitor(),
+        None,
+        checkpoint_tracker=tracker,
+        enable_checkpoint_mask_tracker=True,
+        enable_carry_receptacle_tracking=True,
+        binding_provider=lambda arm, obs_step: ("ep_freeze", arm, 2, "thing_1_obj", rev_state["goal_rev"], obs_step),
+    )
+    hook.on_after_dispatch("measure", ("obj",), {}, SimpleNamespace(id=1, label="obj", found=True, center_xyz=p_obj, top=0.05, views=["agentview"], notes=[]), host=host, sim_step=1)
+    hook.on_after_dispatch("measure", ("plate",), {}, SimpleNamespace(id=2, label="plate", found=True, center_xyz=p_rec, top=0.02, views=["agentview"], notes=[]), host=host, sim_step=2)
+    hook.on_before_dispatch("goto", ((p_obj[0], p_obj[1], 0.12),), {}, host=host)  # reads host.session.step == 5!
+    assert hook._ckpt_track_meta["init_sim_step"] == 5
+
+    im_mv = im_base.copy()
+    cv2.circle(im_mv, (225, 120), 14, (230, 50, 40), -1)
+    host.img = im_mv
+    host.session.step = 15
+    _, sig_frozen = hook.on_after_dispatch("goto", ((p_obj[0], p_obj[1], 0.12),), {}, SimpleNamespace(ok=True, notes=[]), host=host, sim_step=15, generation=3)
+    assert sig_frozen is not None and rev_state["goal_rev"] == 17
+    assert sig_frozen.goal_rev == 7 and sig_frozen.capture_binding == ("ep_freeze", "single", 2, "thing_1_obj", 7, 15, 3)
+
+    # LIBERO BenchGrip refusal (NO `.refused` attribute!) & stripped embedded goto(..., grip='open')
+    # MUST preserve `_is_holding`, `_grasped_anchor_id`, and `_ckpt_track_meta`!
+    host.tcp = (p_obj[0], p_obj[1], 0.04)
+    hook.on_after_dispatch("gripper", ("close",), {}, SimpleNamespace(holding=True, notes=[]), host=host, sim_step=16)
+    assert hook._is_holding is True and hook._grasped_anchor_id == "thing_1_obj"
+    host.session.step = 17
+    hook.on_before_dispatch("goto", ((p_rec[0], p_rec[1], 0.14),), {}, host=host)
+    saved_carry = hook._ckpt_track_meta
+    assert saved_carry is not None and saved_carry["phase"] == "carry_receptacle"
+
+    # (a) LIBERO BenchGrip without `.refused`, refused by Pre-Commit Gate
+    libero_refused_grip = SimpleNamespace(holding=False, notes=["[sys0_pre_commit_gate] receptacle shift before gripper('open'): refused"])
+    assert not hasattr(libero_refused_grip, "refused")
+    hook.on_after_dispatch("gripper", ("open",), {}, libero_refused_grip, host=host, sim_step=18)
+    assert hook._is_holding is True and hook._grasped_anchor_id == "thing_1_obj" and hook._ckpt_track_meta is saved_carry
+
+    # (b) LIBERO BenchGrip without `.refused`, refused by Release-Floor Guard
+    libero_floor_grip = SimpleNamespace(holding=True, notes=["[sys0_release_floor] arm is 15.0cm above cached support"])
+    hook.on_after_dispatch("gripper", ("open",), {}, libero_floor_grip, host=host, sim_step=19)
+    assert hook._is_holding is True and hook._ckpt_track_meta is saved_carry
+
+    # (c) Loaded embedded `goto(..., grip='open')` stripped by Sys0 Pre-Open Gate
+    stripped_move = SimpleNamespace(ok=True, notes=["[sys0_pre_commit_gate] embedded release blocked before goto(..., grip='open'): shift"])
+    hook.on_after_dispatch("goto", ((p_rec[0], p_rec[1], 0.12),), {"grip": "open"}, stripped_move, host=host, sim_step=22, generation=4)
+    assert hook._is_holding is True and hook._grasped_anchor_id == "thing_1_obj" and hook._ckpt_track_meta is saved_carry
+
+    # (d) Real unstripped embedded `goto(..., grip=True)` cleanly releases holding & clears carry track
+    real_open_move = SimpleNamespace(ok=True, notes=[])
+    hook.on_after_dispatch("goto", ((p_rec[0], p_rec[1], 0.12),), {"grip": True}, real_open_move, host=host, sim_step=26, generation=4)
+    assert hook._is_holding is False and hook._ckpt_track_meta is None
+
+
+
 
 
 

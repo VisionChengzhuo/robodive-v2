@@ -2120,6 +2120,263 @@ def test_wave10_codex4_hardening_all_p0_p1() -> None:
     assert td["last_error"] is not None and "transient_rpc_blip" in td["last_error"]
 
 
+def test_wave11_codex5_hardening_all_p0_p1() -> None:
+    """Verify every Codex Ultra #5 (`audit_20261218_0826.md`) duplex-core & integrated P0/P1 fix:
+    1) P0-A: Unterminated `robot.gripper('open')\\nx = 1` NEVER executes open mid-stream on EOF /
+       `response.incomplete` / deadline; completion arriving AFTER deadline is rejected; contradicted
+       final arguments or duplicate `code` keys never commit deferred release.
+    2) P0-5: `ResponsesApiGateway` binds fingerprint at record time (rejects equal-count replacement
+       even BEFORE first `body()` call, including same `call_id` with modified arguments); 413 checks
+       final `gateway.body()` payload size.
+    3) P0-D: Mixed `both(left=dict(grip='open'), right=dict(by=...))` attributes slip mutation to `"right"`
+       and a 7 mm left grasp NEVER suppresses hard-stop latch for a dropped 29 mm right grasp.
+    4) P0-C: Invalid capture provenance in `RoboDiveV2Runtime._on_live_preempt` fails BEFORE mutating
+       Sys0 target or bumping `safety.generation`.
+    5) P1-4: `RealtimeHoldStillTicker` reports honest `wall_expected_ticks` & `delivery_ratio_wall`;
+       `StreamingGatewayAdapter` emits symmetric `request` logs.
+    6) P0-1/P1-1/P1-2/P1-6: Alias mutation `q = p; q[0] = 0.9` fails closed; missing holding arm fails
+       closed; nested/ndarray FK respects `commit_lock`; `LOCKED_BASE` keeps K=2 at `base_effort`.
+    """
+    import json
+    from types import SimpleNamespace
+    import numpy as np
+    from robodive_v2.duplex.contracts import DuplexConfig
+    from robodive_v2.duplex.double_buffer import _holding_state_matches
+    from robodive_v2.duplex.effort_router import AdaptiveEffortRouter, EffortRoutingContext, RouterPhase
+    from robodive_v2.duplex.engine import (
+        DuplexDispatchInterceptor,
+        DuplexEpisodeRunner,
+        RealtimeHoldStillTicker,
+        StatementExecOutcome,
+        StreamedCellExecutor,
+    )
+    from robodive_v2.duplex.latency_tracker import LatencyBreakdownTracker
+    from robodive_v2.duplex.responses_gateway import ResponsesApiGateway
+    from robodive_v2.duplex.safety_boundary import SafetyBoundaryController, classify_call_safety
+    from robodive_v2.duplex.stream_ast import extract_cell_motion_ops
+    from robodive_v2.duplex.streaming_gateway import StreamingGatewayAdapter
+    from robodive_v2.integrated import IntegratedConfig, RoboDiveV2Runtime
+
+    cfg = DuplexConfig(mode="robodive_v2")
+    safety = SafetyBoundaryController(cfg)
+    tracker = LatencyBreakdownTracker(mode="robodive_v2")
+    tracker.start_episode()
+
+    def _chat_delta(arg_piece: str) -> str:
+        return json.dumps(
+            {
+                "choices": [
+                    {
+                        "index": 0,
+                        "delta": {
+                            "tool_calls": [
+                                {
+                                    "index": 0,
+                                    "id": "call_1",
+                                    "type": "function",
+                                    "function": {"name": "python", "arguments": arg_piece},
+                                }
+                            ]
+                        },
+                    }
+                ]
+            }
+        )
+
+    # 1a) P0-A: Unterminated `robot.gripper('open')\nx = 1` on EOF MUST NOT execute open mid-stream!
+    executed_mid: List[str] = []
+    ex_mid = StreamedCellExecutor(
+        cell_id=10,
+        run_statement=lambda code: (
+            executed_mid.append(code),
+            StatementExecOutcome(output="", error=None, stopped=False, restarted=False, elapsed_s=0.01),
+        )[1],
+        config=cfg,
+        safety=safety,
+        tracker=tracker,
+    )
+    ex_mid.start()
+    gw_mid = StreamingGatewayAdapter(
+        config=cfg,
+        stream_factory=lambda _body: [
+            _chat_delta('{"code": "a = 1\\nrobot.gripper(\'open\')\\nx = 1'),
+        ],
+    )
+    rep_mid = gw_mid.ask_streaming(
+        [{"role": "user", "content": "hi"}],
+        [],
+        deadline=time.monotonic() + 30.0,
+        on_tool_arg_delta=lambda idx, name, delta, _ts: ex_mid.on_arg_delta(delta) if name == "python" and idx == 0 else None,
+    )
+    assert rep_mid.completed is False
+    out_mid, led_mid = ex_mid.finish_stream(time.monotonic(), allow_incomplete_tail=False, stream_complete=False)
+    assert out_mid.error is not None and "IncompleteStreamError" in out_mid.error
+    assert not any("gripper" in s for s in executed_mid), f"Incomplete stream executed mid-stream open: {executed_mid}"
+    assert any(r.status == "skipped_after_preempt" and "gripper" in r.code for r in led_mid.records)
+
+    # 1b) P0-A: Completion arriving AFTER deadline MUST be rejected!
+    t_late = [100.0]
+
+    def _late_clock() -> float:
+        t_late[0] += 2.0
+        return t_late[0]
+
+    gw_late = StreamingGatewayAdapter(
+        config=cfg,
+        clock=_late_clock,
+        stream_factory=lambda _body: [
+            _chat_delta('{"code": "robot.gripper(\'open\')"}'),
+            "[DONE]",
+        ],
+    )
+    # t0 = 102.0; before chunk 1 clock=104.0 (< 105.0); before chunk 2 ("[DONE]") clock=108.0 (>= 105.0)!
+    rep_late = gw_late.ask_streaming([{"role": "user", "content": "hi"}], [], deadline=105.0)
+    assert rep_late.completed is False and rep_late.incomplete_reason == "deadline_expired"
+
+    # 1c) P0-A: Contradicted final arguments in `response.function_call_arguments.done` MUST mark incomplete!
+    gw_contra = StreamingGatewayAdapter(
+        config=cfg,
+        stream_factory=lambda _body: [
+            json.dumps({"type": "response.output_item.added", "item": {"type": "function_call", "id": "fc_1", "call_id": "c1", "name": "python"}}),
+            json.dumps({"type": "response.function_call_arguments.delta", "item_id": "fc_1", "delta": '{"code": "robot.gripper(\'open\')"}'}),
+            json.dumps({"type": "response.function_call_arguments.done", "item_id": "fc_1", "arguments": '{"code": "x = 2"}'}),
+            json.dumps({"type": "response.completed", "response": {"status": "completed", "output": []}}),
+        ],
+    )
+    rep_contra = gw_contra.ask_streaming([{"role": "user", "content": "hi"}], [], deadline=time.monotonic() + 30.0)
+    assert rep_contra.completed is False and rep_contra.incomplete_reason == "contradicted_final_arguments"
+
+    # 2) P0-5: Equal-count replacement BEFORE first `body()` call (same call_id, modified args!) purges preserved output
+    rgw = ResponsesApiGateway(
+        base_url="http://127.0.0.1:9/v1",
+        api_key="test",
+        model="gpt-6.2-astra",
+        preserve_reasoning_output=True,
+    )
+    try:
+        rgw.record_assistant_output(
+            0,
+            [
+                {"type": "reasoning", "id": "rs_secret", "encrypted_content": "ENC_1"},
+                {"type": "function_call", "call_id": "call_same", "name": "python", "arguments": '{"code": "x=1"}'},
+            ],
+        )
+        # First-ever body() call ALREADY has replaced arguments under the SAME call_id!
+        body_mod = rgw.body(
+            [
+                {"role": "user", "content": "u0"},
+                {
+                    "role": "assistant",
+                    "content": None,
+                    "tool_calls": [{"id": "call_same", "type": "function", "function": {"name": "python", "arguments": '{"code": "x=999"}'}}],
+                },
+            ],
+            [],
+        )
+        assert not any(it.get("id") == "rs_secret" for it in body_mod["input"])
+        assert len(rgw._preserved_outputs) == 0
+    finally:
+        rgw.close()
+
+    # 3) P0-D: 7mm left grasp NEVER suppresses hard-stop latch for dropped 29mm right grasp; mutation attributed to "right"!
+    mut_events: List[Tuple[str, str]] = []
+    fk_bi = {
+        "arms": {
+            "left": {"at": (0.2, 0.2, 0.8), "holding": True, "width": 0.007},
+            "right": {"at": (0.2, -0.2, 0.8), "holding": True, "width": 0.029},
+        }
+    }
+
+    def _raw_bi_width(name: str, args: tuple, kwargs: dict):
+        if name == "gripper":
+            arm = args[0] if args else "single"
+            w = 0.007 if arm == "left" else 0.029
+            return SimpleNamespace(holding=True, width_m=w)
+        if name == "both":
+            # Left intentionally opens; right drops its 29mm object!
+            fk_bi["arms"]["left"]["holding"] = False
+            fk_bi["arms"]["right"]["holding"] = False
+            return SimpleNamespace(
+                left=SimpleNamespace(reached=True, blocked=False, dropped=False, notes=[]),
+                right=SimpleNamespace(reached=True, blocked=False, dropped=False, notes=[]),
+            )
+        return "ok"
+
+    ic_bi2 = DuplexDispatchInterceptor(
+        _raw_bi_width,
+        config=cfg,
+        safety=SafetyBoundaryController(cfg),
+        tracker=tracker,
+        get_current_fk=lambda: {"arms": {k: dict(v) for k, v in fk_bi["arms"].items()}},
+        on_runtime_state_mutation=lambda kind, arm: mut_events.append((kind, arm)),
+    )
+    ic_bi2.dispatch("gripper", ("left", "close"), {})
+    ic_bi2.dispatch("gripper", ("right", "close"), {})
+    mut_events.clear()
+    ic_bi2.dispatch("both", (), {"left": {"grip": "open"}, "right": {"by": (0.0, 0.0, 0.1)}})
+    assert ("release", "left") in mut_events
+    assert ("slip", "right") in mut_events
+    assert ("slip", "left") not in mut_events and ("slip", "bimanual") not in mut_events
+    assert ic_bi2._slip_blind_block_active is True, "7mm left grasp MUST NOT suppress 29mm right drop hard-stop!"
+    assert ic_bi2.last_slip_abort_reason is not None and "right" in ic_bi2.last_slip_abort_reason
+
+    # 4) P0-C: Invalid capture provenance rejected BEFORE mutating Sys0 target or bumping generation!
+    rt_c = RoboDiveV2Runtime(IntegratedConfig(benchmark="liberopro2", mode="robodive_v2"))
+    try:
+        gen_before = rt_c.runner.safety.generation
+        ch = rt_c.sys0_engine.dual_arm.channels["single"]
+        tgt_before = tuple(float(v) for v in ch.shared_state._snapshot.target_tcp)
+        bad_sig = SimpleNamespace(
+            kind="target_moved",
+            arm="single",
+            frame_id=5,
+            sim_step=10,
+            generation=999,  # invalid future generation!
+            mono_ts=time.monotonic(),
+            anchor_id="anchor_A",
+            displacement_m=0.08,
+            delta_xyz_m=(0.08, 0.0, 0.0),
+            new_target_xyz=None,
+            occluded=False,
+            obstacle_aabb_world=None,
+            obstacle_provenance="pure_rgb_triangulation",
+            confidence=0.95,
+            capture_binding=(rt_c.live_sys0_hook._episode_uid, "single", 0, "anchor_A", 0, 10, 999),
+        )
+        rec_bad = rt_c._on_live_preempt(bad_sig)
+        assert rec_bad is not None and rec_bad.accepted is False
+        assert "invalid_capture_provenance" in rec_bad.reason
+        assert rt_c.runner.safety.generation == gen_before, "Invalid signal MUST NOT bump generation!"
+        assert tuple(float(v) for v in ch.shared_state._snapshot.target_tcp) == tgt_before, "Invalid signal MUST NOT move Sys0 target!"
+    finally:
+        rt_c.close()
+
+    # 5) P1-4: RealtimeHoldStillTicker reports wall_expected_ticks & delivery_ratio_wall
+    tk_w = RealtimeHoldStillTicker(lambda: None, hz=50.0)
+    tk_w.start()
+    time.sleep(0.06)
+    tk_w.stop()
+    twd = tk_w.telemetry_dict()
+    assert "wall_expected_ticks" in twd and twd["wall_expected_ticks"] >= 1
+    assert "unpaused_wait_s" in twd and twd["unpaused_wait_s"] > 0.0
+    assert "delivery_ratio_wall" in twd
+
+    # 6) P0-1 / P1-1 / P1-6 cleanups
+    # Alias mutation fails closed
+    assert extract_cell_motion_ops("p = [0.4, 0.0, 0.2]\nq = p\nq[0] = 0.9\nrobot.goto(p)\n") == []
+    # Missing holding arm fails closed
+    h_ok, h_why = _holding_state_matches({"arms": {"left": {"holding": True}}}, {"arms": {"right": {"holding": False}}})
+    assert h_ok is False and "missing_actual_holding_arm" in h_why
+    # Nested arms + np.ndarray FK respects short-motion commit_lock
+    nested_fk = {"arms": {"left": {"at": np.array([0.20, 0.10, 0.80])}}}
+    assert classify_call_safety("goto", ("left", np.array([0.21, 0.10, 0.80])), {}, current_fk=nested_fk, config=cfg) == "commit_lock"
+    # LOCKED_BASE keeps K=2 at base_effort
+    er_lb = AdaptiveEffortRouter(mode="adaptive_v2_safe", base_effort="high")
+    er_lb._phase = RouterPhase.LOCKED_BASE
+    assert er_lb.select_effort(EffortRoutingContext(turn_index=3, is_k2_standby=True)).effort == "high"
+
+
+
 
 
 

@@ -775,6 +775,57 @@ class RoboDiveV2Runtime:
                 return aid
         return ""
 
+    def _validate_preempt_provenance(
+        self,
+        *,
+        episode_uid: str,
+        arm: str,
+        grasp_rev: int,
+        anchor_id: Optional[str],
+        goal_rev: int,
+        obs_step: int,
+        generation: int,
+    ) -> Tuple[bool, str]:
+        """Wave-11 Codex #5 P0-C: fail-closed provenance check BEFORE any Sys0 target/generation mutation."""
+        if not str(episode_uid or "").strip():
+            return False, "empty_episode_uid"
+        arm_k = str(arm or "").strip().lower()
+        if not arm_k:
+            return False, "empty_arm"
+        anc = str(anchor_id or "").strip()
+        if not anc:
+            return False, "empty_anchor_id"
+        if int(grasp_rev) < 0 or int(goal_rev) < 0 or int(obs_step) < 0 or int(generation) < 0:
+            return False, "negative_provenance_field"
+        cur_gen = int(self.runner.safety.generation)
+        if int(generation) > cur_gen:
+            return False, f"future_generation({int(generation)}>{cur_gen})"
+        raw_step = getattr(self.runner.active_session, "step", None)
+        cur_sim_step = int(raw_step) if isinstance(raw_step, int) and raw_step >= 0 else -1
+        if self._active_poll_obs_step >= 0:
+            cur_sim_step = max(cur_sim_step, int(self._active_poll_obs_step))
+        if cur_sim_step >= 0:
+            if int(obs_step) > cur_sim_step:
+                return False, f"future_obs_step({int(obs_step)}>{cur_sim_step})"
+            max_age = int(getattr(getattr(self.live_sys0_hook, "cfg", None), "max_receipt_age_steps", 32) or 32)
+            if (cur_sim_step - int(obs_step)) > max_age:
+                return False, f"stale_obs_step({int(obs_step)}<<{cur_sim_step})"
+        cur_ep_uid, cur_arm, cur_grasp_rev, cur_anchor, cur_goal_rev, _ = self.live_sys0_hook.get_binding_tuple(
+            arm_k, cur_sim_step if cur_sim_step >= 0 else int(obs_step)
+        )
+        if str(episode_uid) != str(cur_ep_uid):
+            return False, "episode_uid_mismatch"
+        if arm_k != str(cur_arm):
+            return False, "arm_mismatch"
+        if int(grasp_rev) != int(cur_grasp_rev):
+            return False, f"grasp_rev_mismatch({int(grasp_rev)}!={int(cur_grasp_rev)})"
+        if int(goal_rev) != int(cur_goal_rev):
+            return False, f"goal_rev_mismatch({int(goal_rev)}!={int(cur_goal_rev)})"
+        active_anc = str(cur_anchor or self._get_active_anchor_id(arm_k) or "").strip()
+        if active_anc and anc != active_anc:
+            return False, f"anchor_mismatch({anc}!={active_anc})"
+        return True, "ok"
+
     def _stamp_receipt_provenance(
         self,
         receipt: DuplexPreemptReceipt,
@@ -944,7 +995,8 @@ class RoboDiveV2Runtime:
         else:
             obs_step = 0
         cap_binding = getattr(preempt_sig, "capture_binding", None)
-        if isinstance(cap_binding, (tuple, list)) and len(cap_binding) >= 7:
+        has_populated_cap = isinstance(cap_binding, (tuple, list)) and len(cap_binding) >= 7 and bool(str(cap_binding[0] or "").strip())
+        if has_populated_cap:
             ep_uid = str(cap_binding[0] or "")
             b_arm = str(cap_binding[1] or arm_str or "single")
             b_grasp_rev = int(cap_binding[2])
@@ -958,6 +1010,32 @@ class RoboDiveV2Runtime:
             )
             obs_gen = int(getattr(preempt_sig, "generation", self.runner.safety.generation))
         eff_anchor = str(preempt_sig.anchor_id or b_anchor or "").strip() or None
+        prov_ok, prov_why = self._validate_preempt_provenance(
+            episode_uid=ep_uid,
+            arm=b_arm,
+            grasp_rev=int(b_grasp_rev),
+            anchor_id=eff_anchor,
+            goal_rev=int(b_goal_rev),
+            obs_step=int(b_obs_step),
+            generation=int(obs_gen),
+        )
+        if not prov_ok:
+            rec = DuplexPreemptReceipt(
+                accepted=False,
+                action_taken="noop",
+                deferred_commit_lock=False,
+                preempt_latency_ms=0.0,
+                reason=f"invalid_capture_provenance:{prov_why}",
+                episode_uid=ep_uid,
+                arm=b_arm,
+                grasp_rev=int(b_grasp_rev),
+                anchor_id=str(eff_anchor or ""),
+                goal_rev=int(b_goal_rev),
+                obs_step=int(b_obs_step),
+                generation=int(self.runner.safety.generation),
+            )
+            self._last_live_receipt = rec
+            return rec
         event = DisturbanceEvent(
             event_id=int(getattr(preempt_sig, "frame_id", 0)),
             generation=obs_gen,
@@ -985,7 +1063,7 @@ class RoboDiveV2Runtime:
             anchor_id=eff_anchor,
             obs_step=b_obs_step,
             generation=obs_gen,
-            capture_binding=tuple(cap_binding) if isinstance(cap_binding, (tuple, list)) and len(cap_binding) >= 7 else None,
+            capture_binding=tuple(cap_binding) if has_populated_cap else None,
         )
         self._last_live_receipt = receipt
         if receipt.accepted:
@@ -1130,7 +1208,8 @@ class RoboDiveV2Runtime:
         eff_new_target = None if preempt_sig.delta_xyz_m is not None else preempt_sig.new_target_xyz
         arm_p = str(preempt_sig.arm or "single")
         cap_p = getattr(preempt_sig, "capture_binding", None)
-        if isinstance(cap_p, (tuple, list)) and len(cap_p) >= 7:
+        has_populated_cap_p = isinstance(cap_p, (tuple, list)) and len(cap_p) >= 7 and bool(str(cap_p[0] or "").strip())
+        if has_populated_cap_p:
             ep_uid = str(cap_p[0] or "")
             b_arm = str(cap_p[1] or arm_p or "single")
             b_grasp_rev = int(cap_p[2])
@@ -1144,6 +1223,30 @@ class RoboDiveV2Runtime:
             )
             p_gen = int(preempt_sig.generation)
         eff_anchor = str(preempt_sig.anchor_id or b_anchor or "").strip() or None
+        prov_ok_p, prov_why_p = self._validate_preempt_provenance(
+            episode_uid=ep_uid,
+            arm=b_arm,
+            grasp_rev=int(b_grasp_rev),
+            anchor_id=eff_anchor,
+            goal_rev=int(b_goal_rev),
+            obs_step=int(b_obs_step),
+            generation=int(p_gen),
+        )
+        if not prov_ok_p:
+            return val_rep, DuplexPreemptReceipt(
+                accepted=False,
+                action_taken="noop",
+                deferred_commit_lock=False,
+                preempt_latency_ms=0.0,
+                reason=f"invalid_capture_provenance:{prov_why_p}",
+                episode_uid=ep_uid,
+                arm=b_arm,
+                grasp_rev=int(b_grasp_rev),
+                anchor_id=str(eff_anchor or ""),
+                goal_rev=int(b_goal_rev),
+                obs_step=int(b_obs_step),
+                generation=int(self.runner.safety.generation),
+            )
         event = DisturbanceEvent(
             event_id=int(snapshot.frame_id),
             generation=p_gen,
@@ -1171,7 +1274,7 @@ class RoboDiveV2Runtime:
             anchor_id=eff_anchor,
             obs_step=b_obs_step,
             generation=p_gen,
-            capture_binding=tuple(cap_p) if isinstance(cap_p, (tuple, list)) and len(cap_p) >= 7 else None,
+            capture_binding=tuple(cap_p) if has_populated_cap_p else None,
         )
         if receipt.accepted:
             self.perception.on_motion_or_disturbance(snapshot.frame_id + 1, anchor_id=event.anchor_id)

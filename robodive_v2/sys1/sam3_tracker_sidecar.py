@@ -30,6 +30,7 @@ from dataclasses import dataclass, field
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
+import math
 import os
 from pathlib import Path
 import socket
@@ -104,6 +105,18 @@ def _resolve_repo_git_sha() -> Tuple[str, str]:
     return "unknown", repo_root
 
 
+def _validate_strict_stamp(val: Any, name: str, *, allow_zero: bool = True) -> Tuple[Optional[int], str]:
+    """Validate required integer stamp (`frame_id` / `sim_step`), rejecting None, bool, or out-of-range."""
+    if val is None:
+        return None, f"missing_{name}"
+    if isinstance(val, bool) or not isinstance(val, (int, np.integer)):
+        return None, f"invalid_{name}"
+    iv = int(val)
+    if (allow_zero and iv < 0) or (not allow_zero and iv <= 0):
+        return None, f"invalid_{name}"
+    return iv, "ok"
+
+
 def validate_tracker_mask_for_memory(
     mask_bool: Optional[np.ndarray],
     *,
@@ -117,11 +130,11 @@ def validate_tracker_mask_for_memory(
     occlusion_logit_thresh: float = 0.0,
     require_robot_mask: bool = True,
 ) -> Tuple[bool, str]:
-    """Unified pre-memory-write mask/area/score/robot-overlap validator (Codex #4 P0-E).
+    """Unified pre-memory-write mask/area/score/robot-overlap validator (Codex #4/#5 P0-E).
 
     Applied identically before BOTH `cond_frame_outputs[0]` (`init_track`) and
-    `non_cond_frame_outputs[fidx]` (`step_track`). Strictly fail-closed when `robot_mask`
-    is missing (when `require_robot_mask=True`) or wrong-shaped.
+    `non_cond_frame_outputs[fidx]` (`step_track`). Strictly fail-closed when `obj_logit` is
+    non-finite (`NaN`/`Inf`), or when `robot_mask` is missing or wrong-shaped.
     """
     if mask_bool is None:
         return False, "empty_mask"
@@ -133,7 +146,10 @@ def validate_tracker_mask_for_memory(
         return False, "mask_too_small"
     if raw_area > int(float(max_area_frac) * int(h) * int(w)):
         return False, "mask_too_large"
-    if float(obj_logit) < float(occlusion_logit_thresh):
+    logit_f = float(obj_logit)
+    if not math.isfinite(logit_f):
+        return False, "non_finite_object_score"
+    if logit_f < float(occlusion_logit_thresh):
         return False, "low_object_score"
     if robot_mask is None:
         if require_robot_mask:
@@ -263,6 +279,9 @@ class Sam3TrackerEngine:
         self._trunk_cache: OrderedDict[str, Tuple[List[Any], int, int]] = OrderedDict()
         self._blank_tensors: Dict[Tuple[int, int], Any] = {}
         self._tracks: Dict[str, _TrackMemoryState] = {}
+        # Monotonic high-water `(last_frame_id, last_sim_step)` per `track_id` (Codex #5 P0-E)
+        # prevents stale same-ID re-initialization `(1, 1)` from overwriting newer memory `(30, 30)`.
+        self._track_high_water: Dict[str, Tuple[int, int]] = {}
 
     def _autocast(self) -> Any:
         return self._torch.autocast("cuda", dtype=self._torch.bfloat16, cache_enabled=False)
@@ -370,6 +389,12 @@ class Sam3TrackerEngine:
         tid = str(track_id)
         if _is_frame_blackout_or_low_var(rgb):
             return {"ok": False, "track_id": tid, "frame_idx": 0, "error": "invalid_blackout_frame"}
+        fid_in, fid_err = _validate_strict_stamp(frame_id, "frame_id", allow_zero=True)
+        if fid_in is None:
+            return {"ok": False, "track_id": tid, "frame_idx": 0, "error": fid_err}
+        step_in, step_err = _validate_strict_stamp(sim_step, "sim_step", allow_zero=True)
+        if step_in is None:
+            return {"ok": False, "track_id": tid, "frame_idx": 0, "error": step_err}
         h_in, w_in = int(rgb.shape[0]), int(rgb.shape[1])
         if robot_mask is None:
             return {"ok": False, "track_id": tid, "frame_idx": 0, "error": "missing_robot_mask"}
@@ -377,14 +402,27 @@ class Sam3TrackerEngine:
         if rm_in.ndim != 2 or rm_in.shape != (h_in, w_in):
             return {"ok": False, "track_id": tid, "frame_idx": 0, "error": "invalid_robot_mask_shape"}
         with self._lock, torch.inference_mode(), self._autocast():
+            # Codex #5 P0-E: reject stale same-ID re-initialization with non-increasing (frame_id, sim_step)
+            # BEFORE overwriting newer track memory!
+            existing = self._tracks.get(tid)
+            hw_map = getattr(self, "_track_high_water", None)
+            prev_hw = hw_map.get(tid) if isinstance(hw_map, dict) else None
+            if existing is not None:
+                if (existing.last_frame_id is not None and fid_in <= existing.last_frame_id) or (
+                    existing.last_sim_step is not None and step_in <= existing.last_sim_step
+                ):
+                    return {"ok": False, "track_id": tid, "frame_idx": 0, "error": "stale_reinit_non_monotonic"}
+            if prev_hw is not None and (fid_in <= prev_hw[0] or step_in <= prev_hw[1]):
+                return {"ok": False, "track_id": tid, "frame_idx": 0, "error": "stale_reinit_non_monotonic"}
+
             vision_feats, vision_pos_embeds, feat_sizes, h, w, encode_ms = self._encode_backbone_features(
                 rgb, image_id=image_id
             )
             st = _TrackMemoryState(
                 track_id=tid,
                 next_frame_idx=0,
-                last_frame_id=int(frame_id) if frame_id is not None else None,
-                last_sim_step=int(sim_step) if sim_step is not None else None,
+                last_frame_id=fid_in,
+                last_sim_step=step_in,
             )
             point_inputs = None
             mask_inputs = None
@@ -442,10 +480,11 @@ class Sam3TrackerEngine:
 
             mask_bool = self._decode_pred_mask(out["pred_masks"], h, w)
             obj_logit = float(out["object_score_logits"].reshape(-1)[0].item())
-            obj_score = sigmoid_safe(obj_logit)
-            iou_score = float(out["iou_score"].reshape(-1)[0].item()) if "iou_score" in out else 1.0
+            obj_score = sigmoid_safe(obj_logit) if math.isfinite(obj_logit) else 0.0
+            raw_iou = float(out["iou_score"].reshape(-1)[0].item()) if "iou_score" in out else 1.0
+            iou_score = raw_iou if math.isfinite(raw_iou) else 0.0
 
-            # Unified pre-conditioning-memory mask/area/score/robot-overlap validation (Codex #4 P0-E):
+            # Unified pre-conditioning-memory mask/area/score/robot-overlap validation (Codex #4/#5 P0-E):
             # strictly fail-closed BEFORE committing `cond_frame_outputs[0]` to `self._tracks`.
             ok_mem, mem_reason = validate_tracker_mask_for_memory(
                 mask_bool,
@@ -467,6 +506,8 @@ class Sam3TrackerEngine:
             now_ts = time.monotonic()
             st.last_ts = now_ts
             self._tracks[tid] = st
+            if isinstance(hw_map, dict):
+                hw_map[tid] = (fid_in, step_in)
             self._evict_stale_tracks_locked(now_ts)
 
             centroid_uv, bbox, area = _summarize_mask(mask_bool)
@@ -506,6 +547,12 @@ class Sam3TrackerEngine:
         tid = str(track_id)
         if _is_frame_blackout_or_low_var(rgb):
             return {"ok": False, "track_id": tid, "frame_idx": -1, "error": "invalid_blackout_frame"}
+        fid_in, fid_err = _validate_strict_stamp(frame_id, "frame_id", allow_zero=True)
+        if fid_in is None:
+            return {"ok": False, "track_id": tid, "frame_idx": -1, "error": fid_err}
+        step_in, step_err = _validate_strict_stamp(sim_step, "sim_step", allow_zero=False)
+        if step_in is None:
+            return {"ok": False, "track_id": tid, "frame_idx": -1, "error": step_err}
         h_in, w_in = int(rgb.shape[0]), int(rgb.shape[1])
         rm_in: Optional[np.ndarray] = None
         if robot_mask is not None:
@@ -518,10 +565,11 @@ class Sam3TrackerEngine:
             st = self._tracks.get(tid)
             if st is None:
                 return {"ok": False, "track_id": tid, "error": "unknown_track_id"}
-            # Strictly enforce monotonic frame_id & sim_step BEFORE running track_step / memory write.
-            if frame_id is not None and st.last_frame_id is not None and int(frame_id) <= st.last_frame_id:
+            # Strictly enforce required, monotonically increasing frame_id & sim_step
+            # BEFORE running track_step / memory write (Codex #5 P0-E).
+            if st.last_frame_id is not None and fid_in <= st.last_frame_id:
                 return {"ok": False, "track_id": tid, "frame_idx": -1, "error": "non_monotonic_frame_id"}
-            if sim_step is not None and st.last_sim_step is not None and int(sim_step) <= st.last_sim_step:
+            if st.last_sim_step is not None and step_in <= st.last_sim_step:
                 return {"ok": False, "track_id": tid, "frame_idx": -1, "error": "non_monotonic_sim_step"}
 
             vision_feats, vision_pos_embeds, feat_sizes, h, w, encode_ms = self._encode_backbone_features(
@@ -546,11 +594,13 @@ class Sam3TrackerEngine:
             step_ms = (time.perf_counter() - t_step0) * 1000.0
 
             obj_logit = float(out["object_score_logits"].reshape(-1)[0].item())
-            obj_score = sigmoid_safe(obj_logit)
-            iou_score = float(out["iou_score"].reshape(-1)[0].item()) if "iou_score" in out else obj_score
+            logit_finite = math.isfinite(obj_logit)
+            obj_score = sigmoid_safe(obj_logit) if logit_finite else 0.0
+            raw_iou = float(out["iou_score"].reshape(-1)[0].item()) if "iou_score" in out else obj_score
+            iou_score = raw_iou if math.isfinite(raw_iou) else 0.0
             mask_bool = self._decode_pred_mask(out["pred_masks"], h, w)
-            # Unified pre-memory-write validation (Codex #4 P0-E): identical area/score/robot-overlap
-            # checks as init_track, fail-closed when robot_mask is missing or invalid.
+            # Unified pre-memory-write validation (Codex #4/#5 P0-E): rejects NaN/Inf logits,
+            # missing/wrong-shaped robot masks, and out-of-range areas before memory admission.
             ok_mem, mem_reason = validate_tracker_mask_for_memory(
                 mask_bool,
                 h=h,
@@ -567,10 +617,11 @@ class Sam3TrackerEngine:
                 st.output_dict["non_cond_frame_outputs"][fidx] = self._compact_mem_entry(out, keep_spatial_mem=True)
                 self._prune_track_memory(st, fidx)
             st.next_frame_idx = fidx + 1
-            if frame_id is not None:
-                st.last_frame_id = int(frame_id)
-            if sim_step is not None:
-                st.last_sim_step = int(sim_step)
+            st.last_frame_id = fid_in
+            st.last_sim_step = step_in
+            hw_map = getattr(self, "_track_high_water", None)
+            if isinstance(hw_map, dict):
+                hw_map[tid] = (fid_in, step_in)
             st.last_ts = time.monotonic()
 
             centroid_uv, bbox, area = _summarize_mask(mask_bool)
@@ -579,7 +630,7 @@ class Sam3TrackerEngine:
                 "track_id": tid,
                 "frame_idx": fidx,
                 "object_score": round(obj_score, 4),
-                "object_score_logit": round(obj_logit, 4),
+                "object_score_logit": round(obj_logit, 4) if logit_finite else None,
                 "iou_score": round(iou_score, 4),
                 "centroid_uv": centroid_uv,
                 "bbox_xyxy": bbox,
@@ -596,18 +647,26 @@ class Sam3TrackerEngine:
 
     def reset_track(self, track_id: Optional[str] = None, *, prefix: Optional[str] = None) -> Dict[str, Any]:
         with self._lock:
+            hw_map = getattr(self, "_track_high_water", None)
             if prefix:
                 pfx = str(prefix)
                 matched = [k for k in self._tracks if k.startswith(pfx)]
                 for k in matched:
                     self._tracks.pop(k, None)
+                if isinstance(hw_map, dict):
+                    for k in [hk for hk in hw_map if hk.startswith(pfx)]:
+                        hw_map.pop(k, None)
                 return {"ok": True, "cleared": len(matched)}
             if track_id is None:
                 n = len(self._tracks)
                 self._tracks.clear()
                 self._trunk_cache.clear()
+                if isinstance(hw_map, dict):
+                    hw_map.clear()
                 return {"ok": True, "cleared": n}
             existed = self._tracks.pop(str(track_id), None) is not None
+            if isinstance(hw_map, dict):
+                hw_map.pop(str(track_id), None)
             return {"ok": True, "cleared": 1 if existed else 0}
 
     def warm_up(self, *, size: int = 512) -> float:
@@ -621,9 +680,11 @@ class Sam3TrackerEngine:
             dummy,
             point_uv=[float(size // 2), float(size // 2)],
             robot_mask=zero_rm,
+            frame_id=0,
+            sim_step=0,
             return_mask=False,
         )
-        self.step_track("__warmup__", dummy, robot_mask=zero_rm, return_mask=False)
+        self.step_track("__warmup__", dummy, robot_mask=zero_rm, frame_id=1, sim_step=1, return_mask=False)
         self.reset_track("__warmup__")
         return round((time.perf_counter() - t0) * 1000.0, 1)
 
@@ -718,8 +779,12 @@ def create_tracker_http_server(
                     if rmask is not None:
                         init_kw["robot_mask"] = rmask
                     if body.get("frame_id") is not None:
+                        if isinstance(body["frame_id"], bool):
+                            raise ValueError("frame_id must be int")
                         init_kw["frame_id"] = int(body["frame_id"])
                     if body.get("sim_step") is not None:
+                        if isinstance(body["sim_step"], bool):
+                            raise ValueError("sim_step must be int")
                         init_kw["sim_step"] = int(body["sim_step"])
                     resp = engine.init_track(**init_kw)
                     self._send_json(HTTPStatus.OK, resp)
@@ -736,8 +801,12 @@ def create_tracker_http_server(
                     if rmask is not None:
                         step_kw["robot_mask"] = rmask
                     if body.get("frame_id") is not None:
+                        if isinstance(body["frame_id"], bool):
+                            raise ValueError("frame_id must be int")
                         step_kw["frame_id"] = int(body["frame_id"])
                     if body.get("sim_step") is not None:
+                        if isinstance(body["sim_step"], bool):
+                            raise ValueError("sim_step must be int")
                         step_kw["sim_step"] = int(body["sim_step"])
                     resp = engine.step_track(**step_kw)
                     self._send_json(HTTPStatus.OK, resp)
@@ -800,12 +869,12 @@ def run_synthetic_gpu_benchmark(engine: Sam3TrackerEngine, *, n_frames: int = 20
     # Warm-up
     zero_rm = np.zeros((size, size), dtype=bool)
     w_img, w_gt = _render_frame(160, 260)
-    engine.init_track("warmup", w_img, init_mask=w_gt, robot_mask=zero_rm, return_mask=False)
-    engine.step_track("warmup", w_img, robot_mask=zero_rm, return_mask=False)
+    engine.init_track("warmup", w_img, init_mask=w_gt, robot_mask=zero_rm, frame_id=0, sim_step=0, return_mask=False)
+    engine.step_track("warmup", w_img, robot_mask=zero_rm, frame_id=1, sim_step=1, return_mask=False)
     engine.reset_track("warmup")
 
     f0, gt0 = _render_frame(140, 260)
-    init_res = engine.init_track("bench", f0, init_mask=gt0, robot_mask=zero_rm, image_id="f0", return_mask=True)
+    init_res = engine.init_track("bench", f0, init_mask=gt0, robot_mask=zero_rm, image_id="f0", frame_id=0, sim_step=0, return_mask=True)
 
     enc_ms_list: List[float] = []
     step_ms_list: List[float] = []

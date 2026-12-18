@@ -259,7 +259,7 @@ class AdaptiveEffortRouter:
 
         k2_eff: EffortLevel = (
             self.base_effort
-            if self.mode == "fixed"
+            if (self.mode == "fixed" or self._phase == RouterPhase.LOCKED_BASE)
             else (
                 # ER-10 (#364): never drop 3 tiers (`xhigh -> low`) on K=2; floor at `medium` so
                 # K=2 shares the exact same `medium` cache bucket as `CRUISE_DOWN` and avoids
@@ -315,6 +315,8 @@ class AdaptiveEffortRouter:
             return EffortDecision(effort=self.base_effort, reason="fixed_mode", escalated=False)
 
         if ctx.is_k2_standby:
+            if self._phase == RouterPhase.LOCKED_BASE:
+                return EffortDecision(effort=self.base_effort, reason="k2_locked_base", escalated=False)
             # ER-10 (#364): cap downward drop at `medium` when ceiling is `xhigh` (no 3-tier `xhigh->low` cliff;
             # shares the `medium` prefix-cache slot with foreground `CRUISE_DOWN`).
             if self.base_effort == "xhigh":

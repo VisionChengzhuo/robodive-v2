@@ -1736,8 +1736,33 @@ def extract_cell_motion_ops(
                 if not resolved_any:
                     return []
 
-        # 2. Update `local_env` sequentially after this statement (invalidating mutated/dynamic vars).
+        # 2. Update `local_env` sequentially after this statement (Wave-11 Codex #5 P0-1:
+        #    any subscript/attribute mutation like `q[0] = 0.9` or mutating container method
+        #    clears `local_env` so aliased mutable coordinates fail closed!).
+        has_mutating_op = False
         if isinstance(stmt, ast.Assign):
+            for tgt in stmt.targets:
+                if isinstance(tgt, (ast.Subscript, ast.Attribute)):
+                    has_mutating_op = True
+                    break
+        elif isinstance(stmt, (ast.AnnAssign, ast.AugAssign)):
+            if isinstance(stmt.target, (ast.Subscript, ast.Attribute)):
+                has_mutating_op = True
+        elif isinstance(stmt, ast.Delete):
+            has_mutating_op = True
+        if not has_mutating_op:
+            for sub in ast.walk(stmt):
+                if (
+                    isinstance(sub, ast.Call)
+                    and isinstance(sub.func, ast.Attribute)
+                    and sub.func.attr
+                    in ("append", "extend", "insert", "pop", "remove", "clear", "reverse", "sort", "update", "setdefault")
+                ):
+                    has_mutating_op = True
+                    break
+        if has_mutating_op:
+            local_env.clear()
+        elif isinstance(stmt, ast.Assign):
             val = _eval_safe_expr(stmt.value, local_env)
             for tgt in stmt.targets:
                 if val is None or isinstance(tgt, (ast.Subscript, ast.Attribute)):

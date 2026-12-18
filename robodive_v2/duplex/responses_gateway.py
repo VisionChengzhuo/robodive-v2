@@ -388,6 +388,7 @@ class ResponsesApiGateway(Gateway):
         self._preserved_msg_fingerprints: Dict[int, str] = {}
         self._stripped_reasoning_ids: set[str] = set()
         self._last_assistant_count: int = 0
+        self.last_first_s: Optional[float] = None
 
     @classmethod
     def from_hexashell_gateway(
@@ -473,18 +474,40 @@ class ResponsesApiGateway(Gateway):
         stop: Callable[[], bool] = lambda: False,
         tool_choice: str = "auto",
     ) -> Reply:
+        self.last_first_s = None
+        orig_log = self.log
+
+        def _capture_first_s_log(ev: dict) -> None:
+            if isinstance(ev, dict):
+                fs = ev.get("first_s")
+                if isinstance(fs, (int, float)) and fs >= 0:
+                    self.last_first_s = float(fs)
+            if orig_log is not None:
+                orig_log(ev)
+
+        self.log = _capture_first_s_log
         try:
-            return super().ask(messages, tools, deadline=deadline, stop=stop, tool_choice=tool_choice)
-        except GatewayError as exc:
-            if self.preserve_reasoning_output and self.strip_corrupted_reasoning_from_error(str(exc)) > 0:
-                return super().ask(messages, tools, deadline=deadline, stop=stop, tool_choice=tool_choice)
-            raise
+            try:
+                reply = super().ask(messages, tools, deadline=deadline, stop=stop, tool_choice=tool_choice)
+            except GatewayError as exc:
+                if self.preserve_reasoning_output and self.strip_corrupted_reasoning_from_error(str(exc)) > 0:
+                    reply = super().ask(messages, tools, deadline=deadline, stop=stop, tool_choice=tool_choice)
+                else:
+                    raise
+        finally:
+            self.log = orig_log
+        if self.last_first_s is not None:
+            try:
+                setattr(reply, "first_s", float(self.last_first_s))
+            except Exception:
+                pass
+        return reply
 
     @staticmethod
     def _assistant_msg_fingerprint(msg: Mapping[str, Any]) -> str:
         """Deterministic content + tool_call_id fingerprint to detect equal-count history replacement."""
         c = msg.get("content")
-        c_str = c if isinstance(c, str) else json.dumps(c, ensure_ascii=False, sort_keys=True, default=str)
+        c_str = c if isinstance(c, str) else ("" if c is None else json.dumps(c, ensure_ascii=False, sort_keys=True, default=str))
         tc_ids = []
         for tc in msg.get("tool_calls") or []:
             if isinstance(tc, Mapping):
@@ -492,17 +515,62 @@ class ResponsesApiGateway(Gateway):
                 tc_ids.append((str(tc.get("id") or ""), str(fn.get("name") or ""), str(fn.get("arguments") or "")))
         return json.dumps([c_str, tc_ids], ensure_ascii=False)
 
-    def record_assistant_output(self, assistant_turn_index: int, raw_output_items: List[Dict[str, Any]]) -> None:
-        """Record verbatim `response.output` items (including encrypted reasoning) for replay."""
+    @staticmethod
+    def _raw_output_fingerprint(raw_output_items: List[Dict[str, Any]]) -> Optional[str]:
+        """Compute canonical assistant fingerprint directly from recorded Responses output items.
+
+        Returns `None` only when `raw_output_items` contains neither `message` nor `function_call`
+        items (e.g. synthetic reasoning-only unit fixtures), allowing lazy binding on first `body()`.
+        """
+        text_parts: List[str] = []
+        tc_ids = []
+        saw_content_or_call = False
+        for it in raw_output_items:
+            if not isinstance(it, Mapping):
+                continue
+            itype = str(it.get("type") or "")
+            if itype == "message":
+                saw_content_or_call = True
+                for part in it.get("content") or []:
+                    if isinstance(part, Mapping) and part.get("type") in ("output_text", "text"):
+                        t = part.get("text")
+                        if isinstance(t, str):
+                            text_parts.append(t)
+            elif itype == "function_call":
+                saw_content_or_call = True
+                args_val = it.get("arguments")
+                if not isinstance(args_val, str):
+                    args_val = json.dumps(args_val or {}, ensure_ascii=False)
+                tc_ids.append((str(it.get("call_id") or it.get("id") or ""), str(it.get("name") or ""), args_val))
+        if not saw_content_or_call:
+            return None
+        return json.dumps(["".join(text_parts), tc_ids], ensure_ascii=False)
+
+    def record_assistant_output(
+        self,
+        assistant_turn_index: int,
+        raw_output_items: List[Dict[str, Any]],
+        assistant_msg: Optional[Mapping[str, Any]] = None,
+    ) -> None:
+        """Record verbatim `response.output` items and IMMEDIATELY bind expected history fingerprint."""
         if self.preserve_reasoning_output and raw_output_items:
             idx = int(assistant_turn_index)
-            self._preserved_outputs[idx] = [
+            cleaned = [
                 dict(x)
                 for x in raw_output_items
                 if isinstance(x, dict) and str(x.get("id") or "") not in self._stripped_reasoning_ids
             ]
-            # Clear any prior bound fingerprint for this slot so it binds cleanly to the newly recorded turn.
-            self._preserved_msg_fingerprints.pop(idx, None)
+            self._preserved_outputs[idx] = cleaned
+            # Wave-11 Codex #5 P0-5: bind expected fingerprint AT RECORD TIME (not lazily on first body())
+            # so equal-count history replacement BEFORE the first body() call NEVER replays stale outputs!
+            if assistant_msg is not None:
+                self._preserved_msg_fingerprints[idx] = self._assistant_msg_fingerprint(assistant_msg)
+            else:
+                fp_raw = self._raw_output_fingerprint(cleaned)
+                if fp_raw is not None:
+                    self._preserved_msg_fingerprints[idx] = fp_raw
+                else:
+                    self._preserved_msg_fingerprints.pop(idx, None)
 
     def body(
         self,

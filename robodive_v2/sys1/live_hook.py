@@ -171,7 +171,7 @@ def _extract_host_sim_step(host: Any, explicit_sim_step: Optional[int] = None) -
             pass
     if host is None:
         return -1
-    for obj in (host, getattr(host, "snap", None)):
+    for obj in (host, getattr(host, "session", None), getattr(host, "snap", None)):
         if obj is None:
             continue
         raw = getattr(obj, "step", None)
@@ -183,6 +183,22 @@ def _extract_host_sim_step(host: Any, explicit_sim_step: Optional[int] = None) -
             except Exception:
                 pass
     return -1
+
+
+def _is_pre_commit_refused_or_stripped(result: Any) -> bool:
+    """Detect refused `gripper()` or stripped embedded `goto(..., grip=...)` even on LIBERO
+    `BenchGrip` which lacks a `.refused` attribute (Codex #5 P0-C)."""
+    if result is None:
+        return False
+    if bool(getattr(result, "refused", False)):
+        return True
+    notes = getattr(result, "notes", None)
+    if isinstance(notes, (list, tuple)):
+        for n in notes:
+            s = str(n or "").lower()
+            if "[sys0_pre_commit_gate]" in s or "[sys0_release_floor]" in s:
+                return True
+    return False
 
 
 def _classify_embedded_grip(grip_val: Any) -> Optional[str]:
@@ -1083,9 +1099,10 @@ class LiveSimSys1Hook:
                 return None, None
 
             if op == "gripper":
-                # Codex #4 P0-C: a refused grip (pre-commit gate refusal) MUST NOT clear or
-                # rebind System-1 holding/tracker state!
-                if result is not None and bool(getattr(result, "refused", False)):
+                # Codex #4/#5 P0-C: a refused grip (pre-commit gate / release-floor guard — including
+                # LIBERO `BenchGrip` which lacks `.refused` and marks `[sys0_pre_commit_gate]` /
+                # `[sys0_release_floor]` in `notes`) MUST NOT clear or rebind System-1 holding/tracker state!
+                if _is_pre_commit_refused_or_stripped(result):
                     return None, None
                 # Track holding state accurately: while carrying an object, disarm target
                 # tracking so carry/placement motions never mistake the held object overlapping
@@ -1135,8 +1152,9 @@ class LiveSimSys1Hook:
                 action_dispatched=(op in ("goto", "both")),
             )
             # Reconcile System-1 holding phase after embedded `goto(..., grip=...)` or physical slip
-            # (Codex #4 P0-C / Root Cause #3), without mutating state if the move itself was refused.
-            if op in ("goto", "both") and result is not None and not bool(getattr(result, "refused", False)):
+            # (Codex #4/#5 P0-C / Root Cause #3), NEVER clearing carry/holding when Sys0 refused
+            # or stripped the embedded grip (`[sys0_pre_commit_gate]` / `[sys0_release_floor]`)!
+            if op in ("goto", "both") and result is not None and not _is_pre_commit_refused_or_stripped(result):
                 emb_grip = _classify_embedded_grip(kwargs.get("grip"))
                 res_holding = getattr(result, "holding", None)
                 if emb_grip == "open" or res_holding is False:
@@ -1245,6 +1263,34 @@ class LiveSimSys1Hook:
             fid = self._frame_seq
             self._last_lag_steps = lag_steps
             cam_is_miscal = cam in self._miscalibrated_cams
+            ckpt_arm_hint = (
+                self._ckpt_track_meta.get("arm")
+                if isinstance(self._ckpt_track_meta, Mapping)
+                else None
+            )
+            ckpt_anchor_hint = (
+                str(self._ckpt_track_meta.get("anchor_id") or "")
+                if isinstance(self._ckpt_track_meta, Mapping)
+                else None
+            )
+
+        # Codex #5 P0-C: freeze capture-time provenance BEFORE running motion_monitor or
+        # tracker inference so mid-inference goal_rev/grasp_rev mutations NEVER cause late binding!
+        cap_arm: ArmName = (
+            ckpt_arm_hint
+            if ckpt_arm_hint is not None
+            else (self.motion_monitor._target.arm if self.motion_monitor._target is not None else self._default_arm)
+        )
+        cap_anchor = (
+            ckpt_anchor_hint
+            if ckpt_anchor_hint
+            else (self.motion_monitor._target.anchor_id if self.motion_monitor._target is not None else None)
+        )
+        captured_prov = self._capture_provenance(
+            arm=cap_arm,
+            anchor_id=cap_anchor,
+            sim_step=int(sim_step),
+        )
 
         now_ts = time.monotonic()
         env = FrameEnvelope(
@@ -1337,6 +1383,7 @@ class LiveSimSys1Hook:
                     sim_step=int(sim_step),
                     mono_ts=now_ts,
                     generation=int(generation),
+                    captured_provenance=captured_prov,
                 )
                 if obs is not None and obs.ok:
                     ckpt_handled = True
@@ -1348,13 +1395,9 @@ class LiveSimSys1Hook:
             )
 
         if sig is not None:
-            # Stamp immutable capture-time 7-tuple provenance on every emitted signal (Codex #4 P0-C).
+            # Stamp pre-inference capture-time 7-tuple provenance on every emitted signal (Codex #5 P0-C).
             if not sig.episode_uid or sig.obs_step < 0:
-                ep_uid, g_rev, goal_rev, obs_st = self._capture_provenance(
-                    arm=sig.arm,
-                    anchor_id=sig.anchor_id,
-                    sim_step=int(sim_step),
-                )
+                ep_uid, g_rev, goal_rev, obs_st = captured_prov
                 sig = dc_replace(
                     sig,
                     episode_uid=ep_uid,
@@ -1928,8 +1971,8 @@ class LiveSimSys1Hook:
                 init_uv=init_uv,
                 init_mask=init_mask,
                 robot_mask=rm_chk,
-                frame_id=int(init_frame_id) if init_frame_id >= 0 else None,
-                sim_step=int(init_sim_step) if init_sim_step >= 0 else None,
+                frame_id=max(0, int(init_frame_id)),
+                sim_step=max(0, int(init_sim_step)),
             )
             if not obs.ok or obs.occluded or obs.mask_area_px <= 0:
                 with self._lock:
@@ -2030,6 +2073,7 @@ class LiveSimSys1Hook:
         generation: int,
         image_id: Optional[str] = None,
         min_pixel_disp: float = 8.0,
+        captured_provenance: Optional[Tuple[str, int, int, int]] = None,
     ) -> Tuple[Optional[MaskTrackObservation], Optional[PreemptSignal]]:
         """Run one `track_step()` checkpoint query using same-mask differential 3D projection.
 
@@ -2047,7 +2091,7 @@ class LiveSimSys1Hook:
             return None, None
         tid = str(meta["track_id"])
         phase = str(meta.get("phase") or "approach")
-        # Codex #4 P0-E: strictly enforce positive, monotonically increasing (frame_id, sim_step)
+        # Codex #4/#5 P0-E: strictly enforce positive, monotonically increasing (frame_id, sim_step)
         # AND valid robot_mask shape BEFORE advancing tracker memory (`step_track()`).
         cur_fid = int(frame_id)
         cur_step = int(sim_step)
@@ -2067,6 +2111,17 @@ class LiveSimSys1Hook:
             with self._lock:
                 self._telemetry["ckpt_tracker_fallbacks"] += 1
             return None, None
+        # Codex #5 P0-C: freeze capture-time provenance BEFORE calling `step_track()` so
+        # any goal_rev/grasp_rev change during inference NEVER leaks into the emitted signal!
+        ep_uid, g_rev, goal_rev, obs_st = (
+            captured_provenance
+            if captured_provenance is not None
+            else self._capture_provenance(
+                arm=meta["arm"],
+                anchor_id=str(meta["anchor_id"]),
+                sim_step=cur_step,
+            )
+        )
         obs = self.checkpoint_tracker.step_track(
             tid,
             rgb,
@@ -2199,11 +2254,6 @@ class LiveSimSys1Hook:
                     return obs, None
             self._clear_ckpt_pending_confirm(tid)
 
-        ep_uid, g_rev, goal_rev, obs_st = self._capture_provenance(
-            arm=meta["arm"],
-            anchor_id=str(meta["anchor_id"]),
-            sim_step=cur_step,
-        )
         with self._lock:
             self._telemetry["ckpt_tracker_preempts"] += 1
             if phase == "carry_receptacle":
@@ -2265,6 +2315,11 @@ class LiveSimSys1Hook:
         with self._lock:
             self._frame_seq = max(self._frame_seq + 1, int(sim_step))
             fid = self._frame_seq
+        captured_prov = self._capture_provenance(
+            arm=meta["arm"],
+            anchor_id=str(meta["anchor_id"]),
+            sim_step=int(sim_step),
+        )
         now_ts = time.monotonic()
         obs, sig = self._evaluate_checkpoint_track_frame(
             meta,
@@ -2277,6 +2332,7 @@ class LiveSimSys1Hook:
             mono_ts=now_ts,
             generation=int(generation),
             image_id=image_id,
+            captured_provenance=captured_prov,
         )
         if sig is not None:
             with self._lock:

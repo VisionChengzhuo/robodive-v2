@@ -245,12 +245,18 @@ class _StreamAssembler:
                 },
             )
             full_args = chunk.get("arguments")
-            if isinstance(full_args, str) and full_args and not call["function"]["arguments"]:
-                call["function"]["arguments"] = full_args
-                if self.first_tool_delta_s is None:
-                    self.first_tool_delta_s = max(0.0, now - self._t0)
-                if self._on_tool_arg_delta is not None:
-                    self._on_tool_arg_delta(idx, call["function"]["name"], full_args, now)
+            if isinstance(full_args, str) and full_args:
+                if call["function"]["arguments"] and call["function"]["arguments"] != full_args:
+                    # Wave-11 Codex #5 P0-A: final arguments contradicted streamed deltas -> mark incomplete!
+                    self.incomplete_reason = "contradicted_final_arguments"
+                    self.terminal_seen = False
+                    call["function"]["arguments"] = full_args
+                elif not call["function"]["arguments"]:
+                    call["function"]["arguments"] = full_args
+                    if self.first_tool_delta_s is None:
+                        self.first_tool_delta_s = max(0.0, now - self._t0)
+                    if self._on_tool_arg_delta is not None:
+                        self._on_tool_arg_delta(idx, call["function"]["name"], full_args, now)
         elif ev_type == "response.output_item.done":
             item = chunk.get("item") or {}
             if item.get("type") == "function_call":
@@ -269,12 +275,18 @@ class _StreamAssembler:
                 if item.get("name"):
                     call["function"]["name"] = str(item["name"])
                 full_args = item.get("arguments")
-                if isinstance(full_args, str) and full_args and not call["function"]["arguments"]:
-                    call["function"]["arguments"] = full_args
-                    if self.first_tool_delta_s is None:
-                        self.first_tool_delta_s = max(0.0, now - self._t0)
-                    if self._on_tool_arg_delta is not None:
-                        self._on_tool_arg_delta(idx, call["function"]["name"], full_args, now)
+                if isinstance(full_args, str) and full_args:
+                    if call["function"]["arguments"] and call["function"]["arguments"] != full_args:
+                        # Wave-11 Codex #5 P0-A: final output_item arguments contradicted streamed deltas!
+                        self.incomplete_reason = "contradicted_final_arguments"
+                        self.terminal_seen = False
+                        call["function"]["arguments"] = full_args
+                    elif not call["function"]["arguments"]:
+                        call["function"]["arguments"] = full_args
+                        if self.first_tool_delta_s is None:
+                            self.first_tool_delta_s = max(0.0, now - self._t0)
+                        if self._on_tool_arg_delta is not None:
+                            self._on_tool_arg_delta(idx, call["function"]["name"], full_args, now)
         elif ev_type == "response.failed":
             err_obj = chunk.get("error") or (chunk.get("response") or {}).get("error") or chunk
             self.error = json.dumps(err_obj, ensure_ascii=False)[:400]
@@ -497,10 +509,39 @@ class StreamingGatewayAdapter:
                 incomplete_reason=(f"finish_reason:{reply.finish_reason}" if not is_comp else None),
             )
 
+        gw_log = getattr(self.gateway, "log", None)
+        if callable(gw_log):
+            try:
+                gw_log(
+                    {
+                        "kind": "request",
+                        "attempt": 1,
+                        "stream": True,
+                        "direct_stream": True,
+                        "model": str(getattr(self.gateway, "model", "") or ""),
+                        "reasoning_effort": eff_effort,
+                        "bytes": len(payload),
+                    }
+                )
+            except Exception:
+                pass
         try:
             ctx = self.gateway._http.stream("POST", self.gateway.url, content=payload, timeout=timeout_s)
             response = ctx.__enter__()
-        except Exception:
+        except Exception as exc:
+            if callable(gw_log):
+                try:
+                    gw_log(
+                        {
+                            "kind": "request_error",
+                            "attempt": 1,
+                            "direct_stream": True,
+                            "status": 0,
+                            "error": f"{type(exc).__name__}: {str(exc)[:300]}",
+                        }
+                    )
+                except Exception:
+                    pass
             # Connection/transport failure before any streamed delta -> delegate to Gateway.ask retries
             return _fallback_to_gateway_ask()
 
@@ -516,6 +557,19 @@ class StreamingGatewayAdapter:
                     pass
                 ctx.__exit__(None, None, None)
                 ctx_exited = True
+                if callable(gw_log):
+                    try:
+                        gw_log(
+                            {
+                                "kind": "request_error",
+                                "attempt": 1,
+                                "direct_stream": True,
+                                "status": int(response.status_code),
+                                "error": err_txt[:300],
+                            }
+                        )
+                    except Exception:
+                        pass
                 err_low = err_txt.lower()
                 if (
                     response.status_code == 413
@@ -559,6 +613,10 @@ class StreamingGatewayAdapter:
                         cancel_latency_ms=cancel_ms,
                         reasoning_effort=eff_effort,
                     )
+                # Wave-11 Codex #5 P0-A: check deadline BEFORE consuming chunk so late completion is rejected!
+                if mono_now(self._clock) >= deadline:
+                    deadline_hit = True
+                    break
                 done = assembler.add_sse_payload(data)
                 if done:
                     reached_done = True
@@ -636,6 +694,10 @@ class StreamingGatewayAdapter:
                     cancel_latency_ms=cancel_ms,
                     reasoning_effort=reasoning_effort,
                 )
+            # Wave-11 Codex #5 P0-A: check deadline BEFORE consuming chunk so late completion is rejected!
+            if mono_now(self._clock) >= deadline:
+                deadline_hit = True
+                break
             done = assembler.add_sse_payload(data)
             if done:
                 reached_done = True
